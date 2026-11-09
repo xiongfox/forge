@@ -1,0 +1,5 @@
+node_modules
+dist
+.nvmrc
+*.log
+.DS_Store

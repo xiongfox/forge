@@ -1,0 +1,279 @@
+"""
+forge · FastAPI 服务层
+
+暴露「六阶段 SDLC + 人工确认门」的 REST / SSE 接口：
+  GET  /api/pipeline                   管道阶段定义（无需 requirement）
+  GET  /api/stages                     阶段总览（含状态 / 是否可运行 / 验收标准）
+  POST /api/stage/run/{stage}?requirement_id=   运行某阶段（SSE 流式）
+  POST /api/stage/confirm/{stage}?requirement_id=  人工确认（draft 固化 confirmed，解锁下游；
+                                                  confirm_without_run 阶段支持未运行直接确认；
+                                                  上一阶段待确认事项未全部确认时返回 409 拦截）
+  POST /api/stage/reject/{stage}?requirement_id=   驳回（回到 draft，下游锁回）
+  GET  /api/stage/output/{stage}?requirement_id=  读取阶段产出（draft 优先，否则 confirmed）
+  PUT  /api/stage/draft/{stage}?requirement_id=   人工编辑 draft 后回写
+  GET  /api/requirements/{id}/review-scope       评审范围（review 阶段：按需求绑定的代码库 + 需求名称关键词解析，不调 LLM）
+  POST /api/stage/review/collect?requirement_id=  预览评审范围（按代码库绑定采集 commit / diff，不调 LLM）
+  GET/POST /api/requirements               需求管理（ForgeDB · SurrealDB）
+  （注：references/upload 与 attachments 下载接口已下线，文档/附件改为直接存库，勿再对接）
+"""
+
+import os
+import json
+import uuid
+import logging
+import hashlib
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+import re
+import yaml
+
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Request, Response, Header
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from pydantic import BaseModel
+
+from .llm_client import LLMClient
+from .stage_orchestrator import StageOrchestrator, UpstreamPendingError
+from .stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
+from .stage_run_manager import run_manager
+from .code_review import REVIEW_STAGE_ID
+from .stage_config import (
+    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY, RESEARCH_SECTIONS_KEY,
+    ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
+    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+)
+from .stage_ledger import ledger_auto_ingest_allowed
+from . import auth as auth_mod
+
+# 拆分后的 API router（端点契约不变，仅做编配）
+from .api.state import orchestrator, state, db, run_manager
+from .api.deps import (
+    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
+    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+)
+from .api.requirements import router as requirements_router
+from .api.stages import router as stages_router
+from .api.stage_run import router as stage_run_router
+from .api.confirm import router as confirm_router
+from .api.review import router as review_router
+from .api.ledger import router as ledger_router
+from .api.providers import router as providers_router
+from .api.litellm_config import router as litellm_config_router
+from .api.overrides import router as overrides_router
+from .api.users import router as users_router
+
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("forge")
+
+
+# P1-E：用 lifespan 上下文管理器替代已废弃的 @app.on_event("startup")；
+# FastAPI 0.96+ 已弃用 on_event，lifespan 是同构且推荐的写法（启动逻辑放 yield 前）。
+# 注意：本函数仅在应用启动 / 关闭时（模块已完全加载）被调用，故内部引用模块级 `db`
+# 不存在前向引用问题；函数定义位置亦无限制。
+async def _run_session_prune_loop():
+    """P1-3：周期清理终态 RunSession 的后台任务（默认每小时执行一次 prune）。"""
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            run_manager.prune()
+        except Exception as e:
+            logger.warning(f"RunSession 周期清理失败: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    prune_task = None
+    # 启动：确保 SurrealDB 表结构就绪（失败仅告警，运行时走文件兜底）
+    try:
+        await db.ensure_schema()
+        # 首次启动种子：users 表为空时创建默认管理员（admin / admin123），避免系统被锁死。
+        try:
+            created = await db.ensure_admin(
+                os.environ.get("FORGE_ADMIN_USER", "admin"),
+                os.environ.get("FORGE_ADMIN_PASSWORD", "admin123"),
+            )
+            if created:
+                logger.warning(
+                    "⚠️ 已创建默认管理员账号 admin / admin123，请尽快在「用户管理」中修改密码或禁用该账号。"
+                )
+            # 安全提示：若未通过环境变量设置管理员口令（仍在用默认 admin123），
+            # 每次启动都告警，提醒部署者修改，避免开源 / 公网部署留下弱口令。
+            cfg_pwd = os.environ.get("FORGE_ADMIN_PASSWORD")
+            if not cfg_pwd or cfg_pwd == "admin123":
+                logger.warning(
+                    "⚠️ 管理员仍在使用默认口令 admin123（FORGE_ADMIN_PASSWORD 未设置或等于默认值），"
+                    "公网 / 多用户部署前请务必通过环境变量设置一个强口令。"
+                )
+        except Exception as e:
+            logger.warning(f"种子管理员失败（不影响启动）: {e}")
+        # 幂等迁移：早期经「人工编辑草稿」首次落库的阶段状态缺 requirement_id / stage_id，
+        # 按需求列举时查不到（stale 传导 / 系统进度会漏算），启动时按 record id 回填。
+        try:
+            await state.repair_orphan_states([s["id"] for s in orchestrator.stage_order])
+        except Exception as e:
+            logger.warning(f"修复孤儿阶段状态失败（不影响启动）: {e}")
+        # 垃圾回收：需求删除后残留的阶段状态 / 代码库绑定 / 覆盖层等记录不会再被任何
+        # 查询命中，只会随「建需求 → 删需求」累积（本机曾积到 77 条）。启动时清一次；
+        # 需求表读到空集合时函数内部会拒绝执行，避免连错库时误删全部产出。
+        try:
+            purged = await state.purge_orphan_requirement_records()
+            if purged:
+                logger.warning(f"已清理 {sum(purged.values())} 条悬空需求级记录：{purged}")
+        except Exception as e:
+            logger.warning(f"清理悬空需求级记录失败（不影响启动）: {e}")
+    except Exception as e:
+        logger.warning(f"SurrealDB 初始化失败（运行时将走文件兜底）: {e}")
+    # P1-3：启动即清理一次（当前进程内 RunSession 表为空，调用无害），并启动周期清理
+    # 后台任务，防止终态会话事件缓冲随运行次数长期驻留内存导致 RSS 增长。
+    try:
+        run_manager.prune()
+    except Exception as e:
+        logger.warning(f"RunSession 启动清理失败（不影响启动）: {e}")
+    prune_task = asyncio.ensure_future(_run_session_prune_loop())
+    yield
+    # 关闭：取消周期清理任务（RunSession 注册表随进程退出回收，无需其它释放）
+    if prune_task is not None:
+        prune_task.cancel()
+        try:
+            await prune_task
+        except Exception:
+            pass
+
+
+app = FastAPI(title="forge · AI Native SDLC Workbench", lifespan=lifespan)
+
+
+@app.exception_handler(ValueError)
+async def _value_error_handler(request: Request, exc: ValueError):
+    """业务校验失败（非法 record id / 用户名格式 / 绑定不存在等）→ 400。
+
+    P0-1 后 safe_rid 对畸形 id 抛 ValueError；若无此处理器会以 500 冒出，
+    用户侧只看到「内部错误」而不知道是输入不合法。detail 均为自有中文提示，
+    不含内部细节，可安全透出。
+    """
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+app.add_middleware(
+    CORSMiddleware,
+    # Bearer 令牌方案（无 cookie），无需凭据；allow_origins=["*"] 与
+    # allow_credentials=True 组合违反 CORS 规范会被浏览器拒绝，故凭据关闭。
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# 全局保护：除登录、静态看板（/ 与 /board）、健康检查之外的所有 /api 请求
+# 必须携带有效会话（Authorization: Bearer <token>），否则返回 401。
+# 解析出的用户挂在 request.state.user、令牌挂在 request.state.token，供后续接口做权限判断
+# （如用户管理需 admin、登出需作废当前令牌）。
+# 注意：仅放行「登录」接口本身（登录前没有令牌）；me / logout 仍需令牌，必须走鉴权，
+# 否则 logout 读不到令牌无法作废会话、me 读不到用户会误判未登录。CORS 预检（OPTIONS）
+# 由外层 CORSMiddleware 先行处理，这里直接放行。
+_AUTH_WHITELIST_EXACT = ("/", "/board", "/health", "/api/health", "/api/auth/login")
+
+
+# P1-2：进程内 token→user 短 TTL 缓存。每个 /api 请求原本要串行做「sessions 查令牌 +
+# users 查用户」两次 DB 访问；命中缓存则降为 0 次。token 为 32 字节随机串、不可枚举，
+# 缓存仅作读放大优化，**不参与任何鉴权决策**——过期 / 账号禁用仍以 DB 为准（DB 判否即清
+# 缓存），因此即便缓存短暂命中失效账户也只局限在 TTL 窗口内，且本就是本地工具。
+# _SESSION_CACHE_TTL / _session_cache 已迁至 forge/api/deps.py（与 _session_cache_* 助手共享同一份）
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    path = request.url.path
+    # 放行：登录、静态看板、健康检查、CORS 预检
+    if request.method == "OPTIONS" or path in _AUTH_WHITELIST_EXACT:
+        return await call_next(request)
+
+    token = ""
+    auth = request.headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        token = auth[len("Bearer "):].strip()
+
+    user = None
+    if token:
+        # 先查短 TTL 缓存；未命中再查 DB 并回填（命中即省去两次 DB 访问）
+        user = _session_cache_get(token)
+        if user is None:
+            try:
+                user = await db.get_session_user(token)
+            except Exception as e:
+                logger.warning(f"会话校验失败（按未登录处理）: {e}")
+                user = None
+            if user is None:
+                _session_cache_invalidate(token)
+            else:
+                _session_cache_set(token, user)
+
+    if user is None:
+        # 受保护的 /api 接口未登录 → 401（前端据此跳登录）；静态资源放行给 SPA 自行处理
+        if path.startswith("/api/"):
+            return JSONResponse(status_code=401, content={"detail": "未登录或会话已过期，请先登录"})
+        return await call_next(request)
+
+    request.state.user = user
+    request.state.token = token
+    return await call_next(request)
+
+
+# 注：run_manager.orchestrator 的注入与 REQUIREMENTS_DIR 的创建已分别迁至
+# forge/api/state.py 与 forge/api/requirements.py（本文件不再直接持有这些副作用）。
+
+# 引用以「两种类型」存在：(1) 本地文件引用（通过具体文件路径）；(2) 外部链接引用。
+# 引用关系内嵌于需求正文 Markdown：选中文字后插入 [文字](ref:<id>)，
+# 同时在需求的 references 字段保存 id → 地址（path / url）的结构化映射，供 AI 阶段取用与管理。
+# 引用不再做服务端附件落地（无 file_id / 下载），仅以结构化 JSON 随需求一起持久化。
+
+# 前端静态目录：index / board 页面路由从 web/ 读取 board.html
+WEB_DIR = Path(__file__).parent.parent / "web"
+
+
+@app.get("/")
+async def index():
+    """根路径直接返回前端看板，前端端口 = 后端端口（默认 8011）。"""
+    return FileResponse(WEB_DIR / "board.html")
+
+
+@app.get("/board")
+async def board_page():
+    return FileResponse(WEB_DIR / "board.html")
+
+
+# 存活探针：`_AUTH_WHITELIST_EXACT` 一直放行 /health 与 /api/health，但此前并没有对应
+# 路由（探针会拿到 404）。容器 / 负载均衡的 healthcheck 需要它，故补齐。
+# 刻意不触碰 DB / LLM：探针只回答「进程能响应 HTTP」，任何外部依赖抖动都不应让容器被判死。
+@app.get("/health")
+@app.get("/api/health")
+async def health():
+    return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# 注册各业务域 router（端点路径与请求/响应契约保持不变，前端无需改动）
+# ---------------------------------------------------------------------------
+app.include_router(requirements_router)
+app.include_router(stages_router)
+app.include_router(stage_run_router)
+app.include_router(confirm_router)
+app.include_router(review_router)
+app.include_router(ledger_router)
+app.include_router(providers_router)
+app.include_router(litellm_config_router)
+app.include_router(overrides_router)
+app.include_router(users_router)
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.environ.get("FORGE_PORT", 8011))
+    uvicorn.run(app, host="0.0.0.0", port=port)
+

@@ -1,0 +1,110 @@
+# =============================================================================
+# forge · 大模型供应商注册表（单网关 + 请求级动态路由）
+# -----------------------------------------------------------------------------
+# 链路：页面选「执行器 + 供应商 + 模型名」→ forge 按供应商+模型从本文件取到
+#   provider_url（真实后端地址）与 api_key（该供应商密钥）→ 请求发往全局 LiteLLM
+#   代理（默认 http://127.0.0.1:4000/v1）→ 代理按请求体的 api_base / api_key 原样
+#   转发到真实供应商地址。
+# ⇒ 本文件是路由的唯一事实来源：新增 / 改供应商即刻生效，不需要在
+#   litellm_config.yaml 预登记路由（其 model_list 仅服务执行器路径 / 回落场景）。
+#
+# 「执行器(shell)」路径（Claude Code CLI）的 claude_litellm 供应商是例外：它仍用 proxy_url
+# 指向 LiteLLM 代理的 Anthropic 端点（127.0.0.1:4000，无 /v1），由 forge 注入 Claude Code
+# 的 ANTHROPIC_BASE_URL；CLI 协议上只能发模型别名，由代理按静态别名路由转发。
+#
+# 配置字段（每个 provider）：
+#   label            展示名（前端下拉用）
+#   type             openai（自研路径）/ claude_cli（执行器路径，Claude Code CLI 用）
+#   provider_url     供应商真实地址（OpenAI 兼容根地址）——请求级动态路由的转发目标，
+#                    必填（留空则回落别名模式：代理按 litellm_config.yaml 静态路由转发）
+#   litellm_provider 请求级路由的协议前缀：openai（缺省，OpenAI 兼容后端）/
+#                    ollama_chat（Ollama）等，决定代理用哪种协议打 api_base
+#   api_key          供应商密钥（随请求交给代理转发到上游）；支持 ${ENV} 插值
+#   default_model    该供应商默认模型（经代理转发的真实模型名）
+#   models           UI 可选模型清单
+#
+# 环境变量：
+#   - LITELLM_MASTER_KEY  覆盖 LiteLLM 代理主密钥（须与 litellm_config.yaml 一致）
+#   - FORGE_LLM_PROVIDER  覆盖全局默认供应商（默认取下方 default_provider）
+# =============================================================================
+
+default_provider: lan_gateway
+
+providers:
+
+  # ---------------------------------------------------- vllm（局域网，经全局 LiteLLM 代理）
+  # 局域网内 vLLM / 千问服务，经全局 LiteLLM 代理以「请求级动态路由」转发到该真实地址。
+  lan_gateway:
+    label: "vllm"
+    category: lan
+    type: openai
+    # 真实后端地址：随请求交给代理（api_base）转发到此；上游网关需该密钥鉴权
+    provider_url: http://<UPSTREAM_GATEWAY_HOST>:4000/v1
+    api_key: ${FORGE_LLM_KEY}
+    default_model: chat
+    # chat 走 thinking（把 <thought> 思考标签内联到正文），forge 已支持把思考过程单独输出；
+    # 默认仍用 chat-nothink 保证产出稳定，需要思考过程时阶段可显式指定 model: chat（如 research）。
+    # model_aliases：上游局域网网关实际只托管 chat / chat-nothink 两个文本模型，
+    # 旧别名 qwen2.5-72b-instruct 已无效 → 回落到 openai/chat（与旧 litellm_config 行为一致）。
+    model_aliases:
+      qwen2.5-72b-instruct: chat
+    models:
+      - chat
+      - chat-nothink
+      - qwen2.5-72b-instruct
+
+  # ---------------------------------------------------- ollama（局域网，经全局 LiteLLM 代理）
+  ollama:
+    label: "ollama"
+    category: lan
+    type: openai
+    # 请求级动态路由的协议前缀：Ollama 用 ollama_chat/（走 chat 端点，流式解析稳定），
+    # 其余 OpenAI 兼容供应商缺省 openai/（见 llm_client._normalize_provider）
+    litellm_provider: ollama_chat
+    # 本地 Ollama 真实地址（免鉴权，api_key 留空）
+    provider_url: http://127.0.0.1:11434
+    api_key: ""
+    default_model: qwen3:14b
+    # 本地 14B 模型：冷加载 + 超长提示词预填充都慢，读超时放宽到 10 分钟
+    timeout: 600
+    # qwen3:14b 上下文窗口 32768：提示词估算超过该值直接报错（服务端会静默截断、
+    # 预填充数分钟后必超时），引导换大上下文模型或精简需求，而不是让用户干等
+    context_limit: 32768
+    models:
+      - qwen3:14b
+      - qwen2.5:7b
+      - qwen2.5:14b
+      - llama3.1
+      - deepseek-r1:7b
+    # 注：forge 启动后会自动拉取 Ollama 本地已安装模型，补充到上面清单
+
+  claude_litellm:
+    label: "Claude CLI（执行器后端）"
+    category: executor
+    type: claude_cli
+    proxy_url: http://127.0.0.1:4000        # LiteLLM 代理地址（默认端口 4000，不带 /v1）
+    api_key: ${FORGE_LLM_KEY}   # 须与 LiteLLM master_key 一致
+    # 注意：上游局域网网关（<UPSTREAM_GATEWAY_HOST>:4000）实际只托管 chat / chat-nothink 两个文本模型，
+    # qwen2.5-72b-instruct 等旧别名对它已无效；执行器默认模型须落到 chat / chat-nothink。
+    default_model: chat                      # LiteLLM model_name 别名（→ 局域网网关，已在线）
+    small_fast_model: chat                   # 子任务/快速分类模型（Claude Code 必填）
+    models:
+      - chat
+      - chat-nothink
+      - qwen2.5:7b
+      - qwen2.5:14b
+      - llama3.1
+      - deepseek-r1:7b
+      - qwen2.5-72b-instruct
+
+  # ---------------------------------------------------- DeepSeek（云端）
+  deepseek:
+    label: "DeepSeek"
+    category: cloud
+    type: openai
+    provider_url: "xxxxx"
+    api_key: "xxxx"
+    default_model: "test"
+    models:
+      - "test"
+

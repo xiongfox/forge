@@ -1,0 +1,57 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "forge"
+version = "0.2.0"
+description = "AI Native SDLC pipeline workbench — six-stage research→plan→design→build→review→test with human confirmation gates."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "xiongfox" }]
+keywords = ["ai", "sdlc", "agent", "harness", "llm", "code-review", "workflow"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn[standard]>=0.30,<1",
+  "surrealdb>=2.0,<3",
+  "httpx>=0.27,<1",
+  "PyYAML>=6,<7",
+  "pydantic>=2,<3",
+  "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+# 本地 LLM 网关（run_litellm.py / start.sh 的 LiteLLM 代理）
+gateway = ["litellm>=1.40"]
+# 开发与 CI
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pytest-cov>=5", "ruff>=0.5", "build"]
+
+[project.scripts]
+forge = "run_forge:main"
+
+[project.urls]
+Homepage = "https://github.com/xiongfox/forge"
+Issues = "https://github.com/xiongfox/forge/issues"
+
+[tool.setuptools]
+# 启动入口是工程根的单文件模块，与 forge 包一起安装
+py-modules = ["run_forge"]
+
+[tool.setuptools.packages.find]
+include = ["forge*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = ["webui", "config/skills", ".venv", "scripts/legacy"]

@@ -1,0 +1,363 @@
+"""已确认事项归并与单条确认。"""
+
+import logging
+import re
+
+from datetime import datetime
+from typing import (
+    List,
+    Dict,
+    Any,
+    Optional,
+)
+from ..code_review import REVIEW_STAGE_ID
+from ..stage_config import LEDGER_STAGE_ID
+from ..stage_constants import (
+    _PENDING_UNCHECKED_RE,
+    _PENDING_CHECKED_RE,
+    _PENDING_IMPACT_RE,
+    match_decision_text,
+    decision_text_matches,
+)
+from ..stage_ledger import (
+    ledger_entry_id_in_text,
+    parse_ledger_rows,
+    parse_ledger_status,
+    resync_ledger_table,
+)
+
+from .pending_separate import PendingSeparateMixin
+
+logger = logging.getLogger(__name__)
+
+class PendingConfirmMixin:
+    """已确认事项归并与单条确认。"""
+
+    async def reconcile_prior_confirmed(self, full: str, requirement_id: str, stage_id: str,
+                                       codebase_id: str = None) -> str:
+        """重跑阶段时，把「前序多轮已确认事项」与本次新产出对齐，保证已确认决策不丢、且
+        无需用户再次确认（满足「已确认过的事项不需要再次确认」）：
+
+          1) 新产出若把某已确认项重新列为 `- [ ]`，就地勾除为 `[x]`；
+          2) 前序已确认但本次模型未复述的条目，回填进 `## 已确认事项`（决策台账不丢）；
+          3) `## 已确认事项` 章节按文案去重（多次重跑不产生重复条目）。
+
+        返回对齐后的文档；首次运行（无历史已确认）或 full 为空时原样返回。
+        """
+        prior = await self.get_own_confirmed_items(requirement_id, stage_id, codebase_id)
+        if not full or not prior:
+            return full
+        prior_map = {it["text"].strip(): it for it in prior if it["text"].strip()}
+        if not prior_map:
+            return full
+        lines = full.splitlines()
+        # 1) 新产出把已确认项重新列为 `- [ ]` → 就地勾除为 `[x]`（无需再次确认）。
+        #    匹配走规范化 + 相似度兜底：模型复述同一决策时标点 / 空白 / 个别字词的
+        #    微调不应导致「已确认项再次出现在待确认清单」。
+        for i, ln in enumerate(lines):
+            m = _PENDING_UNCHECKED_RE.match(ln)
+            if not m:
+                continue
+            if match_decision_text(m.group(1), prior_map) is not None:
+                lines[i] = re.sub(r"\[\s\]", "[x]", ln, count=1)
+        # 2) 收集新产出已出现的文案，避免重复回填（同样走鲁棒匹配）
+        cur_pending = [it["text"].strip() for it in self.extract_pending_items(full)]
+        cur_confirmed = [it["text"].strip() for it in self.extract_confirmed_items(full)]
+        present_texts = [t for t in (cur_pending + cur_confirmed) if t]
+        missing = [prior_map[t] for t in prior_map
+                   if match_decision_text(t, present_texts) is None]
+        if missing:
+            blocks: List[List[str]] = []
+            for it in missing:
+                blk = [f"- [x] {it['text'].strip()}"]
+                # 回填同样只写「决策意见」：已确认台账里不再保留「建议 / 确认」两套口径
+                dec = (it.get("decision") or it.get("confirmation") or "").strip()
+                if dec:
+                    blk.append(f"  - 决策意见：{dec}")
+                if it.get("impact"):
+                    blk.append(f"  - 影响：{it['impact']}")
+                blocks.append(blk)
+            # _append_confirmed_section 原地修改 lines，返回的是各块首行下标，不能直接赋回 lines
+            self._append_confirmed_section(lines, blocks)
+        # 3) `## 已确认事项` 章节按文案去重（重跑多次不产生重复条目）
+        lines = self._dedup_confirmed_section(lines)
+        return "\n".join(lines)
+
+    async def reconcile_upstream_confirmed(self, full: str, requirement_id: str, stage_id: str,
+                                          codebase_id: str = None) -> str:
+        """落库前兜底：下游 / 后续阶段产出若把某**上游已确认决策**重新列为 `- [ ]` 待确认，
+        就地自动勾除并归并到「## 已确认事项」，标注「自动继承上游确认」，用户无需再次确认
+        （满足「已确认的事项不能在下一阶段或后面的阶段再次确认」）。
+
+        仅在文本与上游已确认决策高度相似（match_decision_text，≥阈值）时触发，误判风险低；
+        命中即视为同一事项的复述，自动闭环。无命中 / 无上游已确认 / full 为空时原样返回。
+        """
+        up = await self.get_upstream_confirmed_items(requirement_id, stage_id, codebase_id)
+        if not full or not up:
+            return full
+        up_map = {it["text"].strip(): it for it in up if it["text"].strip()}
+        if not up_map:
+            return full
+        up_keys = list(up_map.keys())
+        lines = full.splitlines()
+        to_remove: set = set()
+        to_add: List[List[str]] = []
+        i, n = 0, len(lines)
+        while i < n:
+            m = _PENDING_UNCHECKED_RE.match(lines[i])
+            if m:
+                text = m.group(1).strip()
+                hit = match_decision_text(text, up_keys)
+                if hit is not None:
+                    block, end = PendingSeparateMixin._collect_item_block(lines, i)
+                    to_remove.update(range(i, end))
+                    up_it = up_map[hit]
+                    decision = (up_it.get("decision") or "").strip()
+                    stage_name = up_it.get("stageName", up_it.get("stage", ""))
+                    # 重写块为已确认形态：决策值优先用上游已确认结论，否则沿用本行文本
+                    decision_val = decision or PendingSeparateMixin._block_decision(block) or text
+                    top = re.sub(r"\[\s\]", "[x]", block[0], count=1)
+                    confirmed_block = [top,
+                                       f"  - 决策意见：{decision_val}"
+                                       f"（自动继承上游「{stage_name}」已确认结论，无需再次确认）"]
+                    impact = PendingSeparateMixin._block_subline(block, _PENDING_IMPACT_RE)
+                    if impact:
+                        confirmed_block.append(f"  - 影响：{impact}")
+                    to_add.append(confirmed_block)
+                    i = end
+                    continue
+            i += 1
+        if not to_remove and not to_add:
+            return full
+        kept = [ln for k, ln in enumerate(lines) if k not in to_remove]
+        for blk in to_add:
+            PendingSeparateMixin._append_confirmed_section(kept, [blk])
+        kept = PendingSeparateMixin._dedup_confirmed_section(kept)
+        return "\n".join(kept)
+
+    @staticmethod
+    def _format_confirmed_reference(items: List[Dict[str, Any]]) -> str:
+        """把已确认事项渲染为提示词参考块：明确告知模型这些决策已闭环、本次直接采用，
+        不要重新列为「待确认事项」。返回 Markdown 字符串。"""
+        if not items:
+            return ""
+        lines = [
+            "\n\n# 本阶段历史已确认事项（前序多轮运行 / 确认的已闭环决策，本次无需再次确认）",
+            "以下事项此前已由用户确认，请直接采用并在产出中体现；",
+            "**不要将其重新列为「待确认事项」**。若你判断某项已不再适用，请在产出正文中说明，",
+            "但不得以「待确认」形式要求用户再次拍板：",
+        ]
+        for it in items:
+            # 统一用「决策意见」表述（= 用户填写值，未填写即建议原文）：下游只该看到最终结论，
+            # 看到「建议」会误以为方向还没定。
+            dec = (it.get("decision") or it.get("confirmation") or "").strip()
+            if dec:
+                lines.append(f"- {it['text']}（决策意见：{dec}）")
+            else:
+                lines.append(f"- {it['text']}（已确认）")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _format_upstream_confirmed_reference(items: List[Dict[str, Any]]) -> str:
+        """把上游已确认决策渲染为提示词参考块：明确告知模型这些决策已在更早阶段拍板，
+        本次直接采用，**严禁**以「是否沿用 / 保持与上游一致」等任何形式重新列为「待确认事项」。
+        返回 Markdown 字符串；items 为空时返回空串。
+
+        与 `_format_confirmed_reference`（本阶段历史已确认）互补：后者解决「重跑同阶段重复确认」，
+        本函数解决「下游 / 后续阶段复述上游已确认决策」的跨阶段重复确认。
+        """
+        if not items:
+            return ""
+        lines = [
+            "\n\n# 上游阶段已确认决策（已在更早阶段由用户拍板，本次严禁再次确认）",
+            "以下决策已在对应上游阶段确认闭环，请直接采用并在本阶段产出中体现；",
+            "**严禁将其作为「待确认事项」再次提交确认**——不得出现「是否沿用 / 是否保持与上游一致 / "
+            "是否继续采用 XX」这类仅复述上游结论、无新信息的待确认项。",
+            "若你判断某项上游决策在本阶段确不适用，仅在正文说明原因，不得用「待确认」形式要求再次拍板：",
+        ]
+        for it in items:
+            dec = (it.get("decision") or "").strip()
+            if dec:
+                lines.append(f"- （{it['stageName']}）{it['text']}：{dec}")
+            else:
+                lines.append(f"- （{it['stageName']}）{it['text']}（已确认）")
+        return "\n".join(lines) + "\n"
+
+    async def confirm_pending_item(self, requirement_id: str, stage: str, item_text: str,
+                                   confirmation_input: Optional[str] = None,
+                                   codebase_id: str = None) -> Dict[str, Any]:
+        """确认 / 重新确认**某系统**某阶段产出中的单个待确认项。
+
+        - 未勾选项（`- [ ]`）：从「待确认事项」章节迁移到「已确认事项」章节，主项改 `[x]`
+          （常规确认；已确认结论与仍待确认决策严格分处两章节，消除标题歧义）；
+        - 已勾选项（`- [x]`）：视为「重新确认」，幂等保持 `[x]` 并刷新用户意见（见下），支持用户改主意；
+        - 「需输入」类事项（needs_input=True）：`confirmation_input` 为用户填入的具体信息
+          （如鲸品云标准字典对照），确认后在勾选项下追加 / 覆盖 `- 确认：<值>` 子行，供下游审阅与追溯。
+
+        仅勾选清单、不改实质内容，因此不触发下游 stale 标记——确认事项是上游已与用户对齐的决策点，
+        勾除即视为用户已拍板。
+
+        跨系统交互契约台账（stage == interaction_ledger）：**同一套机制直接复用**——
+        台账文档的 `## 待确认事项` 就是各条契约条目，确认即勾除并迁入 `## 已确认事项`；
+        之后由 resync_ledger_table 回写表格「状态」列（有自定义契约则同时修订版本）。
+        台账是需求级共享产物，故此处强制 codebase_id=None，避免写出按系统的影子副本。
+        """
+        is_ledger = stage == LEDGER_STAGE_ID
+        if is_ledger:
+            codebase_id = None
+        # 「契约修订」类待确认项路由：Plan / Design / Build 发现契约与代码现状冲突时，按约定
+        # 新增 `- [ ] 契约修订：[C-xx] <冲突说明>`；确认该条即视为对台账条目的裁决——
+        # 先把裁决值写进台账并触发跨侧传导（对端系统 stale + 评审范围失效），再按普通条目
+        # 勾除本阶段文档里的提议项（两者都要闭环，否则本阶段自己会被自己拦住）。
+        routed_entry = ""
+        if not is_ledger and self.ledger_enabled():
+            try:
+                routed_entry = ledger_entry_id_in_text(item_text or "")
+            except Exception:
+                routed_entry = ""
+            if routed_entry:
+                try:
+                    await self.confirm_interaction_entry(
+                        requirement_id, routed_entry,
+                        resolution=confirmation_input, codebase_id=codebase_id)
+                    logger.info(f"契约修订项已路由到台账条目 {routed_entry}"
+                                f"（req={requirement_id}, codebase={codebase_id or '-'}）")
+                except Exception as e:
+                    logger.warning(f"台账条目 {routed_entry} 裁决失败（按普通待确认项继续）: {e}")
+                    routed_entry = ""
+        # review 阶段：命中「评审范围待确认事项」→ 走范围确认状态路由（与其它阶段
+        # 同构：建议值可直接采纳、需输入项可填自定义值），但不写入阶段产出文档——
+        # 评审范围由代码库绑定自动解析，是独立于 LLM 产出的事实源。
+        if stage == REVIEW_STAGE_ID:
+            scope_items = await self.review_scope_stage_items(requirement_id, codebase_id)
+            hit = next((it for it in scope_items
+                        if decision_text_matches(it["text"], item_text or "")), None)
+            if hit:
+                return await self.confirm_review_scope_item(
+                    requirement_id, hit["scope_key"], hit["text"],
+                    confirmation_input=confirmation_input, codebase_id=codebase_id)
+        state = await self.state.get_state(requirement_id, stage, codebase_id) or {}
+        # 与 list_stages / 前端展示保持一致：优先读 draft_content（最新工作副本），
+        # 否则回退 confirmed_content。否则当 confirmed 存在但与 draft 不一致时，前端看得到待确认项、
+        # 确认却在旧 confirmed 里查找 → 报「未找到待确认项」。
+        content = state.get("draft_content") or state.get("confirmed_content")
+        if not content:
+            raise ValueError(f"阶段 {stage} 尚无产出，无法确认待确认项")
+        lines = content.splitlines()
+
+        def _match_idxs(pattern) -> List[int]:
+            """收集所有文本匹配的行下标（同一事项可能在多个子阶段重复出现，须全部处理）。
+
+            匹配走规范化 + 相似度兜底（stage_constants.match_decision_text）：
+            前端回传的 item_text 与文档行文案在标点全半角 / 空白 / 个别字词上可能
+            有微调（模型复述、历史草稿遗留），字面精确比对会误报「未找到待确认项」。
+            先试规范化精确相等（取全部命中行），无命中再用相似度最佳项。"""
+            cand = []
+            for i, line in enumerate(lines):
+                m = pattern.match(line)
+                if m:
+                    cand.append((i, m.group(1).strip()))
+            exact = [i for i, t in cand if t == item_text.strip()]
+            if exact:
+                return exact
+            hit = match_decision_text(item_text, [t for _, t in cand])
+            if hit is None:
+                return []
+            return [i for i, t in cand if t == hit]
+
+        # 1) 先找所有未勾选匹配行（常规确认：需把该事项从「待确认事项」迁移到「已确认事项」）
+        idxs = _match_idxs(_PENDING_UNCHECKED_RE)
+        is_reconfirm = False
+        # 2) 没有未勾选项 → 找所有已勾选匹配行（重新确认场景：已在「已确认事项」，无需迁移）
+        if not idxs:
+            idxs = _match_idxs(_PENDING_CHECKED_RE)
+            is_reconfirm = True
+        if not idxs:
+            raise ValueError(f"未在阶段 {stage} 中找到待确认项：{item_text}")
+
+        if not is_reconfirm:
+            # 把每个匹配项（主项 + 其缩进 / 子行）从「待确认事项」搬到「已确认事项」章节，
+            # 使文档中「已确认结论」与「仍待确认决策」严格分居两个章节，消除标题歧义。
+            decision_val = (confirmation_input or "").strip()
+            moved_blocks: List[List[str]] = []
+            for idx in sorted(idxs, reverse=True):
+                block_lines, end = self._collect_item_block(lines, idx)
+                # 主项行 [ ] → [x]
+                block_lines[0] = re.sub(r"\[\s\]", "[x]", block_lines[0], count=1)
+                # 建议 → 决策意见（用户未填意见则沿用建议原文），已确认事项里不再出现「建议」
+                moved_blocks.append(self._to_confirmed_block(block_lines, decision_val))
+                # 从 lines 删除该块（主项 + 子行），倒序删除保持下标有效
+                for k in range(end - 1, idx - 1, -1):
+                    del lines[k]
+            # 迁移块追加到「## 已确认事项」（不存在则新建于文末）
+            self._append_confirmed_section(lines, moved_blocks)
+        else:
+            # 重新确认：已在「已确认事项」中，原地归一块内子行（幂等保 [x]）：
+            # 旧格式的「建议 / 确认」→「决策意见」；用户填了新意见即覆盖，留空保留原决策。
+            for idx in sorted(set(idxs), reverse=True):
+                block_lines, end = self._collect_item_block(lines, idx)
+                block_lines[0] = re.sub(r"\[\s\]", "[x]", block_lines[0], count=1)
+                lines[idx:end] = self._to_confirmed_block(
+                    block_lines, (confirmation_input or "").strip())
+        new_content = "\n".join(lines)
+        revised_ids: List[str] = []
+        if is_ledger:
+            # 台账：勾选清单是单一事实源 → 这里是唯一的回写点。
+            # resync 把表格「状态」列改为已确认；若用户在确认时填了自定义契约，
+            # 一并覆盖契约列并把版本 +1（这次修订属「条目修订」，需传导到对端系统）。
+            prev_versions = {e.get("id"): int(e.get("version") or 1)
+                             for e in (state.get("entries") or [])}
+            try:
+                new_content = resync_ledger_table(new_content)
+            except Exception as e:
+                logger.warning(f"台账表格状态回写失败（按勾选清单原样保存）: {e}")
+            rows = parse_ledger_rows(new_content)
+            entries = [dict(e) for e in (state.get("entries") or [])]
+            for e in entries:
+                row = rows.get(e.get("id")) or {}
+                if not row:
+                    continue
+                if row.get("detail") and row["detail"] != e.get("detail"):
+                    # 用户在确认时改写了契约要点（自定义契约 / 争议裁决）→ 该值即新基线，
+                    # 记为 `*`：否则下一次入账会拿两侧旧描述比对，把已裁决的条目重新判成争议。
+                    e["detail"] = row["detail"]
+                    e["details"] = {"*": row["detail"]}
+                if row.get("status"):
+                    e["status"] = row["status"]
+                if row.get("version"):
+                    e["version"] = row["version"]
+                    if int(row["version"]) > prev_versions.get(e.get("id"), 1):
+                        revised_ids.append(e.get("id"))
+            state["entries"] = entries
+        if state.get("confirmed_content") is not None:
+            state["confirmed_content"] = new_content
+        if state.get("draft_content") is not None:
+            state["draft_content"] = new_content
+        state["updated_at"] = datetime.now().isoformat()
+        if is_ledger:
+            # 全部条目闭环 → 台账整体转 confirmed（供看板 / 门禁统一判定）；
+            # 仍有未闭环条目 → 保持 draft，并清掉可能残留的 confirmed_content。
+            status = parse_ledger_status(new_content)
+            unclosed = [k for k, v in status.items() if v != "confirmed"]
+            if status and not unclosed:
+                state["status"] = "confirmed"
+                state["confirmed_content"] = new_content
+                state["confirmed_at"] = state.get("confirmed_at") or datetime.now().isoformat()
+            else:
+                state["status"] = "draft"
+                state.pop("confirmed_at", None)
+        await self.state._persist(requirement_id, stage, state, codebase_id)
+        if is_ledger and revised_ids:
+            # 用户确认时改写了契约 → 条目修订：对端系统下游标 stale + review 范围签名失效
+            await self._propagate_ledger_changes(
+                requirement_id, state.get("entries") or [], revised_ids)
+        elif not is_ledger and stage == self.ledger_source_stage():
+            # 来源阶段（research）的单条待确认项确认后，交互章节内容可能已变化 →
+            # 幂等同步入账（内容签名水位线保证同一份文档只解析一次）。
+            await self._sync_ledger_from_research(requirement_id, codebase_id)
+        return {"stage": stage, "item": item_text,
+                "reconfirmed": is_reconfirm,
+                "confirmed_content": new_content,
+                "confirmation_input": confirmation_input,
+                "ledger_entry": routed_entry,
+                "codebase_id": codebase_id or ""}

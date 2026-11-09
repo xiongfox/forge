@@ -1,0 +1,31 @@
+forge
+Copyright (c) 2026 xiongfox
+
+This project is licensed under the MIT License. The full license text is in the
+LICENSE file.
+
+-------------------------------------------------------------------------------
+Third-party software
+
+This repository does NOT redistribute third-party source code, binaries, fonts,
+or assets. All dependencies are resolved at install time:
+
+  * Python packages : declared in pyproject.toml, installed via pip.
+  * Node.js packages: declared in webui/package.json, installed via npm.
+
+Their respective licenses are honored by the package managers and upstream
+distributions. No additional attribution is required to use this project as-is.
+
+If you contribute vendored third-party code, assets, or modified copies of
+external works, you MUST:
+  1. Add the original license and copyright notice to this NOTICE file;
+  2. Disclose the source and license in your pull request
+     (see CONTRIBUTING.md -> 开源合规).
+
+-------------------------------------------------------------------------------
+Mermaid diagrams
+
+Some documentation and stage outputs contain Mermaid diagrams rendered in the
+web UI. Mermaid (https://github.com/mermaid-js/mermaid) is an independent
+project distributed under the MIT License and is a runtime dependency of the
+web UI; it is NOT included in this repository.

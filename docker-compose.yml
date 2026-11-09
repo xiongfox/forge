@@ -1,0 +1,57 @@
+# forge 一键启动（骨架）：SurrealDB + 后端 + 前端
+#
+# LLM 网关不在本编排内：forge 默认把请求发往 OpenAI 兼容代理
+# （默认 http://127.0.0.1:4000/v1，可用 FORGE_PROXY_URL 覆盖）。
+#   - 内网部署：复用现有 LiteLLM / 任意 OpenAI 兼容网关；
+#   - 本机：先 `bash start.sh` 起 LiteLLM，再让容器访问宿主机
+#     （Linux 需 host-gateway，已在 forge 服务里声明 extra_hosts）。
+#
+# 首次使用：
+#   cp .env.example .env   # 填入 FORGE_LLM_KEY
+#   docker compose up --build
+
+services:
+  surrealdb:
+    image: surrealdb/surrealdb:2
+    command: ["start", "--log", "info", "--user", "${SURREAL_USER:-root}", "--pass", "${SURREAL_PASS:-root}", "rocksdb:/data/forge.db"]
+    ports:
+      - "8001:8000"
+    volumes:
+      - surreal_data:/data
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--endpoint", "http://127.0.0.1:8000"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  forge:
+    build: .
+    environment:
+      SURREALDB_URL: ws://surrealdb:8000/rpc
+      FORGE_PORT: "8011"
+      # 容器内的 127.0.0.1 不是宿主机，必须显式指向网关
+      FORGE_PROXY_URL: ${FORGE_PROXY_URL:-http://host.docker.internal:4000/v1}
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8011:8011"
+    volumes:
+      # 本地文件兜底状态 / 上传附件持久化
+      - ./data:/app/data
+      - ./attachments:/app/attachments
+    depends_on:
+      surrealdb:
+        condition: service_healthy
+
+  webui:
+    build: ./webui
+    ports:
+      - "5173:80"
+    depends_on:
+      - forge
+
+volumes:
+  surreal_data:

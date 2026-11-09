@@ -1,0 +1,294 @@
+// 阶段运行流式消费（与后端「后台执行 + 可订阅/重连」模型对齐）。
+//
+// 后端模型：POST /api/stage/run/{stage} 启动一条独立后台任务（与连接解耦，页面刷新/关闭后
+// 仍继续跑完并落库），该接口仅订阅并转发事件流；GET /api/stage/run/{stage}/stream 用于
+// 断线/刷新后重新订阅同一后台任务（从 cursor 补发缓冲事件并实时续看）。
+//
+// 事件形态（每行 `data: {...}`）：
+//   {content} / {done:true} / {error} / {type:"thought"} /
+//   {type:"blocked_pending", items, message} / {type:"own_pending_blocked", ...} /
+//   {type:"review_config_required"|"review_collect_failed"|"review_scope_unconfirmed", ...}
+//
+// A6：连接生命周期
+//  - 每条流可传 signal，切需求 / 卸载时由上层 abort；abort 不报「运行失败」、不自动续订；
+//  - client_id 让服务端替换同一客户端的旧订阅，防止双流并存导致正文翻倍；
+//  - 断线续订统一在 connectStageRun 的单循环里做，退避 + 「无新事件」上限防止空转轮询。
+
+import type { ForgeRequestInit } from "./requestTimeout";
+
+export interface PendingItem {
+  stage: string;
+  stageName: string;
+  text: string;
+  suggestion?: string;
+  impact?: string;
+  // 「需输入」类事项：模型无法替用户决策，需用户提供具体资料（如标准字典 / 字段映射）
+  needs_input?: boolean;
+  input_hint?: string;
+}
+
+export interface RunHandlers {
+  onChunk: (text: string) => void;
+  // 模型思考过程（Qwen3 / DeepSeek-R1 等 reasoning）：可折叠展示用，不计入草稿
+  onThought?: (text: string) => void;
+  // 阶段状态播报（如「进入阶段 / 评审范围 / 缺章自愈」）：仅作状态条展示，不计入实时产出
+  // （区别于 onChunk 的文档正文），因此不会提前把思考过程（S0）收起。
+  onBanner?: (text: string) => void;
+  onDone?: () => void;
+  onError?: (msg: string) => void;
+  onBlocked?: (items: PendingItem[]) => void;
+  // review 阶段：未配置评审范围（本地地址 / 分支 / 时间范围）→ 前端弹配置窗
+  onReviewConfigRequired?: () => void;
+  // review 阶段：按配置采集代码失败（路径 / 分支 / 时间窗等问题）→ 前端提示错误
+  onReviewCollectFailed?: (msg: string) => void;
+  // review 阶段：评审范围（4 要素）尚未确认 → 提示用户先确认范围
+  onReviewScopeUnconfirmed?: (msg: string) => void;
+}
+
+export interface ConnectStageRunOptions {
+  stage: string;
+  requirementId: string;
+  provider?: string | null;
+  model?: string | null;
+  // 执行模式（self=自研 / shell=执行器）与执行器 CLI（claude）
+  mode?: string | null;
+  shellCli?: string | null;
+  /** true=仅订阅（GET /stream，用于重连/刷新续看）；false=启动运行（POST /run）。 */
+  subscribeOnly?: boolean;
+  /** 订阅时从哪个事件序号开始补发（用于断线后续看，避免重复接收）。 */
+  cursor?: number;
+  /** 选中某一「系统」（代码库）运行阶段时传入：使 research/plan/design 聚焦该代码库，
+   *  而非跨库合一。缺省为空 = 全部代码库（现有行为）。 */
+  codebaseId?: string | null;
+  /** 运行模式：run（普通运行）/ reflection_fix（依据上一轮反思改进重跑，F2/F7）。
+   *  非空时作为 fix_mode 查询参数传给后端，驱动差分反馈注入与迭代序号递增。 */
+  fixMode?: "run" | "reflection_fix" | "section_fill" | null;
+  /** 取消信号：abort 后本流与它的自动续订链立即静默终止（A6）。 */
+  signal?: AbortSignal;
+  /** 同一浏览器标签页的稳定标识：服务端据此替换残留的旧订阅（A6）。 */
+  clientId?: string;
+  handlers: RunHandlers;
+}
+
+/** 把一条已解析的 SSE 事件派发到 handlers（门禁 / 思考 / 正文 / 终态）。返回是否终态。 */
+function dispatch(ev: any, handlers: RunHandlers): boolean {
+  if (ev.type === "blocked_pending") {
+    handlers.onBlocked?.(ev.items || []);
+    return true;
+  }
+  // 跨系统交互契约台账门禁：items 的 stage 为 interaction_ledger（虚拟阶段，无阶段卡片），
+  // 由上层识别后打开台账弹窗逐条确认。
+  if (ev.type === "interaction_ledger_blocked") {
+    handlers.onBlocked?.(ev.items || []);
+    return true;
+  }
+  if (ev.type === "own_pending_blocked") {
+    const items = (ev.items || []).map((it: any) => ({
+      ...it,
+      stage: ev.stage,
+      stageName: "Build · 构建",
+    }));
+    handlers.onBlocked?.(items);
+    return true;
+  }
+  if (ev.type === "review_config_required") {
+    handlers.onReviewConfigRequired?.();
+    return true;
+  }
+  if (ev.type === "review_collect_failed") {
+    handlers.onReviewCollectFailed?.(String(ev.message || "代码采集失败"));
+    return true;
+  }
+  if (ev.type === "review_scope_unconfirmed") {
+    handlers.onReviewScopeUnconfirmed?.(String(ev.message || "评审范围待确认"));
+    return true;
+  }
+  if (ev.error) {
+    handlers.onError?.(String(ev.error));
+    return true;
+  }
+  if (ev.type === "thought") {
+    handlers.onThought?.(String(ev.text || ""));
+    return false;
+  }
+  // banner / notice 均为「状态播报」：只进状态条，不进实时产出（避免阶段刚启动就
+  // 因这行播报把思考过程提前收起）。notice 是 shell 执行器与旧事件的既有类型，一并兼容。
+  if (ev.type === "banner" || ev.type === "notice") {
+    handlers.onBanner?.(String(ev.text || ""));
+    return false;
+  }
+  if (ev.content) handlers.onChunk(String(ev.content));
+  if (ev.done) {
+    handlers.onDone?.();
+    return true;
+  }
+  return false;
+}
+
+export interface StreamOutcome {
+  /** 已收到终态事件 / 出错 / 被取消，无需再续订 */
+  terminal: boolean;
+  /** 已消费的事件序号，用作下次订阅的 cursor */
+  cursor: number;
+}
+
+/** 消费一条 SSE 响应体：逐行解析 data，派发事件；返回终态与 cursor。 */
+async function consumeStageStream(
+  body: ReadableStream<Uint8Array>,
+  opts: ConnectStageRunOptions,
+  startCursor: number
+): Promise<StreamOutcome> {
+  const handlers = opts.handlers;
+  const reader = body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  let cursor = startCursor;
+  try {
+    while (true) {
+      if (opts.signal?.aborted) return { terminal: true, cursor };
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop() || "";
+      for (const line of lines) {
+        const t = line.trim();
+        if (!t.startsWith("data:")) continue;
+        const payload = t.slice(5).trim();
+        if (!payload) continue;
+        let ev: any;
+        try {
+          ev = JSON.parse(payload);
+        } catch {
+          continue; // 忽略半包
+        }
+        cursor += 1;
+        if (dispatch(ev, handlers)) {
+          return { terminal: true, cursor };
+        }
+      }
+    }
+  } catch (e) {
+    // 切需求 / 卸载触发的 abort 不是「运行失败」，静默结束且不触发续订
+    if (opts.signal?.aborted) return { terminal: true, cursor };
+    handlers.onError?.(e instanceof Error ? e.message : String(e));
+    return { terminal: true, cursor };
+  } finally {
+    // 终态 / 取消时主动 cancel 读端，避免未读完的响应体把 TCP 连接一直挂着
+    try { void reader.cancel().catch(() => undefined); } catch { /* 流已关闭 */ }
+    try { reader.releaseLock(); } catch { /* 流已关闭 */ }
+  }
+  return { terminal: false, cursor };
+}
+
+/** 构造流的 URL：订阅补发 cursor、系统、客户端标识都参与查询串。 */
+function buildStreamUrl(opts: ConnectStageRunOptions, subscribeOnly: boolean, cursor: number): string {
+  const { stage, requirementId } = opts;
+  const p = new URLSearchParams({ requirement_id: requirementId });
+  if (subscribeOnly) {
+    p.set("cursor", String(cursor));
+    if (opts.codebaseId) p.set("codebase_id", opts.codebaseId);
+    if (opts.clientId) p.set("client_id", opts.clientId);
+    return `/api/stage/run/${encodeURIComponent(stage)}/stream?${p.toString()}`;
+  }
+  if (opts.provider) p.set("provider", opts.provider);
+  if (opts.model) p.set("model", opts.model);
+  if (opts.mode) p.set("mode", opts.mode);
+  if (opts.mode === "shell" && opts.shellCli) p.set("shell_cli", opts.shellCli);
+  if (opts.codebaseId) p.set("codebase_id", opts.codebaseId);
+  if (opts.fixMode && opts.fixMode !== "run") p.set("fix_mode", opts.fixMode);
+  if (opts.clientId) p.set("client_id", opts.clientId);
+  return `/api/stage/run/${encodeURIComponent(stage)}?${p.toString()}`;
+}
+
+/** 断线后探测后台任务是否仍在运行（只有仍在跑才值得续订）。 */
+async function probeRunning(opts: ConnectStageRunOptions): Promise<boolean> {
+  try {
+    const init: ForgeRequestInit = { signal: opts.signal };
+    const stRes = await fetch(
+      `/api/stage/run/${encodeURIComponent(opts.stage)}/status?requirement_id=${encodeURIComponent(opts.requirementId)}` +
+        (opts.codebaseId ? `&codebase_id=${encodeURIComponent(opts.codebaseId)}` : ""),
+      init
+    );
+    if (!stRes.ok) return false;
+    const st = await stRes.json();
+    return !!(st && st.running);
+  } catch {
+    return false;   // 探测失败不向上抛，也不无限续订
+  }
+}
+
+/** 可中断退避：返回 false 表示等待期间被取消。 */
+function interruptibleDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve(false);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** 连续「断开且无新事件」达此上限即停止续订，避免空转高频轮询；有进展会清零。 */
+export const MAX_STALE_RECONNECTS = 30;
+
+/** 统一的阶段运行连接入口：启动运行（POST）或订阅续看（GET），并自动、有界地重连。 */
+export async function connectStageRun(opts: ConnectStageRunOptions): Promise<void> {
+  const { handlers, signal } = opts;
+  let subscribeOnly = !!opts.subscribeOnly;
+  let cursor = opts.cursor ?? 0;
+  let stale = 0;
+
+  while (!signal?.aborted) {
+    const init: ForgeRequestInit = {
+      method: subscribeOnly ? "GET" : "POST",
+      signal,
+      forgeTimeoutMs: 0,   // SSE 是长流，绝不套用普通请求超时
+    };
+    let res: Response;
+    try {
+      res = await fetch(buildStreamUrl(opts, subscribeOnly, cursor), init);
+    } catch (e) {
+      if (signal?.aborted) return;
+      handlers.onError?.(e instanceof Error ? e.message : String(e));
+      return;
+    }
+    if (!res.ok || !res.body) {
+      // 启动运行时若后端已在跑 → 改为订阅续看（同一需求同一阶段不可并发）
+      if (res.status === 409 && !subscribeOnly) {
+        subscribeOnly = true;
+        cursor = 0;
+        continue;
+      }
+      if (res.status === 404 && subscribeOnly) {
+        return; // 无进行中的会话（如刷新发生在运行已结束后）
+      }
+      handlers.onError?.(`请求失败 HTTP ${res.status}`);
+      return;
+    }
+
+    const prevCursor = cursor;
+    const outcome = await consumeStageStream(res.body, opts, prevCursor);
+    cursor = outcome.cursor;
+    if (outcome.terminal || signal?.aborted) return;
+
+    // 非终态断开：仅当后端仍在运行才续订，且从已消费 cursor 接着看
+    if (!(await probeRunning(opts)) || signal?.aborted) return;
+    // 本轮收到过新事件就清零；只有「反复断开 + 零进展」才累计为空转
+    const progressed = cursor > prevCursor;
+    stale = progressed ? 0 : stale + 1;
+    if (stale > MAX_STALE_RECONNECTS) {
+      handlers.onError?.("运行流反复断开且无新事件，已停止自动续订；可刷新页面重试");
+      return;
+    }
+    const keepGoing = await interruptibleDelay(Math.min(300 + stale * 200, 2000), signal);
+    if (!keepGoing) return;
+    subscribeOnly = true;
+  }
+}

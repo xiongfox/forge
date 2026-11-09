@@ -1,0 +1,325 @@
+"""forge · 跨系统交互契约台账（需求级虚拟阶段 `interaction_ledger`）。
+
+这不是「第 7 个可见阶段」，而是一层**需求级共享产物**，横向楔在「各系统各自跑管道」之上：
+
+  生产：各系统 Research 确认（阶段确认 / 单条待确认项确认）→ 解析其「跨代码库数据交互」
+        章节表格 → 与账本现有条目归并（新增 / 一致跳过 / 冲突标记）
+  存储：stage_states(需求, "interaction_ledger", None) —— 全局作用域（codebase_id=None），
+        直接复用 StageStateStore._persist / 双写（draft/confirmed）/ 共享记录回落，零新表
+  内容：Markdown 表格（ID | 对端系统 | 接口/事件 | 契约要点 | 版本 | 状态）
+        + `## 待确认事项` / `## 已确认事项` 勾选清单（沿用阶段产出的既有格式）
+  消费：Plan / Design / Build prompt 注入 `{interaction_ledger}` 投影块
+  传导：条目修订（含争议裁决）→ 对端系统自 plan 起标记 stale + review-scope 签名失效
+  门禁：sdlc.yaml 阶段级 `require_ledger_confirmed` 开关，本系统涉及的 draft/conflict 条目
+        未闭环则拦截运行与确认
+  确认：条目级确认 → 复用 confirm_pending_item 机制，并新增 confirm_interaction_entry 直连入口
+
+关键约定（修改本模块前必读）：
+
+1. **一律 codebase_id=None**。台账属于「系统之间」，任何按系统读写都会产生影子副本，
+   让 A、B 两个系统看到不同的契约。`get_ledger_state` 只读共享槽。
+2. **单一事实源是文档里的勾选清单，不是 entries 的状态字段**。表格「状态」列与两个清单章节
+   由同一份 entries 渲染；确认动作只勾选清单，再由 `resync_ledger_table` 回写表格状态列。
+   读取时用 `entries_with_status` 把文档状态叠回 entries，避免两处状态漂移。
+   反向的例外只有一处：用户直接改表格（UI 未开放，但历史数据 / 手工修数据可能）时，
+   **表格值优先**——`confirm_interaction_entry` 会先用 `parse_ledger_rows` 把表格读回来再落库。
+3. **条目 ID 是「路径编码」：`C-<流码>.<系统路由>.<接口码>`**（见 `_classify_entry`）。
+   流码来自 research 的 `flow` 声明（如「下单→XD」），系统路由是从流起点累积到点被调方的
+   短码（如 `GW.OD.PA`），接口码保证同边多接口不撞。ID 的前缀即其上游边，从而「在二元条目上
+   直接看出多元依赖」。无流归属的孤立契约退化为 `C-<调用方码>.<被调方码>.<接口码>`。
+   ID 仍保持稳定可追溯（同一拓扑派生结果恒定，重跑 research 不漂移），但**不再按序号发号**，
+   因此删除条目不会留下「不复用」的空洞。归并**仍不按 ID 匹配**，而是按「接口 + 无序系统对」
+   三级匹配（见 `_find_match`），ID 仅在归并后按拓扑派生并回写。
+4. **入账幂等**：以「各系统 research 内容签名」为水位线（state["sources"]），
+   内容没变就不重新解析，重复 GET / 重复确认不会让版本号乱涨。
+5. **归并键 = 接口 + 无序系统对**，因此 A 报「A→B 的 POST /x」与 B 报「B→A 的 POST /x」
+   会收敛为同一条；两侧契约文本不一致即判为「争议（conflict）」，进而不放行下游。
+"""
+
+from .common import (
+    LEDGER_TITLE,
+    LEDGER_TABLE_HEADER,
+    _COL_ID,
+    _COL_PEER,
+    _COL_IFACE,
+    _COL_DETAIL,
+    _COL_VERSION,
+    _COL_STATUS,
+    STATUS_DRAFT,
+    STATUS_CONFIRMED,
+    STATUS_CONFLICT,
+    LEDGER_ENTRY_STATUSES,
+    _STATUS_LABEL,
+    _LABEL_STATUS,
+    _TABLE_ID_RE,
+    _ENTRY_ID_IN_TEXT_RE,
+    _ROW_VERSION_RE,
+    _MERGE_SIM_THRESHOLD,
+    _INTERACTION_HEADING_RE,
+    _EXCLUDE_HEADING_RE,
+    _STRICT_INTERACTION_HEADING_RE,
+    _IFACE_REST_VERB_PATH_RE,
+    _IFACE_REST_PATH_RE,
+    _IFACE_TOPIC_RE,
+    _IFACE_RPC_METHOD_RE,
+    _IFACE_RPC_CLASS_RE,
+    _CATEGORY_RE,
+    _COL_KINDS,
+    _FLOW_RE,
+    _ARROW_RE,
+    _NODE_RE,
+    _LIST_ITEM_RE,
+    _DIR_CHAIN_ARROW_RE,
+    _DIR_CHAIN_BACK_RE,
+    _PSEUDO_NAME_MAX,
+    _CONTRACT_REVISION_RE,
+    _BRACKET_ENTRY_RE,
+    _CELL_SPLIT_RE,
+    _PEER_SPLIT_RE,
+    _DIRECTION_SEG_RE,
+    _ARROW_FORWARD_RE,
+    _ARROW_BACKWARD_RE,
+    _CALLER_LABEL_RE,
+    _CALLEE_LABEL_RE,
+    _SELF_ALIASES,
+    _EVIDENCE_SEG_RE,
+    _CODE_PATH_RE,
+    _CODE_SYMBOL_RE,
+    _REQUIRED_COLS,
+    _PROJECTION_TAIL,
+    _PROJECTION_HEADING_RE,
+    _PROJECTION_TAIL_ANCHOR,
+    _HEADING_RE,
+    _CHECKLIST_SECTION_RE,
+    _LEDGER_LIST_ITEM_RE,
+    _LEGACY_ID_RE,
+    _split_top,
+    _strip_name_noise,
+    _name_segments,
+    _split_row,
+    _is_separator_row,
+    _cell,
+    _clip,
+    _direction,
+    render_entry_id,
+    normalize_entry_id,
+    _entry_sort_key,
+    _entry_serial_key,
+    _max_serial,
+    _similar,
+    _contract_core,
+    contract_body_without_direction,
+    _match_binding_name,
+)
+from .flow import (
+    _parse_node,
+    _expand_edges,
+    FlowDef,
+    parse_flow_declarations,
+    _derive_flow_code,
+    _sys_code,
+    _extract_iface,
+    _derive_iface_code,
+    _is_category_only,
+    _classify_entry,
+)
+from .direction import (
+    _direction_chain_nodes,
+    _resolve_chain_node,
+    _chain_flow,
+    _find_binding_in_text,
+    _prose_auto_flows,
+    parse_declared_direction,
+    direction_complete,
+    _ledger_lookup,
+    _ledger_src_peer,
+    _effective_direction_complete,
+    _ledger_satisfies,
+    system_role,
+)
+from .entries import (
+    parse_code_evidence,
+    has_code_evidence,
+    ledger_entry_needs_action,
+    ledger_entry_id_in_text,
+    parse_interaction_entries,
+    parse_interaction_table,
+    _iter_interaction_lines,
+    _map_columns,
+    _resolve_peer,
+)
+from .research import (
+    _iter_table_headers,
+    has_ledger_table_header,
+    _chapter_titles,
+    _has_strict_interaction_chapter,
+    inspect_research_interaction,
+)
+from .render import (
+    render_ledger_table,
+    _pending_item_text,
+    _entry_block,
+    render_ledger_doc,
+    render_flow_view,
+    _ledger_peer_impact,
+    ledger_pending_cards,
+    ledger_confirmed_cards,
+    _ledger_entry_actionable,
+    purge_ledger_from_document,
+    _ledger_downstream_stages,
+    render_ledger_projection,
+)
+from .rows import (
+    parse_ledger_rows,
+    parse_ledger_status,
+    ledger_auto_ingest_allowed,
+    archive_ledger_content,
+    resync_ledger_table,
+)
+from .merge import (
+    _pair_compatible,
+    _find_match,
+    merge_entries,
+)
+from .mixin_state import LedgerStateMixin
+from .mixin_sync import LedgerSyncMixin
+from .mixin_mutation import LedgerMutationMixin
+from .mixin_confirm import LedgerConfirmMixin
+from .mixin_gate import LedgerGateMixin
+from .mixin import StageLedgerMixin
+from ..stage_config import LEDGER_STAGE_ID, RESEARCH_STAGE_ID
+
+__all__ = [
+    "FlowDef",
+    "LEDGER_ENTRY_STATUSES",
+    "LEDGER_STAGE_ID",
+    "LEDGER_TABLE_HEADER",
+    "LEDGER_TITLE",
+    "RESEARCH_STAGE_ID",
+    "STATUS_CONFIRMED",
+    "STATUS_CONFLICT",
+    "STATUS_DRAFT",
+    "StageLedgerMixin",
+    "_ARROW_BACKWARD_RE",
+    "_ARROW_FORWARD_RE",
+    "_ARROW_RE",
+    "_BRACKET_ENTRY_RE",
+    "_CALLEE_LABEL_RE",
+    "_CALLER_LABEL_RE",
+    "_CATEGORY_RE",
+    "_CELL_SPLIT_RE",
+    "_CHECKLIST_SECTION_RE",
+    "_CODE_PATH_RE",
+    "_CODE_SYMBOL_RE",
+    "_COL_DETAIL",
+    "_COL_ID",
+    "_COL_IFACE",
+    "_COL_KINDS",
+    "_COL_PEER",
+    "_COL_STATUS",
+    "_COL_VERSION",
+    "_CONTRACT_REVISION_RE",
+    "_DIRECTION_SEG_RE",
+    "_DIR_CHAIN_ARROW_RE",
+    "_DIR_CHAIN_BACK_RE",
+    "_ENTRY_ID_IN_TEXT_RE",
+    "_EVIDENCE_SEG_RE",
+    "_EXCLUDE_HEADING_RE",
+    "_FLOW_RE",
+    "_HEADING_RE",
+    "_IFACE_REST_PATH_RE",
+    "_IFACE_REST_VERB_PATH_RE",
+    "_IFACE_RPC_CLASS_RE",
+    "_IFACE_RPC_METHOD_RE",
+    "_IFACE_TOPIC_RE",
+    "_INTERACTION_HEADING_RE",
+    "_LABEL_STATUS",
+    "_LEDGER_LIST_ITEM_RE",
+    "_LEGACY_ID_RE",
+    "_LIST_ITEM_RE",
+    "_MERGE_SIM_THRESHOLD",
+    "_NODE_RE",
+    "_PEER_SPLIT_RE",
+    "_PROJECTION_HEADING_RE",
+    "_PROJECTION_TAIL",
+    "_PROJECTION_TAIL_ANCHOR",
+    "_PSEUDO_NAME_MAX",
+    "_REQUIRED_COLS",
+    "_ROW_VERSION_RE",
+    "_SELF_ALIASES",
+    "_STATUS_LABEL",
+    "_STRICT_INTERACTION_HEADING_RE",
+    "_TABLE_ID_RE",
+    "_cell",
+    "_chain_flow",
+    "_chapter_titles",
+    "_classify_entry",
+    "_clip",
+    "_contract_core",
+    "_derive_flow_code",
+    "_derive_iface_code",
+    "_direction",
+    "_direction_chain_nodes",
+    "_effective_direction_complete",
+    "_entry_block",
+    "_entry_serial_key",
+    "_entry_sort_key",
+    "_expand_edges",
+    "_extract_iface",
+    "_find_binding_in_text",
+    "_find_match",
+    "_has_strict_interaction_chapter",
+    "_is_category_only",
+    "_is_separator_row",
+    "_iter_interaction_lines",
+    "_iter_table_headers",
+    "_ledger_downstream_stages",
+    "_ledger_entry_actionable",
+    "_ledger_lookup",
+    "_ledger_peer_impact",
+    "_ledger_satisfies",
+    "_ledger_src_peer",
+    "_map_columns",
+    "_match_binding_name",
+    "_max_serial",
+    "_name_segments",
+    "_pair_compatible",
+    "_parse_node",
+    "_pending_item_text",
+    "_prose_auto_flows",
+    "_resolve_chain_node",
+    "_resolve_peer",
+    "_similar",
+    "_split_row",
+    "_split_top",
+    "_strip_name_noise",
+    "_sys_code",
+    "archive_ledger_content",
+    "direction_complete",
+    "has_code_evidence",
+    "has_ledger_table_header",
+    "inspect_research_interaction",
+    "ledger_auto_ingest_allowed",
+    "ledger_confirmed_cards",
+    "ledger_entry_id_in_text",
+    "ledger_entry_needs_action",
+    "ledger_pending_cards",
+    "merge_entries",
+    "normalize_entry_id",
+    "parse_code_evidence",
+    "parse_declared_direction",
+    "parse_flow_declarations",
+    "parse_interaction_entries",
+    "parse_interaction_table",
+    "parse_ledger_rows",
+    "parse_ledger_status",
+    "contract_body_without_direction",
+    "purge_ledger_from_document",
+    "render_entry_id",
+    "render_flow_view",
+    "render_ledger_doc",
+    "render_ledger_projection",
+    "render_ledger_table",
+    "resync_ledger_table",
+    "system_role",
+]

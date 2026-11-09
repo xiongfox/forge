@@ -1,0 +1,130 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+/* 设计令牌（中性 slate + 蓝色强调） */
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-brand: var(--brand);
+  --color-brand-foreground: var(--brand-foreground);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-pending: var(--pending);
+  --color-pending-soft: var(--pending-soft);
+  --radius: 0.625rem;
+}
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.985 0 0);
+  --foreground: oklch(0.205 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.205 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.205 0 0);
+  --primary: oklch(0.205 0 0);
+  --primary-foreground: oklch(0.985 0 0);
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  --muted-foreground: oklch(0.556 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: oklch(0.708 0 0);
+
+  /* forge 品牌色（蓝） */
+  --brand: oklch(0.58 0.18 256);
+  --brand-foreground: oklch(0.985 0 0);
+  --ok: oklch(0.55 0.16 150);
+  --ok-soft: oklch(0.96 0.04 150);
+  --warn: oklch(0.7 0.15 70);
+  --warn-soft: oklch(0.97 0.05 80);
+  --bad: oklch(0.6 0.22 25);
+  --bad-soft: oklch(0.97 0.03 25);
+  --pending: oklch(0.62 0 0);
+  --pending-soft: oklch(0.96 0 0);
+}
+
+.dark {
+  --background: oklch(0.178 0.01 256);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.215 0.012 256);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.215 0.012 256);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: oklch(0.922 0 0);
+  --primary-foreground: oklch(0.205 0 0);
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: oklch(0.556 0 0);
+
+  --brand: oklch(0.65 0.18 256);
+  --brand-foreground: oklch(0.985 0 0);
+  --ok: oklch(0.65 0.16 150);
+  --ok-soft: oklch(0.25 0.04 150);
+  --warn: oklch(0.78 0.15 70);
+  --warn-soft: oklch(0.28 0.05 80);
+  --bad: oklch(0.7 0.22 25);
+  --bad-soft: oklch(0.28 0.03 25);
+  --pending: oklch(0.7 0 0);
+  --pending-soft: oklch(0.3 0 0);
+}
+
+@layer base {
+  * { @apply border-border outline-ring/50; }
+  body { @apply bg-background text-foreground; }
+}
+
+/* 隐藏滚动条但保留滚动（用于侧栏/阅读区） */
+.thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.thin-scroll::-webkit-scrollbar-thumb { background: rgba(120,130,150,.3); border-radius: 8px; }
+.thin-scroll::-webkit-scrollbar-track { background: transparent; }
+
+/* 自定义 prose 微调 */
+.prose-forge { @apply prose-slate max-w-none; }
+/* 暗色下文档正文强制走语义前景色（近白），确保「暗黑背景 + 白字」。
+   注意：prose-invert 的完整反色由 MarkdownView 上的运行时类 `dark:prose-invert` 提供
+   （@apply 无法内联 typography 插件 prose-invert 的复合 :where 规则）；这里的显式规则
+   作为正文 / 标题白字的兜底。 */
+.dark .prose-forge { color: var(--foreground); }
+.dark .prose-forge :where(h1,h2,h3,h4,h5,h6,strong,th,b) { color: var(--foreground); }
+.dark .prose-forge :where(a) { color: var(--brand); }
+.prose-forge :where(h1,h2,h3,h4) { @apply font-bold tracking-tight scroll-mt-4; }
+.prose-forge :where(h2) { @apply text-lg border-b border-border pb-1 mt-5; }
+.prose-forge :where(code):not(:where(pre code)) { @apply bg-muted text-muted-foreground rounded px-1 py-0.5 text-[.85em]; }
+.prose-forge :where(pre) { @apply bg-slate-950 text-slate-100 rounded-lg; }
+.prose-forge :where(table) { @apply text-sm; }

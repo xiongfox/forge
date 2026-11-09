@@ -1,0 +1,144 @@
+"""ForgeDB 核心：连接 / 查询原语 / schema。"""
+
+import os
+import logging
+
+from typing import (
+    Dict,
+    Any,
+)
+from surrealdb import (
+    AsyncSurreal,
+    RecordID,
+)
+
+from .common import (
+    norm_mid,
+    record_id_to_str,
+    safe_rid,
+)
+
+logger = logging.getLogger(__name__)
+
+class ForgeDBCore:
+    """连接管理、查询原语与 schema 初始化。"""
+
+    def __init__(self, db_url: str = None, namespace: str = "test", database: str = "test"):
+        self.db_url = db_url or os.environ.get("SURREALDB_URL", "ws://127.0.0.1:8001/rpc")
+        # P3-1：凭据从环境变量读取，缺省回落 root/root（仅绑 127.0.0.1 风险可控）。
+        # 生产/共享环境请通过 SURREAL_USER / SURREAL_PASS 覆盖为强口令。
+        self.user = os.environ.get("SURREAL_USER", "root")
+        self.password = os.environ.get("SURREAL_PASS", "root")
+        self.namespace = namespace
+        self.database = database
+        # P1-8：复用单个 AsyncSurreal 实例，避免每个方法每次新建 WebSocket 连接。
+        self._client = AsyncSurreal(self.db_url)
+        self._connected = False
+        # G13：schema 一次性初始化成功后置位，避免每次读写都重跑 ~10 条 DEFINE TABLE
+        # （原缓存逻辑在 StageStateStore，现下沉到 DB 实例——所有读写路径共享同一缓存）。
+        self._schema_ready = False
+
+    async def _get_client(self):
+        """懒连接 + 复用单连接；未连接时完成 connect/signin/use，已连接直接返回。"""
+        if not self._connected:
+            await self._client.connect()
+            await self._client.signin({"username": self.user, "password": self.password})
+            await self._client.use(self.namespace, self.database)
+            self._connected = True
+        return self._client
+
+    @staticmethod
+    def _is_conn_error(e: Exception) -> bool:
+        """粗判连接层错误（断连 / 关闭 / 底层 OSError），用于触发重连。"""
+        name = type(e).__name__.lower()
+        return (
+            "connection" in name
+            or "websocket" in name
+            or "closed" in name
+            or isinstance(e, OSError)
+        )
+
+    async def _exec(self, fn):
+        """执行一次 DB 操作（fn 接收 db 并返回协程）。
+
+        连接层错误时重置连接并重连重试一次，保留原「每次调用都重连」的容错性，
+        同时把高频读写的连接开销从 O(调用数) 降到 O(1 次连接)。
+        """
+        try:
+            db = await self._get_client()
+            return await fn(db)
+        except Exception as e:
+            if self._is_conn_error(e):
+                self._connected = False
+                db = await self._get_client()
+                return await fn(db)
+            raise
+
+    @staticmethod
+    def _rid_obj(rid) -> RecordID:
+        """合法 rid 字符串 → RecordID 对象（供参数绑定）。
+
+        先过 safe_rid 白名单（拒绝一切 SurrealQL 元字符），再拆成
+        RecordID(table, id) 交给 query 参数绑定——RecordID 参数走 CBOR
+        序列化为数据值，不进入 SQL 文本，从机制上断绝注入。
+        """
+        s = safe_rid(rid)
+        table, _, ident = s.partition(":")
+        return RecordID(table, ident)
+
+    async def _q(self, query: str, params: Dict[str, Any] = None):
+        """统一查询出口：query 必须是**常量字符串**，外部输入一律走 params 绑定。
+
+        涉及 record id 的查询，用 self._rid_obj(rid) 生成 RecordID 对象作参数
+        （禁止把 id 拼进 query 字符串）。新增查询只允许走本出口，从结构上
+        消灭注入面。WHERE 条件的值同样必须参数化（$t / $u 形式）。
+        """
+        return await self._exec(lambda db: db.query(query, params or {}))
+
+    async def ensure_schema(self):
+        if self._schema_ready:
+            return
+        try:
+            db = await self._get_client()
+            await db.query("DEFINE TABLE IF NOT EXISTS requirements SCHEMALESS;")
+            await db.query("DEFINE TABLE IF NOT EXISTS stage_states SCHEMALESS;")
+            # 需求 ↔ 代码库绑定（git 地址 / 分支 / 本地路径），一个需求可绑多个代码库
+            await db.query("DEFINE TABLE IF NOT EXISTS requirement_codebases SCHEMALESS;")
+            # 阶段提示词自定义覆盖（看板中维护；record id: stage_prompts:<stage>_<key>）
+            await db.query("DEFINE TABLE IF NOT EXISTS stage_prompts SCHEMALESS;")
+            # 每需求 × 每阶段的覆盖层（模型 / 验收标准 / 提示词），record id:
+            # requirement_stage_overrides:<mid>_<stage>
+            await db.query("DEFINE TABLE IF NOT EXISTS requirement_stage_overrides SCHEMALESS;")
+            # 评审配置（review 阶段：本地代码地址 / 分支 / 时间范围），record id: review_configs:<mid>
+            await db.query("DEFINE TABLE IF NOT EXISTS review_configs SCHEMALESS;")
+            # 评审范围确认状态（build 结束后，4 个评审范围要素需用户确认后方可运行评审），
+            # record id: review_scope_states:<mid>，字段：confirmed / signature / snapshot / confirmed_at
+            await db.query("DEFINE TABLE IF NOT EXISTS review_scope_states SCHEMALESS;")
+            # 评审发现（从评审报告抽取的「静态审查问题清单」结构化条目 + 逐条采纳修复状态），
+            # record id: review_findings:<mid>，字段：content_hash / findings[]；findings 每项含
+            # 抽取字段（severity/category/file/line/description/impact/suggestion）与修复状态
+            # （fix_status/fix_diff/fix_error/fix_at）。
+            await db.query("DEFINE TABLE IF NOT EXISTS review_findings SCHEMALESS;")
+            # 用户与认证：users（账号）/ sessions（会话令牌 → 用户）
+            await db.query("DEFINE TABLE IF NOT EXISTS users SCHEMALESS;")
+            await db.query("DEFINE INDEX IF NOT EXISTS unique_username ON users FIELDS username UNIQUE;")
+            await db.query("DEFINE TABLE IF NOT EXISTS sessions SCHEMALESS;")
+            # P1-2：sessions 按 token 检索是每个请求的鉴权路径，无索引 = 全表扫，
+            # 会话量增长后线性退化。加普通索引（token 由 32 字节随机生成，冲突概率
+            # 可忽略，无需 UNIQUE——UNIQUE 还会给登录写入增加额外检查开销）。
+            await db.query("DEFINE INDEX IF NOT EXISTS idx_session_token ON sessions FIELDS token;")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_prompts / requirement_stage_overrides / review_configs / users / sessions 表就绪")
+            self._schema_ready = True
+        except Exception as e:
+            logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")
+            raise
+
+    @staticmethod
+    def _rid_to_str(v) -> str:
+        """见模块级 record_id_to_str（保留方法签名供既有调用）。"""
+        return record_id_to_str(v)
+
+    @staticmethod
+    def _norm_mid(requirement_id) -> str:
+        """见模块级 norm_mid（server.py 等处仍以 `forge_db._norm_mid(...)` 调用，保留方法）。"""
+        return norm_mid(requirement_id)

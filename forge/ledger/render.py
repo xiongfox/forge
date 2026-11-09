@@ -1,0 +1,305 @@
+"""台账渲染：表格 / 文档 / 流程图 / 待确认与已确认卡片。"""
+
+import logging
+import re
+
+from datetime import datetime
+from typing import (
+    Any,
+    Dict,
+    List,
+    Tuple,
+)
+from ..stage_config import (
+    LEDGER_STAGE_ID,
+    RESEARCH_STAGE_ID,
+)
+
+from .common import (
+    LEDGER_TABLE_HEADER,
+    LEDGER_TITLE,
+    STATUS_CONFIRMED,
+    STATUS_CONFLICT,
+    STATUS_DRAFT,
+    _CHECKLIST_SECTION_RE,
+    _ENTRY_ID_IN_TEXT_RE,
+    _HEADING_RE,
+    _LEDGER_LIST_ITEM_RE,
+    _PROJECTION_HEADING_RE,
+    _PROJECTION_TAIL,
+    _PROJECTION_TAIL_ANCHOR,
+    _STATUS_LABEL,
+    _cell,
+    _clip,
+    _direction,
+    _entry_sort_key,
+)
+from .direction import (
+    direction_complete,
+    system_role,
+)
+from .entries import ledger_entry_needs_action
+
+logger = logging.getLogger(__name__)
+
+def render_ledger_table(entries: List[Dict[str, Any]]) -> str:
+    head = "| " + " | ".join(LEDGER_TABLE_HEADER) + " |"
+    sep = "| " + " | ".join(["---"] * len(LEDGER_TABLE_HEADER)) + " |"
+    rows = [head, sep]
+    for e in entries:
+        rows.append("| " + " | ".join([
+            _cell(e.get("id")),
+            _cell(_direction(e)),
+            _cell(e.get("iface")),
+            _cell(e.get("detail")),
+            "v" + str(e.get("version") or 1),
+            _cell(_STATUS_LABEL.get(e.get("status") or STATUS_DRAFT, "待确认")),
+        ]) + " |")
+    return "\n".join(rows)
+
+def _pending_item_text(e: Dict[str, Any]) -> str:
+    flag = "【争议】" if e.get("status") == STATUS_CONFLICT else ""
+    return f"{e.get('id')} 接口契约{flag}：{_direction(e)} · {e.get('iface')}"
+
+def _entry_block(e: Dict[str, Any], confirmed: bool) -> List[str]:
+    """单条台账条目的清单块（主项 + 建议 / 影响 / 确认子行），格式与阶段产出一致。"""
+    block = [f"- [{'x' if confirmed else ' '}] {_pending_item_text(e)}"]
+    block.append(f"  - 建议：采用台账契约「{e.get('detail')}」；如需调整请在确认时填写正确契约")
+    ev = e.get("evidence") or []
+    if ev:
+        block.append("  - 代码依据：" + "、".join(ev)
+                     + "（字段须与 DTO / 请求体定义或校验逻辑一致，代码与描述冲突时以代码为准）")
+    else:
+        block.append("  - 代码依据：⚠️ 缺失——该条未给出接口定义 / DTO / 校验逻辑的位置，"
+                     "须先核对两侧真实代码补全后再确认（禁止按推测字段确认）")
+    if not direction_complete(e):
+        block.append("  - 方向：⚠️ 待标注——须在契约要点写明 `方向：调用方 → 被调方`"
+                     "（以接口定义所在侧 / MQ producer 与 consumer 为准）")
+    if e.get("peer"):
+        block.append(f"  - 影响：对端系统「{e.get('peer')}」的 Plan / Design / Build 须按此契约实现；"
+                     f"本条目确认后方可放行下游")
+    else:
+        block.append("  - 影响：对端系统未识别（待标注），请确认归属后再放行下游")
+    if e.get("note"):
+        block.append(f"  - 影响：{_clip(e.get('note'), 400)}")
+    if confirmed and e.get("confirmation"):
+        block.append(f"  - 确认：{e.get('confirmation')}")
+    return block
+
+def render_ledger_doc(entries: List[Dict[str, Any]], requirement_name: str = "",
+                      revision: int = 0) -> str:
+    """渲染台账文档（表格 + 待确认事项 + 已确认事项）。
+
+    两个清单章节沿用阶段产出的既有格式，因此条目级确认可以**原样复用**
+    `confirm_pending_item`（勾除 `- [ ]` → 迁入「## 已确认事项」）。
+    """
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    pending = [e for e in entries if ledger_entry_needs_action(e)]
+    confirmed = [e for e in entries if not ledger_entry_needs_action(e)]
+    parts: List[str] = [
+        f"# {LEDGER_TITLE}",
+        "",
+        "> 需求级共享产物（虚拟阶段 `interaction_ledger`，不归属任何单一系统）。",
+        "> 由各系统 Research 阶段「跨代码库数据交互」章节自动归并入账；条目级确认后，相关系统方可继续下游。",
+        "> 「对端系统」列形如 `来源系统 → 对端系统`；状态 ∈ 待确认 / 争议 / 已确认；"
+        "> ID 为路径编码（`C-<流码>.<系统路由>.<接口码>`），前缀即上游依赖——在二元条目上直接看多元流向。",
+    ]
+    if requirement_name:
+        parts.append(f"> 需求：{requirement_name}")
+    parts.append(f"> 最后归并：{now}（第 {revision} 次入账，共 {len(entries)} 条）")
+    parts += ["", render_ledger_table(entries), ""]
+    flow_view = render_flow_view(entries)
+    if flow_view:
+        parts += flow_view
+    parts.append("## 待确认事项")
+    parts.append("")
+    if pending:
+        for e in pending:
+            parts.extend(_entry_block(e, confirmed=False))
+    else:
+        parts.append("（无：全部条目已闭环）")
+    parts.append("")
+    parts.append("## 已确认事项")
+    parts.append("")
+    if confirmed:
+        for e in confirmed:
+            parts.extend(_entry_block(e, confirmed=True))
+    else:
+        parts.append("（暂无）")
+    return "\n".join(parts).strip() + "\n"
+
+def render_flow_view(entries: List[Dict[str, Any]]) -> List[str]:
+    """台账文档里的「业务流（宏观路径）」章节：按流分组列出路径编码 ID，宏观流向一目了然。"""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for e in entries:
+        f = e.get("flow") or ""
+        if not f:
+            continue
+        groups.setdefault((e.get("flow_code") or "", f), []).append(e)
+    if not groups:
+        return []
+    lines: List[str] = ["## 业务流（宏观路径）", ""]
+    for (code, name), es in sorted(groups.items()):
+        lines.append(f"### {name}（{code}）")
+        lines.append("")
+        for e in sorted(es, key=_entry_sort_key):
+            lines.append(f"- `{e.get('id')}` {_direction(e)} · {e.get('iface')}")
+        lines.append("")
+    return lines
+
+def _ledger_peer_impact(e: Dict[str, Any]) -> str:
+    """条目「影响」文案：对端系统须按此契约实现、确认后方可放行下游。"""
+    peer = e.get("peer")
+    if peer:
+        return (f"对端系统「{peer}」的 Plan / Design / Build 须按此契约实现；"
+                f"本条目确认后方可放行下游")
+    return "对端系统未识别（待标注），请确认归属后再放行下游"
+
+def ledger_pending_cards(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """待确认 / 争议条目 → 前端「待确认卡片」数据（**一条条目一张卡**）。
+
+    以结构化 `entries` 为唯一事实源，不再从 markdown `confirmed_content` / `draft_content`
+    反解 —— 否则一条实体条目块（主项 + 建议 / 代码依据 / 方向 / 影响 子行）会被拆成多张
+    已确认卡片（见历史 bug：确认一条待确认事项后变成多条已确认事项）。
+
+    `text` 取条目标题（= 渲染出的 `- [ ] C-1 接口契约：…` 主项文案），与文档行精确一致，
+    因此前端「确认此项」回传的 text 能被 `confirm_pending_item` 精准定位到该条目。
+    """
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        if not ledger_entry_needs_action(e):
+            continue
+        out.append({
+            "text": _pending_item_text(e),
+            "suggestion": (e.get("detail") or "").strip(),
+            "impact": _ledger_peer_impact(e),
+            "needs_input": False,
+            "input_hint": "",
+            "confirmation": "",
+            "decision": "",
+        })
+    return out
+
+def ledger_confirmed_cards(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """已确认条目 → 前端「已确认卡片」数据（**一条条目一张卡**）。
+
+    同上：以结构化 `entries` 为唯一事实源。已确认结论 `decision` 优先用用户填入的
+    `confirmation`，未填则沿用契约 `detail`（即直接采纳台账契约）。
+    """
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        if ledger_entry_needs_action(e):
+            continue
+        out.append({
+            "text": _pending_item_text(e),
+            "decision": (e.get("confirmation") or e.get("detail") or "").strip(),
+            "impact": _ledger_peer_impact(e),
+            "suggestion": "",
+            "needs_input": False,
+            "input_hint": "",
+            "confirmation": e.get("confirmation") or "",
+        })
+    return out
+
+def _ledger_entry_actionable(entry: Dict[str, Any], bound_ids: set) -> bool:
+    """条目是否为「本需求内可闭环」的跨系统契约：涉及的全部系统（来源 + 对端）都必须已绑定。
+
+    对端系统未绑定（例如某系统 research 提到「调用订单系统查询余额」，但订单系统
+    已不在绑定代码库列表中）→ 该契约无法在 forge 内闭环，不应投影进任何系统的报告，
+    也不应拦截门禁（否则需求会被一条永远无法确认的悬空契约永久卡住）。
+    以 `systems`（= 来源 id + 对端 id）为判定依据，比单看 `peer_id` 更稳——两个端点
+    任一未绑定即视为悬空。`bound_ids` 为 None 时退化为「不过滤」（纯函数测试 / 不感知绑定）。
+    """
+    syms = entry.get("systems") or []
+    if not syms:
+        return False
+    if bound_ids is None:
+        return True
+    return all(s in bound_ids for s in syms)
+
+def purge_ledger_from_document(text: str) -> str:
+    """从阶段文档里摘除「跨系统交互契约」投影块与台账衍生的待确认项。
+
+    用于「清空台账」/「删除已确认条目」后与各系统文档联动：否则 stale 文档里仍残留
+    已作废的契约 / `[C-xx]` 行，造成「台账已清、文档未清」的割裂。
+
+    两段处理：
+      1) 删除渲染出的投影块——从 `# 跨系统交互契约台账（已确认...）` 标题起，到固定尾注
+         （含「以上契约已与对端系统对齐，直接采用」那一段）止；若尾注缺失（文档被手工改动），
+         则删到下一个标题为止，避免把后续章节一并删掉；
+      2) 在 `## 待确认事项` / `## 已确认事项` / 「已确认决策」章节内，删除仍引用 `[C-xx]`
+         的列表项（台账衍生的待确认 / 已确认条目），其余章节不受影响。
+    """
+    if not text:
+        return text
+    lines = text.split("\n")
+
+    # Pass 1：去除投影块
+    p1: List[str] = []
+    in_block = False
+    for line in lines:
+        if in_block:
+            if _PROJECTION_TAIL_ANCHOR in line:
+                in_block = False
+                continue
+            if _HEADING_RE.match(line):
+                in_block = False
+                p1.append(line)
+                continue
+            continue
+        if _PROJECTION_HEADING_RE.match(line):
+            in_block = True
+            continue
+        p1.append(line)
+
+    # Pass 2：章节内删除 `[C-xx]` 列表项
+    p2: List[str] = []
+    in_checklist = False
+    for line in p1:
+        if _HEADING_RE.match(line):
+            in_checklist = bool(_CHECKLIST_SECTION_RE.search(line))
+            p2.append(line)
+            continue
+        if in_checklist and _LEDGER_LIST_ITEM_RE.match(line) and _ENTRY_ID_IN_TEXT_RE.search(line):
+            continue
+        p2.append(line)
+
+    out = "\n".join(p2).strip("\n")
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return (out + "\n") if out else ""
+
+def _ledger_downstream_stages(self) -> List[str]:
+    """消费台账投影的下游阶段（research 不消费、台账本身除外）。"""
+    return [s["id"] for s in (getattr(self, "stage_order", []) or [])
+            if s.get("id") not in (RESEARCH_STAGE_ID, LEDGER_STAGE_ID)]
+
+def render_ledger_projection(entries: List[Dict[str, Any]], codebase_id: str = None,
+                             stage_id: str = "", bound_ids: set = None) -> str:
+    """渲染 `{interaction_ledger}` 投影块（注入 Plan / Design / Build 提示词）。
+
+    只投影**本系统相关且已确认且对端已绑定**的条目（未闭环条目由门禁拦截，不应流到下游
+    当既成事实；对端未绑定的悬空契约则既不投影也不拦门禁）；detail 在 research / plan 阶段
+    截断到 120 字符（省 token），design / build 给全文（要照此施工）。无条目 → 返回空串，
+    且**不输出任何残留标题**（调用方模板里只放占位符）。
+    """
+    if not entries or not codebase_id:
+        return ""
+    involved = [e for e in entries
+                if codebase_id in (e.get("systems") or [])
+                and (e.get("status") or "") == STATUS_CONFIRMED
+                and _ledger_entry_actionable(e, bound_ids)]
+    if not involved:
+        return ""
+    truncate = stage_id in (RESEARCH_STAGE_ID, "plan")
+    lines = [
+        "# 跨系统交互契约台账（已确认，跨系统唯一事实源，直接采用）",
+        "",
+    ]
+    for e in involved:
+        detail = _clip(e.get("detail"), 120) if truncate else (e.get("detail") or "")
+        role = system_role(e, codebase_id)
+        arrow = _direction(e)
+        role_note = f"；{role}" if role else ""
+        lines.append(f"- **[{e.get('id')}]** {e.get('iface')} — 方向：{arrow}{role_note} — {detail}")
+    lines += ["", _PROJECTION_TAIL]
+    return "\n".join(lines) + "\n"

@@ -1,0 +1,14 @@
+# forge 运行时依赖（与 pyproject.toml 保持一致；版本取自已验证的 .venv）
+# 安装：pip install -r requirements.txt
+# 开发依赖：pip install -e ".[dev]"
+
+fastapi==0.143.0
+uvicorn[standard]==0.54.0
+surrealdb==2.0.0
+httpx==0.28.1
+PyYAML==6.0.3
+pydantic==2.14.0
+python-multipart==0.0.32
+
+# 可选：本地 LiteLLM 网关（run_litellm.py / start.sh 使用）
+# litellm==1.106.0

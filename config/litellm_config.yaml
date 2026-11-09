@@ -1,0 +1,43 @@
+# =============================================================================
+# LiteLLM 代理配置文件 —— forge 的统一 LLM 网关
+# -----------------------------------------------------------------------------
+# ⚠️ 重要变更（架构审查 F1 / F3 / F5 / F6 整改后）：
+#   model_list（模型路由表）**不再手工维护**——由 forge 在代理启动时从
+#   config/providers.yaml 单一事实来源自动投影生成（见 forge/litellm_config_builder.py），
+#   生成结果落在 .tmp/litellm_config.generated.yaml（已被 .gitignore 排除）。
+#   本文件现在只保留 **general_settings（通用设置）** 与说明文档；改模型 / 供应商请改
+#   providers.yaml，然后 `python run_litellm.py`（或 `bash start.sh`）重启代理。
+#
+# 路由方式（别名路由，密钥不下请求体 —— F5）：
+#   - 自研(self) 路径：forge 按「供应商 + 模型名」拼出代理别名 "<provider>/<model>"
+#     （如 lan_gateway/chat）发给本地代理（127.0.0.1:4000/v1/chat/completions），
+#     请求体**不含** api_base / api_key；代理按生成的 model_list 查表转发到真实后端，
+#     上游 api_key 由代理侧持有（服务端，与本地 master_key 解耦，F3）。
+#   - 执行器(shell) 路径（Claude Code）：CLI 发模型裸别名（如 chat /
+#     qwen2.5-72b-instruct）到 /v1/messages，由代理按 model_list 同名别名路由。
+#
+# general_settings 字段说明：
+#   - master_key：本地代理 master_key（仅管本地鉴权），由 run_litellm.py 注入
+#     （FORGE_PROXY_MASTER_KEY，缺省回落 FORGE_LLM_KEY），**不在本文件写密钥字面量**。
+#   - allow_client_side_credentials：保留请求级动态路由开关，默认开启以兼容
+#     「直连 / override 供应商」。部署到不可信网络时请置 false（此时所有路由必须
+#     经 model_list，forge 已全量生成覆盖）。
+#   - dangerously_permit_weak_or_unset_master_key / allow_requests_on_base_url：
+#     本机开发便利开关（仅限本机 / 内网可信部署）。
+# =============================================================================
+
+general_settings:
+  # 本地代理 master_key：仅管本地鉴权，与上游网关密钥解耦（详见 run_litellm.py）。
+  # 实际值由环境变量 FORGE_PROXY_MASTER_KEY（缺省回落 FORGE_LLM_KEY）在启动时注入，
+  # 此处仅作占位，run_litellm.py 生成运行时配置时会覆盖。
+  master_key: ${FORGE_LLM_KEY}
+  # 允许弱 master_key（本机开发用，避免强密钥校验报错）
+  dangerously_permit_weak_or_unset_master_key: true
+  # 允许任意来源（看板 dev 端口 5173 经代理访问 /api）；仅本机演示用。
+  allow_requests_on_base_url: true
+  # 请求级动态路由开关（F2 整改）：关闭。所有路由已由 providers.yaml 单一事实来源
+  # 投影生成到 model_list（含自研 namespaced 别名 + 执行器裸别名 + 档位兜底），
+  # 关闭后代理不再接受请求体里的 api_base / api_key，从根本上消除「代理被当开放转发器」
+  # 导致的 SSRF / 密钥转发面。自研路径已改为只发别名、不再下发上游密钥（F5），
+  # 故关闭不影响任何既有路由。如需临时恢复「直连 / override 供应商」再置 true。
+  allow_client_side_credentials: false
