@@ -10,28 +10,32 @@
 #
 # 路由方式（别名路由，密钥不下请求体 —— F5）：
 #   - 自研(self) 路径：forge 按「供应商 + 模型名」拼出代理别名 "<provider>/<model>"
-#     （如 lan_gateway/chat）发给本地代理（127.0.0.1:4000/v1/chat/completions），
+#     （如 ollama/chat）发给本地代理（127.0.0.1:4000/v1/chat/completions），
 #     请求体**不含** api_base / api_key；代理按生成的 model_list 查表转发到真实后端，
-#     上游 api_key 由代理侧持有（服务端，与本地 master_key 解耦，F3）。
+#     上游 api_key 由代理侧持有（服务端，本地代理不做自身授权、无 master_key，F3）。
 #   - 执行器(shell) 路径（Claude Code）：CLI 发模型裸别名（如 chat /
 #     qwen2.5-72b-instruct）到 /v1/messages，由代理按 model_list 同名别名路由。
 #
 # general_settings 字段说明：
-#   - master_key：本地代理 master_key（仅管本地鉴权），由 run_litellm.py 注入
-#     （FORGE_PROXY_MASTER_KEY，缺省回落 FORGE_LLM_KEY），**不在本文件写密钥字面量**。
+#   - master_key：**已移除**——forge 的 LiteLLM 代理不做自身授权，不配置 master_key，
+#     代理以开放模式（open）运行；所有本地请求免鉴权。如需在不可信网络启用鉴权，
+#     请改用独立的带鉴权 LiteLLM 实例，勿直接暴露本机代理。
+#   - dangerously_permit_weak_or_unset_master_key：保险开关，允许 LiteLLM 在「无 master_key」
+#     时正常启动（本机 / 内网可信部署）。
+#   - 上游真实模型密钥经 .env 的 ${FORGE_LLM_KEY} 注入，落在生成的 model_list，**不在本文件写密钥字面量**。
 #   - allow_client_side_credentials：保留请求级动态路由开关，默认开启以兼容
 #     「直连 / override 供应商」。部署到不可信网络时请置 false（此时所有路由必须
 #     经 model_list，forge 已全量生成覆盖）。
 #   - dangerously_permit_weak_or_unset_master_key / allow_requests_on_base_url：
-#     本机开发便利开关（仅限本机 / 内网可信部署）。
+#     本机开发便利开关（代理开放模式、无 master_key，仅限本机 / 内网可信部署）。
 # =============================================================================
 
 general_settings:
-  # 本地代理 master_key：仅管本地鉴权，与上游网关密钥解耦（详见 run_litellm.py）。
-  # 实际值由环境变量 FORGE_PROXY_MASTER_KEY（缺省回落 FORGE_LLM_KEY）在启动时注入，
-  # 此处仅作占位，run_litellm.py 生成运行时配置时会覆盖。
-  master_key: ${FORGE_LLM_KEY}
-  # 允许弱 master_key（本机开发用，避免强密钥校验报错）
+  # 设计决策：forge 的 LiteLLM 代理**不做自身授权**——不配置 master_key，
+  # 代理以开放模式（open）运行，所有本地请求免鉴权。真实后端模型的授权 key
+  # 另走 model_list（providers.yaml 各供应商 api_key），与此处解耦（F3）。
+  # dangerously_permit_* 仅作保险：即便某些 LiteLLM 版本对「无 master_key」要求鉴权，
+  # 也允许其以开放模式启动（本机 / 内网可信部署）。
   dangerously_permit_weak_or_unset_master_key: true
   # 允许任意来源（看板 dev 端口 5173 经代理访问 /api）；仅本机演示用。
   allow_requests_on_base_url: true

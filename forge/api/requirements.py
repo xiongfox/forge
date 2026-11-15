@@ -13,7 +13,7 @@ from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Request, Response,
+    APIRouter, HTTPException, Query, UploadFile, File, Form, Request, Response,
     Header, Depends, BackgroundTasks,
 )
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
@@ -44,6 +44,57 @@ router = APIRouter(tags=["requirements"])
 
 REQUIREMENTS_DIR = Path(__file__).parent.parent.parent / "requirements"
 REQUIREMENTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---- 需求文档上传约束 ----------------------------------------------------
+# 文档解析在浏览器侧完成（webui/src/lib/docConvert.ts：docx/pdf → Markdown），
+# 后端只接收「已转换为 Markdown 的纯文本」，无需服务端重量级解析依赖。
+# 这里的职责只是挡住误传二进制 / 超大文件 / 空内容，避免 decode(errors="replace")
+# 把乱码写进需求正文并落盘。
+MAX_REQ_DOC_BYTES = 20 * 1024 * 1024
+_REQ_DOC_READ_CHUNK = 64 * 1024
+# 明确不应出现在 file 字段里的「原始二进制」格式：提醒调用方先转换再传
+_BINARY_DOC_EXT = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp",
+    ".zip", ".rar", ".7z", ".exe", ".bin",
+}
+
+
+async def _read_requirement_markdown(file: UploadFile) -> str:
+    """读取「已转换为 Markdown 的需求文档」，做大小 / 类型 / 编码 / 空内容校验。"""
+    name = str(file.filename or "")
+    ext = ("." + name.rsplit(".", 1)[-1].lower()) if "." in name else ""
+    if ext in _BINARY_DOC_EXT:
+        raise HTTPException(
+            status_code=400,
+            detail="请先由前端把文档转换为 Markdown 再上传，后端不接收原始二进制文档",
+        )
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(_REQ_DOC_READ_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_REQ_DOC_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"需求文档超出 {MAX_REQ_DOC_BYTES // (1024 * 1024)}MB 上限，请拆分后再上传",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data.strip():
+        raise HTTPException(status_code=400, detail="需求文档内容为空")
+    if b"\x00" in data:
+        raise HTTPException(status_code=400, detail="需求文档含二进制内容，请先转换为 Markdown 文本")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="需求文档不是有效的 UTF-8 文本，请重新转换")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="需求文档内容为空")
+    return text
+
 
 def _safe_doc_name(title: str) -> str:
     """把需求名称清洗为合法文件名（去文件系统危险字符 / 折叠空白 / 限长）。"""
@@ -224,7 +275,7 @@ async def delete_codebase(requirement_id: str, cb_id: str, request: Request = No
 
 
 @router.put("/api/requirements/{requirement_id}/codebases/{cb_id}")
-async def update_codebase(requirement_id: str, cb_id: str, req: CodebaseBindingReq):
+async def update_codebase(requirement_id: str, cb_id: str, req: CodebaseBindingReq, request: Request = None):
     """编辑已绑定的代码库（名称 / git 地址 / 分支 / 本地路径 / 负责人）。
 
     git_url 必填（与新增同口径）：把地址改空会让运行期代码库上下文失效，直接拒绝。
@@ -308,7 +359,33 @@ async def requirements_summary(request: Request):
         # 导致需求状态恒为「未开始」、进度胶囊恒为 0/6。现按 (stage, codebase) 复合键全量列举，
         # 再按 stage 维度聚合：某阶段在任一系统已确认/草稿即计入需求级进度。
         all_states = (await state.list_states(mid)) if mid else {}
-        total = len(orchestrator.stage_order)
+        # 需求级有效管道：只统计该需求实际生效的阶段（顺序 / 停用 / 自定义阶段均由
+        # effective_pipeline 决定）。未定制需求 = catalog 原 6 阶段，行为不变。
+        try:
+            eff = await orchestrator.effective_pipeline(mid)
+            eff_order = list(eff["order"])
+            # 管道定义摘要：供侧栏需求卡片常显「这个需求走什么流程」（顺序 / 自定义 / 停用）
+            pipeline_digest = {
+                "total": len(eff_order),
+                "custom_count": len(eff["custom"]),
+                "disabled_count": len(eff["disabled"]),
+                "labels": [
+                    str((eff["stages"].get(sid) or {}).get("label")
+                        or (eff["stages"].get(sid) or {}).get("name") or sid)
+                    for sid in eff_order
+                ],
+            }
+        except Exception as e:
+            logger.warning(f"需求 {mid} 有效管道解析失败（回落 catalog）: {e}")
+            eff_order = [s["id"] for s in orchestrator.stage_order]
+            pipeline_digest = {
+                "total": len(eff_order),
+                "custom_count": 0,
+                "disabled_count": 0,
+                "labels": [str(s.get("label") or s.get("name") or s["id"])
+                           for s in orchestrator.stage_order],
+            }
+        total = len(eff_order)
         per_stage: Dict[str, Dict[str, bool]] = {}
         for (_sid, _cb), rec in all_states.items():
             st = (rec or {}).get("status", "pending")
@@ -318,19 +395,51 @@ async def requirements_summary(request: Request):
             elif st == "draft":
                 agg["draft"] = True
         confirmed = sum(
-            1 for s in orchestrator.stage_order
-            if per_stage.get(s["id"], {}).get("confirmed")
+            1 for sid in eff_order
+            if per_stage.get(sid, {}).get("confirmed")
         )
         # 存在「已执行但未确认」的草稿 = 有进行中工作（用于标签从「未开始」切到「进行中」）
         in_progress = any(
-            per_stage.get(s["id"], {}).get("draft") for s in orchestrator.stage_order
+            per_stage.get(sid, {}).get("draft") for sid in eff_order
         )
-        last_agg = per_stage.get(orchestrator.stage_order[-1]["id"], {}) if total else {}
+        last_agg = per_stage.get(eff_order[-1], {}) if total else {}
         last_status = (
             "confirmed" if last_agg.get("confirmed")
             else "draft" if last_agg.get("draft")
             else "pending"
         )
+        # 「待我处理」聚合（跨系统取并集，供首页工作台 / 侧栏卡点提示）：
+        # - stale_count：任一系统标 stale 的生效阶段数（上游变更 / 需求文档变更 → 需重跑）
+        # - pending_count：尚未确认阶段里待确认事项总数。已确认阶段不再计入——那些事项
+        #   已经处理过，重复统计只会让「待我处理」永远清零不了。
+        # - pending_stage：首个有待确认事项的阶段 id，点进去直接定位到卡点
+        # 成本：只对待确认事项做正则解析（orchestrator.extract_pending_items），
+        # 每阶段最多解析一份产出（多系统取条数最多者），不额外查库。
+        pending_count = 0
+        stale_count = 0
+        pending_stage = None
+        for sid in eff_order:
+            recs = [rec for (s, _cb), rec in all_states.items() if s == sid and rec]
+            if not recs:
+                continue
+            if any(r.get("stale") for r in recs):
+                stale_count += 1
+            if per_stage.get(sid, {}).get("confirmed"):
+                continue
+            stage_pending = 0
+            for r in recs:
+                content = r.get("draft_content") or r.get("confirmed_content") or ""
+                if not content:
+                    continue
+                try:
+                    stage_pending = max(
+                        stage_pending, len(orchestrator.extract_pending_items(content)))
+                except Exception:
+                    continue
+            if stage_pending:
+                pending_count += stage_pending
+                if pending_stage is None:
+                    pending_stage = sid
         out.append({
             "id": mid,
             "name": m.get("name"),
@@ -340,6 +449,11 @@ async def requirements_summary(request: Request):
             "last_status": last_status,
             "in_progress": in_progress,
             "collaborators": list(m.get("collaborators") or []),
+            "pipeline": pipeline_digest,
+            # 「待我处理」三件套：待确认项数 / 需重跑阶段数 / 首个卡点阶段
+            "pending_count": pending_count,
+            "stale_count": stale_count,
+            "pending_stage": pending_stage,
         })
     # 按创建时间倒序
     out.sort(key=lambda x: x.get("created_at") or "", reverse=True)
@@ -390,18 +504,207 @@ class UpdateRequirementReq(BaseModel):
 
 
 
-@router.post("/api/requirements")
-async def create_requirement(req: CreateRequirementReq, request: Request):
-    import uuid
+# ---------------------------------------------------------------------------
+# 创建需求时播种管理员阶段模板（仅新需求；仅写入与 sdlc 默认不同的内容字段）
+# ---------------------------------------------------------------------------
+def _catalog_prompt_dict(stage: dict) -> Dict[str, str]:
+    """把某内置阶段的默认提示词展开为 {key: prompt} 字典（用于与模板逐项比对）。"""
+    if stage.get("kind") == "multi_doc":
+        return {ph["role"]: ph.get("prompt", "") for ph in stage.get("phases", [])}
+    return {"main": stage.get("prompt", "")}
+
+
+def _diff_template_vs_catalog(stage: dict, tpl: dict) -> Dict[str, Any]:
+    """比较阶段模板与 sdlc 默认，返回仅含差异的内容字段（prompts / acceptance / skills）。
+
+    只写「与默认不同」的字段——管理员从没改过的阶段不会凭空生成覆盖记录，
+    避免「所有新需求都被标记为已定制」的副作用。
+    """
+    patch: Dict[str, Any] = {}
+    cat_prompts = _catalog_prompt_dict(stage)
+    tpl_prompts = tpl.get("prompts") or {}
+    if isinstance(tpl_prompts, dict):
+        diff_prompts = {}
+        for k, v in cat_prompts.items():
+            # 模板未指定该 key（缺省）→ 用默认，不写入覆盖；仅当模板显式给出且不同于默认时才播种
+            if k in tpl_prompts and tpl_prompts[k] != v:
+                diff_prompts[k] = tpl_prompts[k]
+        if diff_prompts:
+            patch["prompts"] = diff_prompts
+    cat_acc = list(stage.get("acceptance", []) or [])
+    tpl_acc = tpl.get("acceptance")
+    if tpl_acc is not None and list(tpl_acc) != cat_acc:
+        patch["acceptance"] = list(tpl_acc)
+    cat_skills = list(stage.get("skills", []) or [])
+    tpl_skills = tpl.get("skills")
+    if tpl_skills is not None and list(tpl_skills) != cat_skills:
+        patch["skills"] = list(tpl_skills)
+    # roles 不再属于模板内容（角色是运行期人设，由 sdlc.yaml 决定），历史记录里的
+    # roles 字段也不播种，避免「同一阶段在不同需求里悄悄换了 agent」。
+    return patch
+
+
+async def _seed_stage_templates(requirement_id: str) -> None:
+    """把管理员阶段模板播种到新需求的覆盖层。
+
+    语义：管理员维护的模板只作为「新需求模板」——新建需求时套用；已存在需求不受影响
+    （本函数只在创建需求路径调用一次）。之后管理员再改模板，已创建需求的快照不变。
+    播种失败不影响需求创建本身（仅记 warning）。
+    """
+    try:
+        templates = await db.list_stage_templates()
+    except Exception as e:
+        logger.warning("读取阶段模板失败（跳过播种）：%s", e)
+        return
+    if not templates:
+        return
+    by_stage = {t.get("stage_id"): t for t in templates}
+    for sid, stage in orchestrator.stages.items():
+        tpl = by_stage.get(sid)
+        if not tpl:
+            continue
+        patch = _diff_template_vs_catalog(stage, tpl)
+        if not patch:
+            continue
+        try:
+            await db.save_stage_override(requirement_id, sid, patch)
+        except Exception as e:
+            logger.warning("播种阶段模板失败（%s/%s，跳过该项）：%s", requirement_id, sid, e)
+
+
+async def _sanitize_collaborators(ids: Optional[List[str]]) -> Optional[List[str]]:
+    """写入前规范化协作人 id：只保留仍存在的 users 记录 id。
+
+    历史数据里存在两类「幽灵协作人」：账号被删后残留的 id、以及早期写入的裸用户名
+    （如 "admin"）。它们在协作人多选框里没有对应按钮，用户既看不见也删不掉，
+    还会一直占用协作可见性判定。写入时统一处理：
+    - `users:xxx` 且账号仍在 → 保留；
+    - 裸用户名 → 按 username 回查真实 record id（自愈历史脏数据）；
+    - 查不到 / 账号已删除 → 丢弃；
+    - 去重并保持顺序。
+    None 表示「本次不更新协作人」，原样返回；用户列表不可用时降级为原样写入，
+    避免因 DB 替身或瞬时故障阻断创建 / 保存。
+    """
+    if ids is None:
+        return None
+    list_users = getattr(db, "list_users", None)
+    if not callable(list_users):
+        return list(ids)
+    try:
+        valid = {str(u.get("id")) for u in await list_users() if u.get("id")}
+    except Exception as e:
+        logger.warning("协作人校验跳过（用户列表不可用）：%s", e)
+        return list(ids)
+    out: List[str] = []
+    for raw in ids:
+        s = str(raw).strip()
+        if not s:
+            continue
+        rid = s if s.startswith("users:") else f"users:{s}"
+        candidate = rid if rid in valid else ""
+        if not candidate and not s.startswith("users:"):
+            getter = getattr(db, "get_user_by_username", None)
+            found = None
+            if callable(getter):
+                try:
+                    found = await getter(s)
+                except Exception:
+                    found = None
+            candidate = str(found.get("id")) if found and found.get("id") else ""
+        if not candidate:
+            logger.warning("忽略无效协作人 id：%s", s)
+            continue
+        if candidate not in out:
+            out.append(candidate)
+    return out
+
+
+async def _create_requirement_core(
+    request: Request, title: str, content: str,
+    collaborators: Optional[List[str]] = None,
+    doc_md: Optional[str] = None,
+) -> Dict[str, Any]:
+    """创建需求主记录 + 播种阶段模板；doc_md 非空时同步落盘为 Markdown 文档。
+
+    「一步式上传创建」的关键：落盘失败时回滚刚建好的主记录，绝不留下
+    「需求已创建、文档却没落盘」的半截状态（旧两步式提交的真实缺陷）。
+    """
     mid = f"requirements:{uuid.uuid4().hex[:8]}"
-    collabs = list(req.collaborators or [])
+    collabs = list(await _sanitize_collaborators(collaborators) or [])
     # 创建者自动成为协作人：保证「自己的需求一定出现在自己的列表里」
     # （成员只看得见自己是协作人的需求，漏加会导致创建后即「消失」）
     user = getattr(request.state, "user", None)
-    if user and user.get("id") and user["id"] not in collabs:
-        collabs.append(user["id"])
-    requirement = await db.create_requirement(mid, req.title, req.content, collaborators=collabs)
+    uid = str(user.get("id")) if user and user.get("id") else ""
+    if uid and not uid.startswith("users:"):
+        uid = f"users:{uid}"
+    if uid and uid not in collabs:
+        collabs.append(uid)
+    requirement = await db.create_requirement(mid, title, content, collaborators=collabs)
+    doc_name: Optional[str] = None
+    if doc_md is not None:
+        try:
+            doc_name = await write_requirement_doc(mid, doc_md)
+        except Exception as e:
+            logger.warning("需求文档落盘失败，回滚新建需求（%s）：%s", mid, e)
+            try:
+                await db.delete_requirement(mid)
+            except Exception as de:
+                logger.warning("回滚需求主记录失败（%s）：%s", mid, de)
+            raise HTTPException(status_code=500, detail=f"需求文档写入失败，已回滚创建：{e}")
+        requirement["doc_path"] = doc_name
+        requirement["doc_name"] = doc_name
+    # 播种管理员阶段模板到新需求（仅新需求；已存在需求不受影响）
+    try:
+        await _seed_stage_templates(mid)
+    except Exception as e:
+        logger.warning("播种阶段模板失败（不影响创建，%s）：%s", mid, e)
+    return requirement
+
+
+@router.post("/api/requirements")
+async def create_requirement(req: CreateRequirementReq, request: Request):
+    """粘贴 / 纯文本方式新建需求（不带文档文件）。"""
+    requirement = await _create_requirement_core(
+        request, req.title, req.content, req.collaborators)
     return {"success": True, "requirement": requirement}
+
+
+@router.post("/api/requirements/from-doc")
+async def create_requirement_from_doc(
+    request: Request,
+    file: UploadFile = File(...),
+    title: str = Form(""),
+    collaborators: str = Form("[]"),
+    source_name: str = Form(""),
+):
+    """一步式「上传文档 → 新建需求」：创建主记录 + 播种模板 + 落盘 Markdown 一次完成。
+
+    multipart 字段：
+    - `file`：前端已转换为 Markdown 的纯文本（docx / pdf 的转换在浏览器侧完成）；
+    - `title`：需求标题，留空时用 source_name / file.filename 去扩展名兜底；
+    - `collaborators`：JSON 字符串数组（multipart 无法直接传数组）；
+    - `source_name`：用户选择的原始文件名（如 `PRD.docx`），仅用于标题兜底与日志。
+
+    静态路径 + POST 方法，不与 GET /api/requirements/{requirement_id} 冲突。
+    """
+    md_text = await _read_requirement_markdown(file)
+    t = (title or "").strip()
+    if not t:
+        base = (source_name or file.filename or "需求文档")
+        t = re.sub(r"\.[^.]+$", "", Path(base).name).strip() or "需求文档"
+    try:
+        collabs = json.loads(collaborators or "[]")
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="协作人员格式非法：应为 JSON 字符串数组")
+    if not isinstance(collabs, list) or not all(isinstance(x, str) for x in collabs):
+        raise HTTPException(status_code=400, detail="协作人员须为字符串数组")
+    requirement = await _create_requirement_core(
+        request, t, md_text, collabs, doc_md=md_text)
+    return {
+        "success": True, "requirement": requirement,
+        "doc_path": requirement.get("doc_path"),
+        "doc_name": requirement.get("doc_name"),
+    }
 
 
 
@@ -424,15 +727,27 @@ async def update_requirement(requirement_id: str, req: UpdateRequirementReq, req
     old_rec = await db.get_requirement(requirement_id)
     old_title = old_rec.get("name") if old_rec else None
     # 引用（references）/ 协作人员（collaborators）随需求正文一起持久化；引用标记内嵌于 content。
+    # 协作人先过规范化：空数组必须原样落库（用户移除全部协作人），无效 / 残留 id 顺带清掉，
+    # 避免它们成为前端选不中、也删不掉的「幽灵协作人」。
+    collabs = await _sanitize_collaborators(req.collaborators)
     requirement = await db.update_requirement(
         requirement_id, title=req.title, content=req.content,
-        references=req.references, collaborators=req.collaborators)
+        references=req.references, collaborators=collabs)
     # 需求名称变更 → Markdown 文档文件名联动重命名（文件内容不变）
     if req.title is not None and old_title is not None and req.title != old_title:
         try:
             await rename_requirement_doc(requirement_id, req.title)
         except Exception as e:
             logger.warning(f"需求文档重命名失败（{requirement_id}）：{e}")
+    # 正文变化 → 同步重写「已存在」的 Markdown 文档：文件是需求原文的镜像。
+    # 仅当该需求本来就有文档时才写，避免纯粘贴创建的需求凭空多出文件、进而
+    # 误触发侧栏「✨ AI 上下文就绪」徽标（由 doc_path / doc_name 派生）。
+    # 顺序上排在重命名之后，write_requirement_doc 会按新标题算出同一个文件名。
+    if req.content is not None and old_rec and old_rec.get("doc_path"):
+        try:
+            await write_requirement_doc(requirement_id, req.content)
+        except Exception as e:
+            logger.warning(f"同步需求文档文件失败（{requirement_id}）：{e}")
     # 需求文档变化（标题/正文）→ 所有已执行阶段基于旧需求生成，需重新运行并再次确认。
     # 仅改协作人/引用不影响阶段产出，不标记 stale。
     if req.title is not None or req.content is not None:
@@ -513,8 +828,9 @@ async def upload_requirement_doc(requirement_id: str, request: Request, file: Up
     访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
-    data = await file.read()
-    md_text = data.decode("utf-8", errors="replace")
+    # 旧实现一次性 read() + decode(errors="replace")：超大文件无上限、二进制会被
+    # 替换成乱码写进正文并落盘。统一走校验层（大小 / 二进制 / 编码 / 空内容）。
+    md_text = await _read_requirement_markdown(file)
     # 同步回写需求原文（看板展示与下游管道以 content 为准）
     await db.update_requirement(requirement_id, content=md_text)
     doc_name = await write_requirement_doc(requirement_id, md_text)
@@ -553,6 +869,11 @@ async def delete_requirement(requirement_id: str, request: Request):
         await db.delete_requirement(mid)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"删除需求失败: {e}")
+    # 自定义阶段定义已随级联清理删除，同步刷新实例缓存，避免 get_stage 命中残留定义
+    try:
+        await orchestrator.refresh_custom_stages()
+    except Exception as e:
+        logger.warning(f"刷新自定义阶段缓存失败（{mid}）: {e}")
     return {"success": True, "id": mid, "purged": purged}
 
 

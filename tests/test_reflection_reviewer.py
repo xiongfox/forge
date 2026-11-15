@@ -3,7 +3,7 @@
 背景：反思原本由生成该产出的同一模型来评，存在自评价偏差（self-preference bias）。
 本组用例锁定改造后的三条性质：
 
-1. **缺省零变化**：未配置 `sdlc.reflection_reviewer` 时，裁判后端 = 阶段自身 provider/model；
+1. **缺省零变化**：未配置 `sdlc.policies.reflection_reviewer` 时，裁判后端 = 阶段自身 provider/model；
 2. **可切换独立裁判**：配置后改用指定后端，并标记 `independent=True`；
 3. **严格证据纪律**：默认要求 `met=true` 必须可定位依据（可配置关闭），且裁判身份随结论落库、
    在控制台 Markdown 中可见。
@@ -22,7 +22,7 @@ from conftest import make_orchestrator
 STAGE = {
     "id": "research",
     "name": "需求调研",
-    "provider": "lan_gateway",
+    "provider": "ollama",
     "model": "chat",
     "acceptance": ["有可行性结论"],
 }
@@ -60,10 +60,13 @@ def test_reviewer_defaults_to_stage_backend():
     orch = _orch()
     provider, model, meta = __import__("asyncio").run(
         orch._resolve_reflection_reviewer(STAGE, "requirements:r"))
-    assert (provider, model) == ("lan_gateway", "chat")
+    assert (provider, model) == ("ollama", "chat")
     assert meta["independent"] is False
     assert meta["mode"] == "self_review"
-    assert meta["generator"] == {"provider": "lan_gateway", "model": "chat"}
+    assert meta["generator"]["provider"] == "ollama"
+    assert meta["generator"]["model"] == "chat"
+    # 执行方案也一并记录（验收方案与执行方案解耦后，需能对照「谁写的 / 谁评的」）
+    assert meta["generator"]["execution_mode"] == "self"
 
 
 def test_reviewer_uses_configured_backend():
@@ -75,7 +78,10 @@ def test_reviewer_uses_configured_backend():
     assert meta["independent"] is True
     assert meta["mode"] == "independent"
     # 生成侧仍如实保留，便于追溯「谁写的 / 谁评的」
-    assert meta["generator"] == {"provider": "lan_gateway", "model": "chat"}
+    assert meta["generator"]["provider"] == "ollama"
+    assert meta["generator"]["model"] == "chat"
+    # 执行方案也一并记录（验收方案与执行方案解耦后，需能对照「谁写的 / 谁评的」）
+    assert meta["generator"]["execution_mode"] == "self"
 
 
 def test_reviewer_partial_override_keeps_other_side():
@@ -83,7 +89,7 @@ def test_reviewer_partial_override_keeps_other_side():
     orch = _orch({"model": "qwen2.5-72b-instruct"})
     provider, model, _ = __import__("asyncio").run(
         orch._resolve_reflection_reviewer(STAGE, "requirements:r"))
-    assert (provider, model) == ("lan_gateway", "qwen2.5-72b-instruct")
+    assert (provider, model) == ("ollama", "qwen2.5-72b-instruct")
 
 
 def test_reviewer_explicit_param_wins_over_stage_config():
@@ -138,7 +144,7 @@ def test_run_reflection_llm_default_keeps_original_backend():
     data = __import__("asyncio").run(orch._run_reflection_llm(
         STAGE, "requirements:r", "# 产出", STAGE["acceptance"]))
     call = orch.llm.calls[0]
-    assert (call["provider"], call["model"]) == ("lan_gateway", "chat")
+    assert (call["provider"], call["model"]) == ("ollama", "chat")
     assert data["reviewer"]["mode"] == "self_review"
 
 
@@ -175,8 +181,9 @@ def test_self_review_warns_only_when_independent_required():
     strict = _orch({"require_independent": True})
     events = __import__("asyncio").run(_collect(strict))
     assert _warn_events(events)
-    # 告警不阻断：结论仍然写入实例属性
-    assert strict._last_reflection is not None
+    # 告警不阻断：结论仍然随事件流返回（不落单例属性 → 多系统并发反思不会互相覆盖）
+    results = [e for e in events if e.get("type") == "reflection_result"]
+    assert results and results[0].get("data")
 
 
 # ---------------------------------------------------------------- 配置装载

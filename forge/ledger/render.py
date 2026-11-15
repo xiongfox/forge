@@ -33,6 +33,7 @@ from .common import (
     _clip,
     _direction,
     _entry_sort_key,
+    normalize_entry_id,
 )
 from .direction import (
     direction_complete,
@@ -224,33 +225,16 @@ def purge_ledger_from_document(text: str) -> str:
     已作废的契约 / `[C-xx]` 行，造成「台账已清、文档未清」的割裂。
 
     两段处理：
-      1) 删除渲染出的投影块——从 `# 跨系统交互契约台账（已确认...）` 标题起，到固定尾注
-         （含「以上契约已与对端系统对齐，直接采用」那一段）止；若尾注缺失（文档被手工改动），
-         则删到下一个标题为止，避免把后续章节一并删掉；
+      1) 删除渲染出的投影块（见 `strip_ledger_projection`）；
       2) 在 `## 待确认事项` / `## 已确认事项` / 「已确认决策」章节内，删除仍引用 `[C-xx]`
          的列表项（台账衍生的待确认 / 已确认条目），其余章节不受影响。
+
+    只删**单条**条目时不要用本函数（会把其它有效契约的投影一起清掉），改用
+    `purge_ledger_entry_refs`。
     """
     if not text:
         return text
-    lines = text.split("\n")
-
-    # Pass 1：去除投影块
-    p1: List[str] = []
-    in_block = False
-    for line in lines:
-        if in_block:
-            if _PROJECTION_TAIL_ANCHOR in line:
-                in_block = False
-                continue
-            if _HEADING_RE.match(line):
-                in_block = False
-                p1.append(line)
-                continue
-            continue
-        if _PROJECTION_HEADING_RE.match(line):
-            in_block = True
-            continue
-        p1.append(line)
+    p1 = strip_ledger_projection(text).split("\n")
 
     # Pass 2：章节内删除 `[C-xx]` 列表项
     p2: List[str] = []
@@ -267,6 +251,87 @@ def purge_ledger_from_document(text: str) -> str:
     out = "\n".join(p2).strip("\n")
     out = re.sub(r"\n{3,}", "\n\n", out)
     return (out + "\n") if out else ""
+
+
+def strip_ledger_projection(text: str) -> str:
+    """只摘除文档里已渲染的台账投影块，清单章节原样保留。
+
+    投影块由提示词注入后被模型抄进产出，内容不可信（可能与台账当前状态不一致）；
+    契约一旦变更，就必须整块摘除后靠重跑重新注入——就地改写不可靠。
+    """
+    if not text:
+        return text
+    out: List[str] = []
+    in_block = False
+    for line in text.split("\n"):
+        if in_block:
+            if _PROJECTION_TAIL_ANCHOR in line:
+                in_block = False
+                continue
+            if _HEADING_RE.match(line):
+                in_block = False
+                out.append(line)
+                continue
+            continue
+        if _PROJECTION_HEADING_RE.match(line):
+            in_block = True
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+def purge_ledger_entry_refs(text: str, entry_ids) -> str:
+    """从阶段文档的勾选清单里摘除**指定**台账条目的引用项（删除 / 编辑单条时用）。
+
+    与 `purge_ledger_from_document` 的分工：
+      - 那个用于「台账整体清空」——无差别摘除投影块 + 所有 `[C-xx]` 行；
+      - 这个是「只删掉一条错误契约」——只摘引用该 ID 的列表项，其它条目引用原样保留。
+
+    为什么必须精确：下游 Plan / Design / Build 发现契约与代码冲突时会写
+    `- [ ] 契约修订：[C-5] …`。若这条契约随后被删（本就是错的），该项就成了指向不存在
+    条目的僵尸：`get_own_pending` 会一直把它当未确认项 → 阶段永远确认不掉，而
+    `check_ledger_gate` 早已放行，形成「门禁过了但确认不了」的割裂。
+
+    同时按**整块**删除（主项 + 其缩进子行「建议 / 代码依据 / 影响」），避免留下孤儿
+    子行被下游解析成新的待确认项。
+    """
+    ids = {normalize_entry_id(i) for i in (entry_ids or []) if i}
+    if not text or not ids:
+        return text
+    lines = text.split("\n")
+    out: List[str] = []
+    in_checklist = False
+    skip_indent = None          # 正在跳过被删项的块（记主项缩进）
+    changed = False
+    for line in lines:
+        if _HEADING_RE.match(line):
+            in_checklist = bool(_CHECKLIST_SECTION_RE.search(line))
+            skip_indent = None
+            out.append(line)
+            continue
+        if not in_checklist:
+            out.append(line)
+            continue
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip())
+        if skip_indent is not None:
+            # 块内子行（缩进更深）→ 一并丢弃；空行不额外消耗（交给下面保留）
+            if stripped and indent > skip_indent:
+                changed = True
+                continue
+            skip_indent = None
+        if stripped and _LEDGER_LIST_ITEM_RE.match(line):
+            hit = {normalize_entry_id(m) for m in _ENTRY_ID_IN_TEXT_RE.findall(line)} & ids
+            if hit:
+                skip_indent = indent
+                changed = True
+                continue
+        out.append(line)
+    if not changed:
+        return text
+    res = "\n".join(out)
+    res = re.sub(r"\n{3,}", "\n\n", res)
+    return res if res.endswith("\n") else res + "\n"
+
 
 def _ledger_downstream_stages(self) -> List[str]:
     """消费台账投影的下游阶段（research 不消费、台账本身除外）。"""

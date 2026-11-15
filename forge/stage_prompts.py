@@ -9,6 +9,7 @@ import re
 from typing import Dict, Any, List, Optional, Tuple
 
 from .stage_constants import SHELL_CLIS
+from .stage_config import REVIEWER_SOURCE_LABELS
 
 logger = logging.getLogger(__name__)
 
@@ -98,9 +99,10 @@ class StagePromptsMixin:
     async def _prompt_tpl(self, stage: dict, key: str, requirement_id: str = None) -> tuple:
         """取某阶段的提示词模板与其生效来源。返回 (prompt, source)。
         key：doc 类阶段为 'main'；multi_doc 类为子阶段角色名。
-        source ∈ {'requirement'(需求级覆盖), 'global'(全局自定义), 'default'(sdlc.yaml 默认)}。
-        优先级：需求覆盖（requirement_stage_overrides.prompts[key]）> 全局覆盖（stage_prompts 表）
-        > sdlc.yaml 默认。
+        source ∈ {'requirement'(需求级覆盖), 'default'(sdlc.yaml 默认)}。
+        优先级：需求覆盖（requirement_stage_overrides.prompts[key]）> sdlc.yaml 默认。
+        （旧版「全局即时覆盖 stage_prompts 表」已退役，改为管理员阶段模板，
+         仅在创建需求时播种到需求覆盖层，不影响已存在需求，也不在运行时即时全局生效。）
         """
         # 1) 需求级覆盖（每需求 × 每阶段）
         if requirement_id:
@@ -111,15 +113,7 @@ class StagePromptsMixin:
                     return ov["prompts"][key], "requirement"
             except Exception as e:
                 logger.warning(f"读取需求提示词覆盖失败（用默认）: {e}")
-        # 2) 全局覆盖（stage_prompts 表）
-        try:
-            rec = await self.state.forge_db.get_stage_prompt(stage["id"], key)
-            if rec and rec.get("prompt"):
-                await self._warn_if_degraded(stage, key, rec["prompt"], "全局自定义", requirement_id)
-                return rec["prompt"], "global"
-        except Exception as e:
-            logger.warning(f"读取自定义提示词失败（用默认）: {e}")
-        # 3) sdlc.yaml 默认：清掉该阶段的历史退化记录（覆盖被删 / 恢复默认后不应再补）
+        # 2) sdlc.yaml 默认：清掉该阶段的历史退化记录（覆盖被删 / 恢复默认后不应再补）
         cache = getattr(self, "_prompt_health_cache", None)
         if cache:
             cache.pop((stage["id"], key), None)
@@ -133,7 +127,6 @@ class StagePromptsMixin:
     def _prompt_source_label(source: str) -> str:
         return {
             "requirement": "需求级覆盖（阶段定制）",
-            "global": "全局自定义（阶段提示词维护）",
             "default": "sdlc.yaml 默认模板",
         }.get(source, source)
 
@@ -204,6 +197,128 @@ class StagePromptsMixin:
             cli = None
         return mode, cli
 
+    async def _effective_reviewer(self, stage: dict, requirement_id: str = None,
+                                  param_provider: str = None,
+                                  param_model: str = None,
+                                  override: Dict[str, Any] = None) -> Tuple[str, str, str, str, dict]:
+        """解析**验收方案**（执行器 / 供应商 / 模型），返回 `(mode, cli, provider, model, meta)`。
+
+        与执行方案（`_effective_llm` / `_effective_mode`）**完全解耦**：执行方案决定谁写产出，
+        验收方案决定谁判产出是否达标。两者可分别选执行器与模型（例如：用本地 14B 做执行器
+        写草稿、用云端大模型做验收裁判，或用自研轻量模型验收以省执行器开销）。
+
+        优先级（逐字段回落，空值不覆盖外层）：
+          需求级覆盖（reviewer_*） > 阶段定义 `acceptance_llm` > 全局 `policies.reflection_reviewer`
+          > **跟随执行方案**（缺省，等价于拆分前行为 —— 零配置零变化）。
+
+        `meta` 随反思结论落库，供前端展示「谁在判我」：
+          - `mode`：independent=独立裁判 / self_review=同模型自评（沿用既有字段语义，勿改）；
+          - `execution_mode` / `shell_cli`：验收侧使用的执行器；
+          - `source` / `source_label`：该方案来自哪一层（需求定制 / 阶段定义 / 全局策略 / 跟随执行方案）；
+          - `generator`：执行侧的完整方案，便于对照「谁写的 / 谁评的」。
+
+        `override` 非 None 时直接使用调用方已取到的需求覆盖记录，不再查库（列表接口
+        逐阶段调用时可避免 N 次 DB 往返）。传 `{}` 表示「已确认无覆盖」。
+        """
+        if override is not None:
+            ov = override or {}
+        else:
+            ov = None
+            if requirement_id:
+                try:
+                    ov = await self.state.forge_db.get_stage_override(requirement_id, stage["id"])
+                except Exception:
+                    ov = None
+            ov = ov or {}
+        stage_cfg = self.acceptance_llm(stage)
+        try:
+            policy = dict(self.reflection_reviewer() or {})
+        except Exception:
+            policy = {}
+
+        # 执行方案（最底层兜底；也用于判定「是否同源自评」）
+        gen_mode, gen_cli = await self._effective_mode(stage, requirement_id)
+        gen_provider, gen_model = await self._effective_llm(
+            stage, requirement_id, param_provider=param_provider, param_model=param_model)
+
+        # 三层显式配置 + 一层兜底；逐字段取第一个非空值，实现「只配模型、其余照旧」的局部覆盖
+        layers = [
+            ("requirement", {
+                "execution_mode": ov.get("reviewer_execution_mode"),
+                "shell_cli": ov.get("reviewer_shell_cli"),
+                "provider": ov.get("reviewer_provider"),
+                "model": ov.get("reviewer_model"),
+            }),
+            ("stage", stage_cfg),
+            ("policy", {
+                "execution_mode": policy.get("execution_mode"),
+                "shell_cli": policy.get("shell_cli"),
+                "provider": policy.get("provider"),
+                "model": policy.get("model"),
+            }),
+        ]
+        fallback = {
+            "execution_mode": gen_mode,
+            "shell_cli": gen_cli or "",
+            "provider": gen_provider or "",
+            "model": gen_model or "",
+        }
+        resolved: Dict[str, str] = {}
+        sources: Dict[str, str] = {}
+        for field in ("execution_mode", "shell_cli", "provider", "model"):
+            val, src = "", "generator"
+            for name, layer in layers:
+                v = str(layer.get(field) or "").strip()
+                if v:
+                    val, src = v, name
+                    break
+            if not val:
+                val = str(fallback.get(field) or "").strip()
+            resolved[field], sources[field] = val, src
+
+        mode = resolved["execution_mode"] or "self"
+        if mode not in ("self", "shell"):
+            mode = "self"
+        if mode == "shell":
+            cli = resolved["shell_cli"] or "claude"
+            if cli not in SHELL_CLIS:
+                cli = "claude"
+        else:
+            cli = None
+        provider = resolved["provider"] or self.default_provider
+        model = resolved["model"]
+
+        # 来源标签：取第一个「真的配置过」的层（按优先级），全跟随执行方案则标 generator
+        source = "generator"
+        for name, _layer in layers:
+            if any(sources[f] == name for f in ("execution_mode", "shell_cli", "provider", "model")):
+                source = name
+                break
+
+        # 独立性判定：**以模型为主**。模型相同即同源自评（哪怕换了执行器 —— 同一模型换个
+        # 壳子评自己仍是自恋偏差）；模型不同即真独立。双方模型都未显式给出时才退回比较
+        # (provider, 执行器) 组合。
+        if model and gen_model:
+            independent = model != gen_model
+        else:
+            independent = (provider, mode) != (gen_provider, gen_mode)
+        return mode, cli, provider, model, {
+            "execution_mode": mode,
+            "shell_cli": cli,
+            "provider": provider,
+            "model": model,
+            "source": source,
+            "source_label": REVIEWER_SOURCE_LABELS.get(source, source),
+            "independent": independent,
+            "mode": "independent" if independent else "self_review",
+            "generator": {
+                "provider": gen_provider,
+                "model": gen_model,
+                "execution_mode": gen_mode,
+                "shell_cli": gen_cli,
+            },
+        }
+
     async def _effective_acceptance(self, stage: dict, requirement_id: str = None) -> List[str]:
         """某阶段实际生效的验收标准：需求覆盖优先，否则 sdlc.yaml 默认。"""
         if requirement_id:
@@ -251,24 +366,17 @@ class StagePromptsMixin:
         prompts = []
         for key, label in keys:
             default = await self._default_prompt(stage, key)
-            # 生效提示词：需求覆盖 > 全局覆盖 > 默认
+            # 生效提示词：需求覆盖 > 默认（全局即时覆盖已退役，改由阶段模板在创建需求时播种）
             custom = None
             if isinstance(req_override.get("prompts"), dict) and req_override["prompts"].get(key):
                 custom = req_override["prompts"][key]
-            else:
-                try:
-                    rec = await self.state.forge_db.get_stage_prompt(stage_id, key)
-                    custom = (rec or {}).get("prompt")
-                except Exception:
-                    pass
             prompts.append({
                 "key": key,
                 "label": label,
                 "prompt": custom or default,
                 "custom": bool(custom),
                 "default_prompt": default,
-                "source": "requirement" if (isinstance(req_override.get("prompts"), dict) and req_override["prompts"].get(key))
-                          else ("global" if custom else "default"),
+                "source": "requirement" if custom else "default",
                 # 覆盖健康度：缺系统注入占位符时返回 degraded + warning，前端据此提示「建议恢复默认」
                 "health": self._prompt_health(default, custom or ""),
             })

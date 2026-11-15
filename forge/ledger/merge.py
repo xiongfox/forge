@@ -23,6 +23,8 @@ from .common import (
     _entry_serial_key,
     _max_serial,
     _similar,
+    contract_body_without_direction,
+    entry_fingerprint,
     render_entry_id,
 )
 from .direction import direction_complete
@@ -86,16 +88,46 @@ def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optio
         return best, False
     return None, False
 
+def _is_tombstoned(p: Dict[str, Any], removed: List[Dict[str, Any]]) -> bool:
+    """该条目是否已被人工删除且内容未变（不该原样回归）。
+
+    为什么需要：删除一条「不正确的契约」后，只要有人点「重新归并」或某个系统重跑
+    research 并确认，同一份内容就会以同 ID / 新 ID 再次入账——删除因此只是临时生效，
+    阶段确认环节被反复卡住。
+
+    只按**内容指纹**判同（接口名 + 剥离方向后的正文）：research 若已修正了这条契约，
+    指纹变了就照常入账；「重建台账」会清空墓碑，是需要恢复时的逃生口。
+    """
+    if not removed:
+        return False
+    fp = entry_fingerprint(p)
+    iface = normalize_decision_text(p.get("iface") or "")
+    body = contract_body_without_direction(p.get("detail") or "")
+    for r in removed:
+        stored = r.get("fingerprint") or ""
+        if stored:
+            if stored == fp:
+                return True
+            continue
+        # 兼容早期无指纹的删除记录（detail 只存了前 500 字符，比对仅作尽力而为）
+        if (normalize_decision_text(r.get("iface") or "") == iface
+                and contract_body_without_direction(r.get("detail") or "") == body):
+            return True
+    return False
+
+
 def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str],
                   parsed: List[Dict[str, Any]],
-                  next_serial: int = 1) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]], int]:
+                  next_serial: int = 1,
+                  removed: List[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]], int]:
     """把本次解析出的条目并入既有台账（三级匹配归并 + 版本 / 冲突判定 + ID 分配）。
 
     返回 `(entries, changes, next_serial)`；
-    `changes = {"added": [id...], "revised": [...], "conflict": [...]}`。
+    `changes = {"added": [id...], "revised": [...], "conflict": [...], "suppressed": [...]}`。
 
     判定规则：
       - 无匹配 → 新增条目（status=draft，version=1，ID 取 `next_serial` 递增，不复用）；
+        **例外**：该内容已被人工删除（`removed` 墓碑命中）→ 不再入账，计入 `suppressed`；
       - 匹配且契约一致（该系统的基线描述相同，或与人工裁决值相同）→ 跳过，保留原状态；
       - 同一系统再次报同一接口但契约变了 → **修订**：版本 +1、状态回落待确认；
       - 另一侧系统报同一接口但契约明显不同（相似度 < 0.85 或差异明显）→ **冲突**：
@@ -105,13 +137,21 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
     for e in entries:
         if not e.get("details") and e.get("detail"):
             e["details"] = {e.get("source") or "?": e.get("detail")}
-    changes: Dict[str, List[str]] = {"added": [], "revised": [], "conflict": []}
+    changes: Dict[str, List[str]] = {"added": [], "revised": [], "conflict": [],
+                                     "suppressed": []}
     serial = max(int(next_serial or 1), _max_serial(entries) + 1)
     now = datetime.now().isoformat()
+    tombstones = [r for r in (removed or []) if isinstance(r, dict)]
 
     for p in parsed:
         match, _ambiguous = _find_match(p, entries)
         if match is None:
+            if _is_tombstoned(p, tombstones):
+                # 人工已判定这条契约不正确并删除 → 不再入账（想恢复请走「重建台账」）
+                changes["suppressed"].append(p.get("iface") or "")
+                logger.info(f"[ledger] 条目「{p.get('iface')}」曾被人工删除且内容未变，"
+                            f"本次入账跳过（如需恢复请重建台账）")
+                continue
             e = dict(p)
             e["id"] = render_entry_id(serial)
             e["flow"] = p.get("flow") or ""

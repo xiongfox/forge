@@ -240,8 +240,9 @@ async def re_reflect_stage(stage: str, requirement_id: str = Query(...),
     async for _ev in orchestrator._reflect_on_acceptance(
             stage_def, requirement_id, content, acceptance,
             provider, model, verifications=None):
-        pass
-    reflection = getattr(orchestrator, "_last_reflection", None)
+        # 结论随事件流返回（不读单例属性）：同一阶段多系统并发反思时属性会被互相覆盖
+        if _ev.get("type") == "reflection_result":
+            reflection = _ev.get("data")
     if not reflection:
         raise HTTPException(status_code=500, detail="重新反思失败（未生成反思结论）")
     await state.update_reflection(requirement_id, stage, reflection, codebase_id=codebase_id)

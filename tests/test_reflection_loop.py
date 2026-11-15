@@ -292,15 +292,18 @@ async def _drive_run(orch, fix_mode=None, reflection_factory=None):
         yield {"type": "content", "text": "# 调研产出\n\n## 可行性结论\n结论：可实现。\n"}
 
     async def fake_reflect(*args, **kwargs):
-        orch._last_reflection = reflection_factory() if reflection_factory else None
+        # 结论随事件流返回（与真实实现一致）：不写 singleton 属性，多系统并发不串扰
+        data = reflection_factory() if reflection_factory else None
+        if data is not None:
+            yield {"type": "reflection_result", "data": data}
         yield {"type": "notice", "text": "fake reflect"}
 
     orch._run_doc = fake_run_doc
     orch._reflect_on_acceptance = fake_reflect
     orch._probe_proxy = lambda: True
     orch._realized_verdict = lambda *a, **k: asyncio.sleep(0, result=None)
-    orch.default_provider = "lan_gateway"
-    orch.llm = type("L", (), {"default_provider": "lan_gateway"})()
+    orch.default_provider = "ollama"
+    orch.llm = type("L", (), {"default_provider": "ollama"})()
     async for _ in orch.run_stage("research", REQ, fix_mode=fix_mode):
         pass
     return calls["n"], captured

@@ -138,6 +138,20 @@ class StageRunManager:
         s = self.get_session(requirement_id, stage, codebase_id)
         return bool(s and s.status == "running")
 
+    def stage_sessions(self, requirement_id: str, stage: str) -> Dict[str, RunSession]:
+        """该 (需求, 阶段) 下**所有系统**的运行会话，key = codebase_id（空串=无系统）。
+
+        供并行扇出（一次在多个绑定系统上跑同一阶段）做聚合状态查询与整体取消：
+        会话键本就含 codebase_id，这里只是按前缀归集，不改动任何并发约束。
+        """
+        prefix = f"{requirement_id}::{stage}::"
+        return {k[len(prefix):]: s for k, s in self.sessions.items() if k.startswith(prefix)}
+
+    def any_running(self, requirement_id: str, stage: str) -> bool:
+        """该阶段是否还有任一系统的会话在跑（前端据此决定是否继续轮询聚合状态）。"""
+        return any(s.status == "running"
+                   for s in self.stage_sessions(requirement_id, stage).values())
+
     def begin_subscribe(self, session: RunSession,
                         client_id: Optional[str] = None) -> Optional[asyncio.Event]:
         """登记一条 SSE 订阅，返回该订阅的取消信号。
@@ -263,6 +277,10 @@ class StageRunManager:
         key = self._key(requirement_id, stage, params.get("codebase_id"))
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
+            # 运行器判定失败（一条产出都没生成）时由 run_stage 发来 run_failed：
+            # 记下原因，收尾时把会话标为 error——否则「跑完却什么都没有」会显示成「完成」，
+            # 这在并行视图里等于把失败系统谎报成成功。
+            failure: Optional[str] = None
             try:
                 async for chunk in self.orchestrator.run_stage(
                     stage, requirement_id, **params
@@ -271,6 +289,10 @@ class StageRunManager:
                         ev = dict(chunk)
                         ev.setdefault("stage", stage)
                         etype = ev.get("type")
+                        if etype == "run_failed":
+                            # 不转发给前端：失败原因已由正文流展示，这里只用于会话状态
+                            failure = str(ev.get("reason") or "运行失败")
+                            continue
                         if etype in (
                             "blocked_pending", "own_pending_blocked",
                             "review_config_required", "review_collect_failed",
@@ -286,7 +308,10 @@ class StageRunManager:
                 # 运行正常结束：补发结构化 done 标记（run_stage 自身已 yield 一条「已保存」文案，
                 # 这里再补一个 done 便于前端干净判定终态并触发刷新）
                 session.emit({"content": "", "done": True, "stage": stage})
-                session._mark("done")
+                if failure:
+                    session._mark("error", failure)
+                else:
+                    session._mark("done")
             except Exception as e:
                 logger.error(f"阶段 {stage} 后台运行失败: {e}", exc_info=True)
                 session.emit({"error": str(e), "stage": stage})

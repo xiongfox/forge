@@ -12,6 +12,7 @@
 import { JSDOM } from "jsdom";
 import { describe, it, expect, beforeAll } from "vitest";
 import mermaid from "mermaid";
+import { buildPipelineFlowchart } from "./stageView";
 
 // mermaid 解析需要 DOM 环境；jsdom 下补齐全局，与 _runner.mjs 同构。
 beforeAll(() => {
@@ -65,4 +66,41 @@ describe("mermaid: 提示词要求的图均可解析", () => {
       await expect(mermaid.parse(c.chart)).resolves.toBeDefined();
     });
   }
+
+  /**
+   * 编排面板默认状态：依赖没有任何默认值，所有阶段都是独立节点 → 图里一条边都没有。
+   * 「只有节点、没有连线」也是必须能解析的合法图（否则初次打开面板就白屏）。
+   */
+  it("解析通过: 编排面板（无依赖，只有节点）", async () => {
+    const { chart } = buildPipelineFlowchart([
+      { id: "research", label: "需求调研" },
+      { id: "plan", label: "技术方案" },
+      { id: "design", label: "详细设计" },
+    ]);
+    expect(chart).not.toContain("-->");
+    await expect(mermaid.parse(chart)).resolves.toBeDefined();
+  });
+
+  /** 连好线之后（分叉 + 汇合）同样要能解析。 */
+  it("解析通过: 编排面板（分叉 + 汇合）", async () => {
+    const { chart } = buildPipelineFlowchart([
+      { id: "research", label: "需求调研" },
+      { id: "plan", label: "技术方案", input_doc_types: ["research"] },
+      { id: "design", label: "详细设计", input_doc_types: ["research"] },
+      { id: "build", label: "编码实现", input_doc_types: ["plan", "design"] },
+    ]);
+    await expect(mermaid.parse(chart)).resolves.toBeDefined();
+  });
+
+  /** 带进度状态时会额外产出 classDef + linkStyle，配色语句同样不能破坏语法。 */
+  it("解析通过: 编排面板（状态配色 + 连线颜色）", async () => {
+    const { chart } = buildPipelineFlowchart([
+      { id: "research", label: "需求调研", status: "confirmed" },
+      { id: "plan", label: "技术方案", input_doc_types: ["research"], status: "draft" },
+      { id: "design", label: "详细设计", input_doc_types: ["plan"], status: "stale" },
+      { id: "build", label: "编码实现", input_doc_types: ["design"], status: "pending" },
+    ]);
+    expect(chart).toContain("linkStyle");
+    await expect(mermaid.parse(chart)).resolves.toBeDefined();
+  });
 });

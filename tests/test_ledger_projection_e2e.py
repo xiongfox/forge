@@ -7,7 +7,6 @@
 from pathlib import Path
 
 import pytest
-import yaml
 
 from forge.stage_orchestrator import StageOrchestrator
 from forge.stage_ledger import (
@@ -15,14 +14,15 @@ from forge.stage_ledger import (
     STATUS_DRAFT,
     render_ledger_projection,
 )
+from forge.stage_config import resolve_sdlc_config
 
 REQ = "requirements:utreq"
 CB_ORDER = "requirement_codebases:aa"
 CB_PAY = "requirement_codebases:bb"
 
 ROOT = Path(__file__).resolve().parents[1]
-_CFG = yaml.safe_load((ROOT / "config" / "sdlc.yaml").read_text(encoding="utf-8"))
-_STAGES = {s["id"]: s for s in _CFG["sdlc"]["stages"]}
+# 提示词正文已外置到 config/stage_content/*.md，须经加载器注入后才能拿到模板。
+_STAGES = resolve_sdlc_config(ROOT / "config" / "sdlc.yaml")["stages"]
 
 
 def _stage_prompts(stage: dict):

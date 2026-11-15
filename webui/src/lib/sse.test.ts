@@ -139,4 +139,54 @@ describe("connectStageRun · SSE 生命周期（A6）", () => {
     expect(h.onError).not.toHaveBeenCalled();
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  // 回归：订阅续看曾从不传 cursor（默认 0），服务端把缓冲全量补发导致正文翻倍。
+  it("每个事件回传 onCursor，并把 seq 透传给正文/思考 handler", async () => {
+    const fetchMock = vi.fn(async () => streamResponse([
+      { content: "A" }, { type: "thought", text: "T" }, { content: "B" }, { done: true },
+    ]));
+    vi.stubGlobal("fetch", fetchMock);
+    const onCursor = vi.fn();
+    const h = makeHandlers();
+    const onThought = vi.fn();
+
+    await connectStageRun({
+      stage: "research", requirementId: "r1", onCursor,
+      handlers: { ...h, onThought },
+    });
+
+    expect(onCursor.mock.calls.map((c) => c[0])).toEqual([1, 2, 3, 4]);
+    expect(h.onChunk.mock.calls.map((c) => c[1])).toEqual([1, 3]);
+    expect(onThought.mock.calls.map((c) => c[1])).toEqual([2]);
+  });
+
+  it("启动撞上 409 时尊重调用方已缓存的 cursor，不强制从 0 全量补发", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 409, body: null } as unknown as Response)
+      .mockResolvedValueOnce(streamResponse([{ content: "新事件" }, { done: true }]));
+    vi.stubGlobal("fetch", fetchMock);
+    const h = makeHandlers();
+
+    await connectStageRun({ stage: "research", requirementId: "r1", cursor: 12, handlers: h });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain("cursor=12");
+    expect(h.onChunk.mock.calls.map((c) => c[0]).join("")).toBe("新事件");
+  });
+
+  it("断线重连从已消费 cursor 续订，不把上一段正文重复派发", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(streamResponse([{ content: "A" }, { content: "B" }]))
+      .mockResolvedValueOnce({
+        ok: true, status: 200, json: async () => ({ running: true }),
+      } as unknown as Response)
+      .mockResolvedValueOnce(streamResponse([{ content: "C" }, { done: true }]));
+    vi.stubGlobal("fetch", fetchMock);
+    const h = makeHandlers();
+
+    await connectStageRun({ stage: "research", requirementId: "r1", handlers: h });
+
+    expect(String(fetchMock.mock.calls[2][0])).toContain("cursor=2");
+    expect(h.onChunk.mock.calls.map((c) => c[0]).join("")).toBe("ABC");
+  });
 });

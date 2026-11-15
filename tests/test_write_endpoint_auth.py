@@ -15,10 +15,12 @@ API_DIR = Path(__file__).resolve().parents[1] / "forge" / "api"
 #  - 登录接口本身（白名单，无令牌也能访问）
 #  - 登出（只需自己的有效令牌，中间件已保证登录）
 #  - 创建需求（协作模型：任意已登录用户可建，与 list / summary 一致）
+#  - 上传文档一步式创建需求（同上：创建时还没有协作人列表可判，靠全局登录 + 自动加入创建者）
 _EXEMPT_WRITE_PATHS = {
     "/api/auth/login",
     "/api/auth/logout",
-    "/api/requirements",   # POST 创建需求（GET 列表本就不在写门禁范围内）
+    "/api/requirements",           # POST 创建需求（GET 列表本就不在写门禁范围内）
+    "/api/requirements/from-doc",  # POST 上传文档一步式创建需求
 }
 
 
@@ -54,7 +56,10 @@ def _write_endpoints():
     for src in sorted(API_DIR.glob("*.py")):
         tree = ast.parse(src.read_text(encoding="utf-8"), filename=str(src))
         for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef):
+            # AsyncFunctionDef 不是 FunctionDef 的子类：只查同步函数会让绝大多数
+            # 路由（都是 async def）被静默漏检。实测全量 async 写端点均合规，补上
+            # 这层后门禁才真正覆盖所有 POST/PUT/DELETE/PATCH。
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             route_path = None
             methods = set()

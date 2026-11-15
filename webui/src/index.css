@@ -1,13 +1,25 @@
 @import "tailwindcss";
 @plugin "@tailwindcss/typography";
 
-/* 设计令牌（中性 slate + 蓝色强调） */
+/**
+ * forge 设计系统 · 单一事实源
+ *
+ * - 所有语义颜色集中定义在 :root / .dark 下，组件只消费 @theme 映射出的 Tailwind 类，
+ *   不再各自写 Tailwind 默认色阶（emerald/amber/red/...）或十六进制。
+ * - 五档流程状态色（confirmed / running / draft / stale / pending）与
+ *   lib/stageView.ts 里 mermaid classDef 的调色板逐值对齐：
+ *   图上的节点、图例芯片、列表状态点由此保证「同一状态 = 同一颜色」。
+ * - 文字对比度按 WCAG AA 执行：正文 ≥ 4.5:1、大字 ≥ 3:1、焦点环 ≥ 3:1。
+ *   --fg-3 / --muted-foreground 从原先的 #999（约 2.8:1）提到 #6b7280（约 4.8:1）。
+ * - 尺度：间距 4pt 基数；控件圆角 8px、容器 12px、浮层 16px；字号下限 11px；
+ *   字重只用 400 / 500 两档；过渡 150ms。
+ */
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --color-border: var(--border);
   --color-input: var(--input);
@@ -27,14 +39,117 @@
   --color-destructive: var(--destructive);
   --color-brand: var(--brand);
   --color-brand-foreground: var(--brand-foreground);
+  --color-brand-strong: var(--brand-strong);
+
+  /* 状态色三件套：soft=底色 / line=描边与色点 / text=该底色上的正文色 */
   --color-ok: var(--ok);
   --color-ok-soft: var(--ok-soft);
+  --color-ok-line: var(--ok-line);
+  --color-ok-text: var(--ok-text);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-line: var(--info-line);
+  --color-info-text: var(--info-text);
   --color-warn: var(--warn);
   --color-warn-soft: var(--warn-soft);
+  --color-warn-line: var(--warn-line);
+  --color-warn-text: var(--warn-text);
   --color-bad: var(--bad);
   --color-bad-soft: var(--bad-soft);
+  --color-bad-line: var(--bad-line);
+  --color-bad-text: var(--bad-text);
   --color-pending: var(--pending);
   --color-pending-soft: var(--pending-soft);
+  --color-pending-line: var(--pending-line);
+  --color-pending-text: var(--pending-text);
+
+  --color-select: var(--select);
+  --color-overlay: var(--overlay);
+  --color-interactive: var(--interactive);
+  /* 次级 / 辅助文字（降权层）：执行人·验收人用 fg-2，时间戳·辅助说明用 fg-3 */
+  --color-fg-2: var(--fg-2);
+  --color-fg-3: var(--fg-3);
+
+  /* ---- 兼容桥：遗留组件里的 Tailwind 默认状态色阶 ----
+     历史代码有约 170 处 bg-amber-50 / text-emerald-700 / border-red-200 等，
+     与 oklch 语义色、mermaid hex 各说一套。这里把四组「状态色阶」映射到同一套
+     token：不改任何组件即可让整站状态色一致，且 .dark 下自动跟随暗色 token。
+     新代码请直接写 bg-warn-soft / text-ok-text / border-bad-line 等语义类。
+     注意：中性色 slate 不在此列（prose-slate / 代码块依赖它）。 */
+  --color-emerald-50: var(--ok-soft);
+  --color-emerald-200: var(--ok-line);
+  --color-emerald-300: var(--ok-line);
+  --color-emerald-500: var(--ok-line);
+  --color-emerald-600: var(--ok);
+  --color-emerald-700: var(--ok-text);
+  --color-emerald-800: var(--ok-text);
+  --color-blue-50: var(--info-soft);
+  --color-blue-200: var(--info-line);
+  --color-blue-300: var(--info-line);
+  --color-blue-500: var(--info-line);
+  --color-blue-600: var(--info);
+  --color-blue-700: var(--info-text);
+  --color-blue-800: var(--info-text);
+  --color-amber-50: var(--warn-soft);
+  --color-amber-200: var(--warn-line);
+  --color-amber-300: var(--warn-line);
+  --color-amber-500: var(--warn-line);
+  --color-amber-600: var(--warn);
+  --color-amber-700: var(--warn-text);
+  --color-amber-800: var(--warn-text);
+  --color-red-50: var(--bad-soft);
+  --color-red-200: var(--bad-line);
+  --color-red-300: var(--bad-line);
+  --color-red-500: var(--bad-line);
+  --color-red-600: var(--bad);
+  --color-red-700: var(--bad-text);
+  --color-red-800: var(--bad-text);
+
+  /* ---- 桥补全（2026-11-15 review）----
+     原桥只覆盖 emerald/blue/amber/red 四系的 50/200/300/500/600/700/800 档，
+     但源码里还实际用到 rose/sky/violet/indigo/cyan/orange/green 七系与 100/400/900 档。
+     未映射档位在 .dark 下仍是 Tailwind 默认亮色值：例如
+     `bg-amber-50`（暗色→#422006）+ `text-amber-900`（仍 #78350f）实测仅 1.61:1，
+     而语义 `text-warn-text` 为 13.57:1。以下按实际扫描结果逐条补齐（slate 仍刻意排除）。
+     注意：这是迁移垫片，新代码请直接写 bg-warn-soft / text-ok-text 等语义类。 */
+  --color-emerald-100: var(--ok-soft);
+  --color-emerald-400: var(--ok-line);
+  --color-amber-100: var(--warn-soft);
+  --color-amber-400: var(--warn-line);
+  --color-amber-900: var(--warn-text);
+  --color-red-100: var(--bad-soft);
+
+  --color-green-100: var(--ok-soft);
+  --color-green-700: var(--ok-text);
+  --color-rose-50: var(--bad-soft);
+  --color-rose-100: var(--bad-soft);
+  --color-rose-200: var(--bad-line);
+  --color-rose-300: var(--bad-line);
+  --color-rose-600: var(--bad);
+  --color-rose-700: var(--bad-text);
+  --color-orange-100: var(--warn-soft);
+  --color-orange-300: var(--warn-line);
+  --color-orange-700: var(--warn-text);
+
+  --color-sky-50: var(--info-soft);
+  --color-sky-100: var(--info-soft);
+  --color-sky-200: var(--info-line);
+  --color-sky-300: var(--info-line);
+  --color-sky-600: var(--info);
+  --color-sky-700: var(--info-text);
+  --color-sky-800: var(--info-text);
+  --color-cyan-50: var(--info-soft);
+  --color-cyan-200: var(--info-line);
+  --color-cyan-700: var(--info-text);
+  --color-indigo-50: var(--info-soft);
+  --color-indigo-200: var(--info-line);
+  --color-indigo-700: var(--info-text);
+  --color-violet-50: var(--info-soft);
+  --color-violet-400: var(--info-line);
+  --color-violet-600: var(--info);
+
+  /* 卡片弥散阴影：轻微上浮 + 大半径低透明度，拉开中间内容区与背景的层次 */
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, .05), 0 10px 30px -10px rgba(15, 23, 42, .22);
   --radius: 0.625rem;
 }
 
@@ -51,25 +166,51 @@
   --secondary: oklch(0.97 0 0);
   --secondary-foreground: oklch(0.205 0 0);
   --muted: oklch(0.97 0 0);
-  --muted-foreground: oklch(0.556 0 0);
+  /* 原 oklch(0.556) ≈ #7c7c7c 只有 3.9:1，正文不达 AA */
+  --muted-foreground: #6b7280;
   --accent: oklch(0.97 0 0);
   --accent-foreground: oklch(0.205 0 0);
-  --destructive: oklch(0.577 0.245 27.325);
+  --destructive: #b91c1c;
   --border: oklch(0.922 0 0);
   --input: oklch(0.922 0 0);
-  --ring: oklch(0.708 0 0);
+  /* 焦点环必须可见：原 oklch(0.708) 再叠 /50 透明度几乎看不见 */
+  --ring: #2563eb;
 
-  /* forge 品牌色（蓝） */
-  --brand: oklch(0.58 0.18 256);
-  --brand-foreground: oklch(0.985 0 0);
-  --ok: oklch(0.55 0.16 150);
-  --ok-soft: oklch(0.96 0.04 150);
-  --warn: oklch(0.7 0.15 70);
-  --warn-soft: oklch(0.97 0.05 80);
-  --bad: oklch(0.6 0.22 25);
-  --bad-soft: oklch(0.97 0.03 25);
-  --pending: oklch(0.62 0 0);
-  --pending-soft: oklch(0.96 0 0);
+  /* ---- 品牌与主色 ---- */
+  --brand: #2563eb;
+  --brand-strong: #1d4ed8;
+  --brand-foreground: #ffffff;
+  --info: #1d4ed8;
+  --info-soft: #dbeafe;
+  --info-line: #2563eb;
+  --info-text: #1e3a8a;
+
+  /* ---- 五档流程状态（值与 mermaid STYLE_LIGHT 逐值对齐）---- */
+  --ok: #15803d;            /* 动作色：白字 5.1:1 */
+  --ok-soft: #dcfce7;
+  --ok-line: #16a34a;
+  --ok-text: #14532d;
+  --warn: #a16207;
+  --warn-soft: #fef9c3;
+  --warn-line: #ca8a04;
+  --warn-text: #713f12;
+  --bad: #b91c1c;           /* 动作色：白字 6.5:1 */
+  --bad-soft: #fee2e2;
+  --bad-line: #dc2626;
+  --bad-text: #7f1d1d;
+  --pending: #475569;
+  --pending-soft: #f1f5f9;
+  --pending-line: #64748b;
+  --pending-text: #475569;
+
+  --select: #f0f7ff;
+  --overlay: rgba(15, 23, 42, .55);
+  /* 画布拖拽 / 悬停高亮专用：与五档状态色区分，避免和「红色的线」混淆 */
+  --interactive: #7c3aed;
+  --fg-2: #5f6368;
+  --fg-3: #6b7280;
+  --scrollbar-thumb: rgba(100, 116, 139, .38);
+  --scrollbar-thumb-hover: rgba(100, 116, 139, .6);
 }
 
 .dark {
@@ -84,47 +225,149 @@
   --secondary: oklch(0.269 0 0);
   --secondary-foreground: oklch(0.985 0 0);
   --muted: oklch(0.269 0 0);
-  --muted-foreground: oklch(0.708 0 0);
+  --muted-foreground: #a8adb2;
   --accent: oklch(0.269 0 0);
   --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
+  --destructive: #f87171;
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.556 0 0);
+  --ring: #60a5fa;
 
-  --brand: oklch(0.65 0.18 256);
-  --brand-foreground: oklch(0.985 0 0);
-  --ok: oklch(0.65 0.16 150);
-  --ok-soft: oklch(0.25 0.04 150);
-  --warn: oklch(0.78 0.15 70);
-  --warn-soft: oklch(0.28 0.05 80);
-  --bad: oklch(0.7 0.22 25);
-  --bad-soft: oklch(0.28 0.03 25);
-  --pending: oklch(0.7 0 0);
-  --pending-soft: oklch(0.3 0 0);
+  --brand: #3b82f6;
+  --brand-strong: #93c5fd;
+  --brand-foreground: #0b1220;
+  --info: #60a5fa;
+  --info-soft: #172554;
+  --info-line: #60a5fa;
+  --info-text: #dbeafe;
+
+  /* 与 mermaid STYLE_DARK 逐值对齐 */
+  --ok: #22c55e;
+  --ok-soft: #052e16;
+  --ok-line: #4ade80;
+  --ok-text: #dcfce7;
+  --warn: #eab308;
+  --warn-soft: #422006;
+  --warn-line: #eab308;
+  --warn-text: #fef9c3;
+  --bad: #f87171;
+  --bad-soft: #450a0a;
+  --bad-line: #f87171;
+  --bad-text: #fee2e2;
+  --pending: #94a3b8;
+  --pending-soft: #1e293b;
+  --pending-line: #64748b;
+  --pending-text: #cbd5e1;
+
+  --select: oklch(0.27 0.045 256);
+  --overlay: rgba(2, 6, 23, .72);
+  --interactive: #a78bfa;
+  --fg-2: #c4c7c5;
+  --fg-3: #a8adb2;
+  --scrollbar-thumb: rgba(148, 163, 184, .32);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, .55);
 }
 
 @layer base {
-  * { @apply border-border outline-ring/50; }
-  body { @apply bg-background text-foreground; }
+  * { @apply border-border; }
+  body { @apply bg-background text-foreground font-sans antialiased; }
+  html { -webkit-text-size-adjust: 100%; }
+  ::selection { background: var(--info-soft); color: var(--info-text); }
+}
+
+/* ---- 全局键盘可见焦点（兜底）----
+   放进 @layer base：utilities 层的 outline-none / focus-visible:ring-* 优先于它，
+   组件因此可以用贴合自身圆角的焦点样式；未自定义的按钮 / 链接仍拿到 2px 主色环。
+   切勿写成未分层规则——那会压过所有 outline-none，在命令面板这类「与容器融为一体的
+   裸输入框」外套出一个悬空的直角矩形蓝框，也会和 focus:ring 叠成难看的框中框。 */
+@layer base {
+  a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+  /* 写了 outline-none、却又没有任何 focus 变体的裸输入（行内编辑 / 命令面板等）：
+     上面那条被 utilities 覆盖后不能让键盘焦点彻底消失，这里补一层兜底。
+     组件若自己表达了焦点（如命令面板的搜索行），加 focus-visible:outline-none 退出即可。 */
+  input.outline-none:focus-visible:not([class*="focus:"]):not([class*="focus-visible:"]) {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* ---- 统一滚动条：全局生效，.thin-scroll 仍走同一套变量 ---- */
+* { scrollbar-width: thin; scrollbar-color: var(--scrollbar-thumb) transparent; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); background-clip: content-box; }
+::-webkit-scrollbar-track { background: transparent; }
+.thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.thin-scroll::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 8px; }
+
+/* 尊重系统「减少动态效果」：所有入场 / 呼吸 / 骨架动画一并降级 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
 
 /* 隐藏滚动条但保留滚动（用于侧栏/阅读区） */
-.thin-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
-.thin-scroll::-webkit-scrollbar-thumb { background: rgba(120,130,150,.3); border-radius: 8px; }
-.thin-scroll::-webkit-scrollbar-track { background: transparent; }
+/* 注：上面已全局统一，这里保留类名以兼容既有调用点 */
 
-/* 自定义 prose 微调 */
-.prose-forge { @apply prose-slate max-w-none; }
-/* 暗色下文档正文强制走语义前景色（近白），确保「暗黑背景 + 白字」。
-   注意：prose-invert 的完整反色由 MarkdownView 上的运行时类 `dark:prose-invert` 提供
-   （@apply 无法内联 typography 插件 prose-invert 的复合 :where 规则）；这里的显式规则
-   作为正文 / 标题白字的兜底。 */
-.dark .prose-forge { color: var(--foreground); }
-.dark .prose-forge :where(h1,h2,h3,h4,h5,h6,strong,th,b) { color: var(--foreground); }
-.dark .prose-forge :where(a) { color: var(--brand); }
-.prose-forge :where(h1,h2,h3,h4) { @apply font-bold tracking-tight scroll-mt-4; }
-.prose-forge :where(h2) { @apply text-lg border-b border-border pb-1 mt-5; }
-.prose-forge :where(code):not(:where(pre code)) { @apply bg-muted text-muted-foreground rounded px-1 py-0.5 text-[.85em]; }
-.prose-forge :where(pre) { @apply bg-slate-950 text-slate-100 rounded-lg; }
-.prose-forge :where(table) { @apply text-sm; }
+/* 入场动画：此前 Modal / Toast / 顶栏浮层都写了 animate-[fadeIn_.12s_ease]，
+   但全局没有 fadeIn 关键帧，动画实际是静默失效的（这里补上，顺手让浮层重生入场）。
+   paletteIn 用于命令面板：自上滑入 4px，幅度很小，避免"弹窗飞入"的廉价感。
+   skeletonIn 用于骨架屏：带 120ms 延迟 + both，快接口下骨架还没显形就被真实内容替换。 */
+@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes paletteIn {
+  from { opacity: 0; transform: translateY(-4px) scale(.995); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes skeletonIn { from { opacity: 0; } to { opacity: 1; } }
+/* 当前节点呼吸：主色光环柔和胀缩，强调「进行中 / 当前环节」的注意力焦点。
+   色值走 --info-line，不再硬编码蓝色。 */
+@keyframes breathe {
+  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--info-line) 22%, transparent); }
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--info-line) 5%, transparent); }
+}
+/* 放大预览：遮罩层内卡片内容从 92% 轻微放大 + 淡入，强调「放大」的灯箱感 */
+@keyframes zoomIn {
+  from { opacity: 0; transform: scale(.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+/* 自定义 prose 微调。
+   必须放进 @layer components：CSS cascade 中「未分层声明」胜过所有「分层声明」（与
+   特异性无关），而 `dark:prose-invert` 由 Tailwind 生成在 utilities 层。旧实现未分层，
+   `@apply prose-slate` 内联的浅色 --tw-prose-* 变量压过反色赋值，导致暗色下
+   blockquote / hr / 表格边框 / 列表 marker / kbd 仍是浅色（正文靠显式白字兜底才没瞎）。 */
+@layer components {
+  .prose-forge { @apply prose-slate max-w-none; }
+  /* 暗色下文档正文强制走语义前景色（近白），确保「暗黑背景 + 白字」。
+     注意：prose-invert 的完整反色由 MarkdownView 上的运行时类 `dark:prose-invert` 提供
+     （@apply 无法内联 typography 插件 prose-invert 的复合 :where 规则）；这里的显式规则
+     作为正文 / 标题白字的兜底。 */
+  .dark .prose-forge { color: var(--foreground); }
+  .dark .prose-forge :where(h1,h2,h3,h4,h5,h6,strong,th,b) { color: var(--foreground); }
+  .dark .prose-forge :where(a) { color: var(--brand); }
+  .prose-forge :where(h1,h2,h3,h4) { @apply tracking-tight scroll-mt-4; font-weight: 500; }
+  .prose-forge :where(h2) { @apply text-lg border-b border-border pb-1 mt-5; }
+  .prose-forge :where(code):not(:where(pre code)) { @apply bg-muted text-muted-foreground rounded px-1 py-0.5 text-[.85em]; }
+  .prose-forge :where(pre) { @apply bg-slate-950 text-slate-100 rounded-lg; }
+  .prose-forge :where(table) { @apply text-sm; }
+
+  /* 「当前环节」静态底环：breathe 运行期间 box-shadow 由 keyframes 接管；
+     prefers-reduced-motion 把动画压到 .01ms 后，由这条语义色底环维持标识，
+     替代 stageState.ts / StageStepper.tsx 里两份写死的 rgba(59,130,246,.18)。 */
+  .current-node-ring {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--info-line) 18%, transparent);
+  }
+}

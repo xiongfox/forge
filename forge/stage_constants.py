@@ -149,8 +149,15 @@ def decision_text_matches(a: Any, b: Any) -> bool:
     """判断两条事项文案是否指同一事项（match_decision_text 的布尔封装）。"""
     return a is not None and b is not None and match_decision_text(a, [b]) is not None
 
-# 执行器 CLI 白名单：当前支持借用 Claude Code CLI 的执行能力
-SHELL_CLIS = ("claude",)
+# 执行器 CLI 白名单：**由执行器注册表派生**（claude / workbuddy / qoder / trae / dsh）。
+# 单一事实源在 forge/cli_executors.py——新增执行器只登记一个描述符，
+# 命令拼装、环境注入、事件解析、API 白名单、前端下拉全部自动跟随。
+from .cli_executors import (  # noqa: E402  （放在常量区末尾，避免与上方定义交错）
+    DEFAULT_SHELL_CLI,
+    SHELL_CLI_IDS,
+)
+
+SHELL_CLIS = SHELL_CLI_IDS
 
 # token 消耗累计：LLM 流式调用结束时上报 {type:"usage"} 事件，按阶段累加后持久化。
 def _acc_usage(acc: Dict[str, Any], ev: dict) -> None:

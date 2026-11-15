@@ -4,6 +4,8 @@ import {
   withRequestTimeout, isAbortError, ApiTimeoutError, DEFAULT_API_TIMEOUT_MS,
   type ForgeRequestInit,
 } from "./requestTimeout";
+// type-only 循环引用：stageForm.ts 刻意不 import api.ts，编译后会被擦除
+import type { SharedScope } from "./stageForm";
 
 export interface Requirement {
   id: string;
@@ -98,6 +100,22 @@ export interface StageInfo {
   // 由运行入口的定制弹窗或卡片模式徽章展示；执行器时模型由 CLI 后端决定，不在此展示下拉。
   execution_mode?: string;
   shell_cli?: string;
+  // 验收方案（谁判本阶段产出是否达标）：执行器 / 供应商 / 模型 + 来源。
+  // 与上面的 provider / model / execution_mode（执行方案）相互独立——执行方案决定谁写产出，
+  // 验收方案决定谁判产出。source: requirement=需求定制 / stage=阶段定义 /
+  // policy=全局策略 / generator=跟随执行方案（缺省，等价于拆分前行为）。
+  reviewer?: {
+    execution_mode?: string;
+    shell_cli?: string | null;
+    provider?: string;
+    model?: string;
+    source?: string;
+    source_label?: string;
+    independent?: boolean;
+    mode?: string;   // independent=独立裁判 / self_review=同模型自评
+  };
+  // 本阶段的验收方案是否有需求级覆盖（reviewer_* 任一被定制）
+  reviewer_overridden?: boolean;
   // 该阶段是否有「需求级覆盖」（模型 / 验收标准 / 提示词 任一被定制）
   customized?: boolean;
   // 该阶段累计 token 消耗（跨多次运行累加；供应商未返回 usage 时为 0）
@@ -215,7 +233,21 @@ export interface StageReflection {
     model?: string | null;
     independent?: boolean;
     mode?: "independent" | "self_review";
-    generator?: { provider?: string | null; model?: string | null };
+    // 验收方案使用的执行器：self=自研 / shell=外部 CLI（与执行方案的执行器可不同）
+    execution_mode?: string | null;
+    shell_cli?: string | null;
+    // 该验收方案来自哪一层：requirement / stage / policy / generator
+    source?: string;
+    source_label?: string;
+    // 执行器启动失败时的降级痕迹：requested 为原配置，degraded_to="self" 表示已降级
+    requested?: { execution_mode?: string; provider?: string | null; model?: string | null };
+    degraded_to?: string;
+    generator?: {
+      provider?: string | null;
+      model?: string | null;
+      execution_mode?: string | null;
+      shell_cli?: string | null;
+    };
   };
 }
 
@@ -400,29 +432,52 @@ export interface AdoptEvent {
   error?: string;
 }
 
-export interface StagePromptHealth {
-  missing_placeholders: string[];
-  degraded: boolean;
-  warning: string;
-}
-
-export interface StagePromptEntry {
-  key: string;          // doc 类为 "main"；multi_doc 为子阶段角色名
+// 管理员阶段模板：内置阶段的内容字段（提示词 / 验收标准 / 技能），仅作「新需求模板」。
+// 管理员维护后只影响之后新建的需求（创建时播种），不影响已有需求，也不在运行时即时全局生效。
+// 角色（roles）不在模板范围：它是执行该阶段的 agent 人设，由 sdlc.yaml 决定。
+export interface StageTemplatePromptItem {
+  key: string;                  // doc 类为 "main"；multi_doc 为子阶段角色名
+  /** 该提示词挂在哪：multi_doc 为子阶段角色名，doc 阶段为 null */
+  role?: string | null;
   label: string;
-  prompt: string;       // 当前生效（自定义或默认）
-  custom: boolean;
-  default_prompt: string;
-  // 覆盖健康度：自定义覆盖缺系统注入占位符时非空（degraded=true），前端据此提示恢复默认
-  health?: StagePromptHealth | Record<string, never>;
+  default_prompt: string;       // sdlc.yaml 默认
+  template_prompt: string | null; // 管理员模板值；null=未定制（沿用默认）
+  customized: boolean;
+  /** 定制后漏掉系统注入占位符时的健康提示（空对象 / 缺省 = 健康） */
+  health?: {
+    missing_placeholders?: string[];
+    degraded?: boolean;
+    warning?: string;
+  };
 }
 
-export interface StagePrompts {
-  stage: string;
+/** 提示词里可用的占位符（点一下就插入，省得记语法）。 */
+export interface StageTemplatePlaceholder {
+  token: string;                // 例如 {inputs.plan}
+  desc: string;
+}
+
+export interface StageTemplateFieldView<T> {
+  default: T;
+  template: T | null;           // 管理员模板值；null=未定制
+  customized: boolean;
+}
+
+export interface StageTemplateEntry {
+  stage_id: string;
   name: string;
   kind: string;
-  roles: string[];
-  skills: string[];
-  prompts: StagePromptEntry[];
+  prompts: StageTemplatePromptItem[];
+  /** 该阶段提示词可用的占位符（阶段级，一次算好） */
+  placeholders?: StageTemplatePlaceholder[];
+  acceptance: StageTemplateFieldView<string[]>;
+  skills: StageTemplateFieldView<string[]>;
+  customized: boolean;          // 任一内容字段相对默认有定制
+}
+
+export interface StageTemplateList {
+  stages: StageTemplateEntry[];
+  total: number;
 }
 
 export interface ProviderInfo {
@@ -437,6 +492,29 @@ export interface ProviderInfo {
   proxy_url?: string;     // 代理地址（LiteLLM 代理，默认 http://127.0.0.1:4000/v1）
   provider_url?: string;  // 供应商真实地址
   route?: string;         // 生效路由：proxy / provider
+}
+
+/**
+ * 外部 CLI 执行器（阶段执行 / 阶段验收都可能用到）。
+ *
+ * 与「自研」并列：自研走内置模型调用，执行器借用外部 CLI 干活。
+ * `installed` 是本机探测结果——没装就让用户在选之前就看见，而不是跑到一半报
+ * FileNotFoundError。`routes_via_proxy=false` 表示该 CLI 自带账号体系与模型配置，
+ * forge 不注入 ANTHROPIC_* 代理变量、也不要求配 claude_cli 后端。
+ */
+export interface ExecutorInfo {
+  id: string;
+  label: string;
+  bins: string[];              // 可执行候选名（国际版 / 国内版不同）
+  installed: boolean;
+  executable?: string | null;
+  install_hint: string;
+  docs_url?: string;
+  output_mode: string;         // stream-json / text / last-message-file
+  supports_tools: boolean;
+  routes_via_proxy: boolean;
+  env_kind: string;            // anthropic / native
+  note?: string;
 }
 
 export interface ProviderDetail {
@@ -555,6 +633,177 @@ async function jget(url: string, timeoutMs?: number) {
   return r.json();
 }
 
+/** 写请求通用封装（需求级管道定制用）：统一 JSON 头与错误文案提取。 */
+async function jreq(method: string, url: string, body?: unknown) {
+  const r = await fetch(url, {
+    method,
+    headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(await errDetail(r, `${method} ${url} -> ${r.status}`));
+  return r.json();
+}
+
+/** 需求级管道配置中的一个生效阶段（顺序 / 启停 / 自定义阶段共用）。 */
+/** 自定义 multi_doc 阶段的子阶段定义：提示词随定义落库，运行期按 role 取词。 */
+export interface StagePhase {
+  role: string;
+  label?: string;
+  prompt: string;
+  /**
+   * 依赖的子阶段 role（仅指向声明在它之前的子阶段）。
+   * 缺省 = 依赖此前全部子阶段（串行）；`[]` = 无依赖、可与同级并行。
+   */
+  needs?: string[];
+}
+
+export interface PipelineStageConfig {
+  id: string;
+  order: number;
+  name: string;
+  label: string;
+  kind: string;
+  provider?: string;
+  model?: string;
+  execution_mode?: string;
+  prompt?: string;
+  /** 仅 kind=multi_doc：子阶段列表（编辑时回填，运行期按 role 取提示词） */
+  phases?: StagePhase[];
+  acceptance: string[];
+  input_doc_types: string[];
+  /**
+   * 显式上游声明（DAG 的边）：默认没有依赖，`null` / `[]` 都表示无上游（独立节点）；
+   * 非空 = 只依赖列出的这些阶段。
+   */
+  needs?: string[] | null;
+  /** 是否显式落库过上游列表（区分「从未编排」与「显式清空」，仅作展示用） */
+  needs_declared?: boolean;
+  /** 依赖深度（最长路径层号）：同层阶段互为兄弟、可同时运行 */
+  layer?: number;
+  /**
+   * 阶段整体进度（跨系统聚合），后端在 pipeline 视图里算好回传，供编排面板的
+   * 流程图节点上色：confirmed=已确认 / draft=有草稿未确认 / running=运行中 /
+   * stale=上游已变需重跑 / pending=未开始。
+   */
+  status?: "pending" | "draft" | "confirmed" | "running" | "stale";
+  /**
+   * 同层兄弟标记：true = 与同层组首并行（上游相同、互不为上游）。
+   * 由后端按 layer 推导后回传，不在自定义阶段定义里持久化。
+   */
+  parallel?: boolean;
+  /** 所属同层组的组首阶段 id；层内首个阶段为空串。 */
+  parallel_group?: string;
+  required_sections?: Record<string, unknown>[];
+  is_custom: boolean;
+  enabled: boolean;
+  /** 共享范围三态：requirement / private / public（新事实源，见 lib/stageForm.ts） */
+  shared_scope?: SharedScope;
+  /** 派生兼容字段：public ⇔ true；旧后端 / 旧数据只有这一项 */
+  shared?: boolean;
+  created_by?: string;
+  source_requirement_id?: string;
+  roles?: string[];
+  skills?: string[];
+  shell_cli?: string;
+  confirm_without_run?: boolean;
+}
+
+export interface PipelineConfig {
+  stages: PipelineStageConfig[];
+  disabled: string[];
+  custom: string[];
+  catalog: { id: string; order: number; name: string; label: string }[];
+}
+
+/** 新增 / 编辑自定义阶段的表单载荷。 */
+export interface CustomStagePayload {
+  id: string;
+  name: string;
+  /** 存量定义的展示名，仅作读取兼容；新建 / 编辑表单不再收集，后端用 name 兜底 */
+  label?: string;
+  order?: number;
+  kind: string;
+  execution_mode?: string;
+  provider?: string;
+  model?: string;
+  prompt?: string;
+  /** 存量 multi_doc 定义的子阶段，仅作读取兼容；两态执行器表单不再提交此字段 */
+  phases?: StagePhase[];
+  acceptance: string[];
+  // 不提交 input_doc_types：阶段依赖由后端按编排顺序即时推导，不在新建时固定
+  doc_type?: string;
+  roles?: string[];
+  skills?: string[];
+  shell_cli?: string;
+  required_sections?: Record<string, unknown>[];
+  // 阶段级引擎策略：自定义阶段也能受台账门禁 / 定制反思闭环
+  accept_role?: string;
+  reflection_policy?: Record<string, unknown>;
+  require_ledger_confirmed?: boolean;
+  confirm_without_run?: boolean;
+  /** 共享范围三态；提交时与派生兼容字段 shared 一起写（withShareScope） */
+  shared_scope?: SharedScope;
+  /** 派生兼容字段：public ⇔ true。只写 scope 也能被后端正确归一化 */
+  shared?: boolean;
+}
+
+/** 共享阶段库中的一条只读定义（含来源与创建者，用于「复制选用」预填表单）。
+ *  private 行的 shared 为 false，靠 shared_scope 判定可见性，故不锁成 true。 */
+export interface SharedStage extends CustomStagePayload {
+  shared: boolean;
+  created_by?: string;
+  source_requirement_id?: string;
+  source_requirement_name?: string;
+}
+
+/** 跨需求列举的自定义阶段定义（⌘K「阶段定义」治理台只读视图）。 */
+export interface CustomStageDef {
+  requirement_id: string;
+  source_requirement_name: string;
+  id: string;
+  name: string;
+  label?: string;
+  kind: string;
+  /** 共享范围三态；旧数据用 normalizeSharedScope 兜底 */
+  shared_scope?: SharedScope;
+  shared: boolean;
+  created_by: string;
+  provider?: string;
+  model?: string;
+  /** 完整定义（编辑时 prefill 用）：含提示词 / 验收 / 技能 / 执行器等。 */
+  definition?: {
+    name?: string;
+    label?: string;
+    order?: number;
+    kind?: string;
+    execution_mode?: string;
+    shell_cli?: string;
+    provider?: string;
+    model?: string;
+    prompt?: string;
+    acceptance?: string[];
+    phases?: StagePhase[];
+    required_sections?: Record<string, unknown>[];
+    accept_role?: string;
+    reflection_policy?: Record<string, unknown>;
+    require_ledger_confirmed?: boolean;
+    confirm_without_run?: boolean;
+    skills?: string[];
+    shared_scope?: SharedScope;
+    shared?: boolean;
+    roles?: string[];
+    doc_type?: string;
+  };
+}
+
+/** 需求卡片上的管道定义摘要（由 /api/requirements/summary 一次返回）。 */
+export interface PipelineDigest {
+  total: number;
+  custom_count: number;
+  disabled_count: number;
+  labels: string[];
+}
+
 export interface RequirementSummary {
   id: string;
   name: string;
@@ -565,6 +814,80 @@ export interface RequirementSummary {
   /** 存在「已执行但未确认」的草稿（任一阶段在任一系统），用于把需求状态从「未开始」切到「进行中」 */
   in_progress?: boolean;
   collaborators?: string[];
+  /** 有效管道摘要（顺序 / 自定义 / 停用），供卡片常显「这个需求走什么流程」 */
+  pipeline?: PipelineDigest;
+  /** 未确认阶段里待确认事项总数（跨系统聚合），用于「待我处理」聚合与卡点提示 */
+  pending_count?: number;
+  /** 任一系统标 stale 的生效阶段数（上游/需求变更 → 需重跑） */
+  stale_count?: number;
+  /** 首个有待确认事项的阶段 id：点进去可定位到卡点 */
+  pending_stage?: string | null;
+}
+
+// ---------------------------------------------------------------
+// 阶段间并行（跨系统扇出）返回结构
+// ---------------------------------------------------------------
+/** 扇出中被处理的一个系统：codebase_id=null 表示「无系统」共享口径。 */
+export interface FanoutSystem {
+  codebase_id: string | null;
+  name: string;
+}
+
+/** 被门禁拦下的系统：missing 为未确认的上游阶段 id，missing_names 为其展示名。 */
+export interface FanoutBlockedSystem extends FanoutSystem {
+  missing: string[];
+  missing_names: string[];
+}
+
+/** 同系统内并行组：逐阶段启动结果（started / already_running / blocked）。 */
+export interface GroupRunStageResult {
+  stage: string;
+  name: string;
+  codebase_id: string | null;
+  status: "started" | "already_running" | "blocked";
+  missing: string[];
+  missing_names: string[];
+}
+
+export interface GroupRunResult {
+  /** 并行组的组首阶段 id */
+  group: string;
+  stages: GroupRunStageResult[];
+  started: number;
+  already_running: number;
+  blocked: number;
+  total: number;
+}
+
+export interface FanoutResult {
+  stage: string;
+  /** 本次真正启动了后台运行的系统 */
+  started: FanoutSystem[];
+  /** 已在运行、未重复启动的系统（前端应改为订阅续看，避免双跑） */
+  already_running: FanoutSystem[];
+  /** 上游未确认而被拦下的系统（不会启动运行） */
+  blocked: FanoutBlockedSystem[];
+  /** 本次参与扇出的系统总数 */
+  total: number;
+}
+
+/** 单系统运行状态：idle=从未运行（含已清理），blocked=门禁拦截未真正执行。 */
+export interface SystemRunState {
+  codebase_id: string | null;
+  name: string;
+  status: "idle" | "running" | "done" | "error" | "blocked";
+  running: boolean;
+  error: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  event_count: number;
+}
+
+export interface StageRunStatusAll {
+  stage: string;
+  /** 是否还有任一系统在运行（前端据此决定是否继续轮询） */
+  running: boolean;
+  systems: SystemRunState[];
 }
 
 export const api = {
@@ -611,6 +934,24 @@ export const api = {
     return (await r.json()).requirement as Requirement;
   },
 
+  // 一步式「上传文档 → 新建需求」：创建主记录 + 文档落盘原子完成，不再有两步式中间态。
+  // file 字段是浏览器侧已转换为 Markdown 的纯文本；sourceNames 仅用于标题兜底与日志。
+  createRequirementFromDoc: async (
+    title: string, markdown: string, collaborators: string[], sourceNames: string[],
+  ) => {
+    const fd = new FormData();
+    // 文件名固定为 .md：后端会拒绝原始二进制扩展名（docx/pdf 已在浏览器侧转换）
+    fd.append("file", new Blob([markdown], { type: "text/markdown" }), "requirement.md");
+    fd.append("title", title);
+    fd.append("collaborators", JSON.stringify(collaborators));
+    fd.append("source_name", sourceNames[0] || title);
+    const r = await fetch("/api/requirements/from-doc", { method: "POST", body: fd });
+    if (!r.ok) throw new Error(await errDetail(r, `上传创建需求失败 ${r.status}`));
+    return (await r.json()) as {
+      success: boolean; requirement: Requirement; doc_path: string; doc_name: string;
+    };
+  },
+
   // 上传需求文档：form-data 的 file 字段为「已转换好的 Markdown」文本，后端落盘为 <需求名称>.md
   uploadRequirementDoc: async (requirementId: string, file: Blob, originalName: string) => {
     const fd = new FormData();
@@ -619,7 +960,8 @@ export const api = {
       method: "POST",
       body: fd,
     });
-    if (!r.ok) throw new Error(`上传需求文档失败 ${r.status}`);
+    // 透出服务端 detail（如「超出 20MB」「含二进制内容」），别只报一个状态码
+    if (!r.ok) throw new Error(await errDetail(r, `上传需求文档失败 ${r.status}`));
     return (await r.json()) as { success: boolean; requirement: Requirement; doc_path: string; doc_name: string };
   },
 
@@ -641,6 +983,64 @@ export const api = {
   getPipeline: () =>
     jget("/api/pipeline").then((d) => d.stages as { id: string; order: number; name: string }[]),
 
+  // ---- 需求级管道定制（顺序 / 启停 / 自定义阶段）----
+  getPipelineConfig: (requirementId: string) =>
+    jget(`/api/requirements/${encodeURIComponent(requirementId)}/pipeline`)
+      .then((d) => d as PipelineConfig),
+
+  /** 共享阶段库（只读）：public 所有人可见 + private 仅创建人可见。 */
+  getSharedStages: (requirementId: string) =>
+    jget(`/api/requirements/${encodeURIComponent(requirementId)}/pipeline/shared`)
+      .then((d) => d.stages as SharedStage[]),
+
+  /** 跨需求列举全部自定义阶段定义（⌘K「阶段定义」治理台，须管理员）。 */
+  listCustomStageDefs: () =>
+    jget("/api/admin/custom-stages").then((d) => d.stages as CustomStageDef[]),
+
+  setPipelineOrder: (requirementId: string, orders: Record<string, number | null>) =>
+    jreq("PUT", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/order`, { orders })
+      .then((d) => d as PipelineConfig),
+
+  setStageEnabled: (requirementId: string, stageId: string, enabled: boolean) =>
+    jreq("PUT", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/enabled`,
+      { stage_id: stageId, enabled }).then((d) => d as PipelineConfig),
+
+  /** 声明 / 取消阶段级并行（true = 与上一阶段同层，上游取上一阶段的上游）。 */
+  setStageParallel: (requirementId: string, stageId: string, parallel: boolean) =>
+    jreq("PUT", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/parallel`,
+      { stage_id: stageId, parallel }).then((d) => d as PipelineConfig),
+
+  /**
+   * 编辑阶段的显式上游（DAG 的边）。
+   * 默认没有任何依赖，`needs=[]` / `null` 都表示无上游（独立节点）。
+   */
+  setStageNeeds: (requirementId: string, stageId: string, needs: string[] | null) =>
+    jreq("PUT", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/needs`,
+      { stage_id: stageId, needs }).then((d) => d as PipelineConfig),
+
+  /** 批量重排依赖：chain = 按顺序串成线性链，clear = 全部断开（独立节点）。 */
+  bulkSetStageNeeds: (requirementId: string, mode: "chain" | "clear") =>
+    jreq("POST", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/needs/bulk`,
+      { mode }).then((d) => d as PipelineConfig),
+
+  createCustomStage: (requirementId: string, payload: CustomStagePayload) =>
+    jreq("POST", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/stages`, payload)
+      .then((d) => d as PipelineConfig),
+
+  updateCustomStage: (requirementId: string, stageId: string, payload: CustomStagePayload) =>
+    jreq("PUT",
+      `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/stages/${encodeURIComponent(stageId)}`,
+      payload).then((d) => d as PipelineConfig),
+
+  deleteCustomStage: (requirementId: string, stageId: string) =>
+    jreq("DELETE",
+      `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/stages/${encodeURIComponent(stageId)}`)
+      .then((d) => d as PipelineConfig),
+
+  resetPipeline: (requirementId: string) =>
+    jreq("POST", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/reset`)
+      .then((d) => d as PipelineConfig),
+
   // 查询某阶段后台运行状态：供前端决定「启动运行」还是「订阅续看」（页面刷新 / 断线重连用）
   getStageRunStatus: async (stage: string, requirementId: string, codebaseId?: string | null) => {
     const r = await fetch(
@@ -655,6 +1055,56 @@ export const api = {
       event_count: number;
       error: string | null;
     };
+  },
+
+  // ---------------------------------------------------------------
+  // 阶段间并行（跨系统扇出）：一次在多个绑定系统上启动同一阶段
+  // ---------------------------------------------------------------
+  fanoutStageRun: (
+    stage: string,
+    requirementId: string,
+    opts?: {
+      provider?: string | null;
+      model?: string | null;
+      mode?: string | null;
+      shellCli?: string | null;
+      fixMode?: string | null;
+      codebaseIds?: string[] | null;
+    }
+  ) => {
+    const p = new URLSearchParams({ requirement_id: requirementId });
+    if (opts?.provider) p.set("provider", opts.provider);
+    if (opts?.model) p.set("model", opts.model);
+    if (opts?.mode) p.set("mode", opts.mode);
+    if (opts?.shellCli) p.set("shell_cli", opts.shellCli);
+    if (opts?.fixMode) p.set("fix_mode", opts.fixMode);
+    if (opts?.codebaseIds?.length) p.set("codebase_ids", opts.codebaseIds.join(","));
+    return jreq("POST", `/api/stage/run/${encodeURIComponent(stage)}/fanout?${p.toString()}`)
+      .then((d) => d as FanoutResult);
+  },
+
+  /** 跨系统聚合运行状态：逐系统 running / done / error / blocked / idle。 */
+  getStageRunStatusAll: (stage: string, requirementId: string) =>
+    jget(
+      `/api/stage/run/${encodeURIComponent(stage)}/status/all?requirement_id=${encodeURIComponent(requirementId)}`
+    ).then((d) => d as StageRunStatusAll),
+
+  /** 取消该阶段所有系统的执行器子进程（自研路径无长驻子进程，不会出现在返回列表）。 */
+  cancelStageRunAll: (stage: string, requirementId: string) =>
+    jreq(
+      "POST",
+      `/api/stage/run/${encodeURIComponent(stage)}/cancel/all?requirement_id=${encodeURIComponent(requirementId)}`
+    ).then((d) => d as { cancelled: (string | null)[]; count: number }),
+
+  /**
+   * 在**同一个系统**内并行启动一组阶段（编排里声明为并行的兄弟阶段）。
+   * 各阶段沿用自身配置（供应商 / 模型 / 执行器），后端按阶段逐个走门禁。
+   */
+  runStageGroup: (requirementId: string, stages: string[], codebaseId?: string | null) => {
+    const p = new URLSearchParams({ requirement_id: requirementId, stages: stages.join(",") });
+    if (codebaseId) p.set("codebase_id", codebaseId);
+    return jreq("POST", `/api/stage/group/run?${p.toString()}`)
+      .then((d) => d as GroupRunResult);
   },
 
   getOutput: (
@@ -732,6 +1182,13 @@ export const api = {
     jget("/api/providers").then((d) => ({
       default_provider: d.default_provider as string,
       providers: d.providers as ProviderInfo[],
+    })),
+
+  listExecutors: () =>
+    jget("/api/executors").then((d) => ({
+      executors: (d.executors || []) as ExecutorInfo[],
+      default: (d.default || "claude") as string,
+      selfLabel: (d.self_label || "自研（内置模型）") as string,
     })),
 
   listModels: (name: string) =>
@@ -977,26 +1434,33 @@ export const api = {
     return (await resp.json()) as { ok: boolean; finding_id: string; fix_status: "pending" | "kept" };
   },
 
-  // ---- 阶段提示词维护 ----
-  getStagePrompts: (stage: string) =>
-    jget(`/api/stage/prompt/${encodeURIComponent(stage)}`).then((d) => d as StagePrompts),
+  // ---- 管理员阶段模板（仅内置阶段内容字段；仅新需求模板；须管理员）----
+  getStageTemplates: (): Promise<StageTemplateList> =>
+    jget("/api/admin/stage-templates").then((d) => d as StageTemplateList),
 
-  saveStagePrompt: async (stage: string, key: string, prompt: string) => {
-    const r = await fetch(`/api/stage/prompt/${encodeURIComponent(stage)}`, {
+  saveStageTemplate: async (
+    stage: string,
+    patch: {
+      prompts?: Record<string, string>;
+      acceptance?: string[] | null;
+      skills?: string[] | null;
+      roles?: string[] | null;
+    }
+  ): Promise<{ success: boolean; stage: string; template: unknown }> => {
+    const r = await fetch(`/api/admin/stage-templates/${encodeURIComponent(stage)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, prompt }),
+      body: JSON.stringify(patch),
     });
     if (!r.ok) throw new Error((await r.json()).detail || `保存失败 ${r.status}`);
     return r.json();
   },
 
-  resetStagePrompt: async (stage: string, key: string) => {
-    const r = await fetch(
-      `/api/stage/prompt/${encodeURIComponent(stage)}/${encodeURIComponent(key)}`,
-      { method: "DELETE" }
-    );
-    if (!r.ok) throw new Error(`恢复默认失败 ${r.status}`);
+  deleteStageTemplate: async (stage: string): Promise<{ success: boolean; stage: string; customized: boolean }> => {
+    const r = await fetch(`/api/admin/stage-templates/${encodeURIComponent(stage)}`, {
+      method: "DELETE",
+    });
+    if (!r.ok) throw new Error((await r.json()).detail || `恢复默认失败 ${r.status}`);
     return r.json();
   },
 
@@ -1014,6 +1478,11 @@ export const api = {
       model?: string | null;
       execution_mode?: string | null;   // self / shell
       shell_cli?: string | null;         // claude
+      // 验收方案（与执行方案解耦）：reviewer_* 前缀，空串 = 清除该字段的覆盖
+      reviewer_execution_mode?: string | null;  // self / shell
+      reviewer_shell_cli?: string | null;       // claude
+      reviewer_provider?: string | null;
+      reviewer_model?: string | null;
       acceptance?: string[] | null;
       prompts?: Record<string, string> | null;
       skills?: string[] | null;   // 本阶段生效技能；[]=不使用任何技能；null=恢复默认
@@ -1153,6 +1622,43 @@ export const api = {
     );
     if (!r.ok) throw new Error(await errDetail(r, `删除契约条目失败 ${r.status}`));
     return r.json();
+  },
+
+  // 编辑单条契约内容（接口名 / 契约要点 / 调用方向），不顺带确认。
+  // 与「补正 / 裁决」的区别：那个是「改 + 拍板」一步到已确认，这个是纯改内容。
+  // 服务端会版本 +1、对端系统 stale、并清掉下游文档里的旧投影与该条目的 [C-x] 引用。
+  editInteractionEntry: async (
+    requirementId: string,
+    entryId: string,
+    patch: { iface?: string | null; detail?: string | null; direction?: string | null },
+    codebaseId?: string | null
+  ) => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction/entries/${encodeURIComponent(entryId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          iface: patch.iface ?? null,
+          detail: patch.detail ?? null,
+          direction: patch.direction ?? null,
+          codebase_id: codebaseId ?? null,
+        }),
+      }
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `编辑契约条目失败 ${r.status}`));
+    return (await r.json()) as {
+      success: boolean;
+      entry_id: string;
+      changed: boolean;
+      was_confirmed: boolean;
+      status: LedgerEntryStatus;
+      version: number;
+      iface_changed?: boolean;
+      direction_changed?: boolean;
+      stale_systems?: string[];
+      purged_docs?: number;
+    };
   },
 
   // 条目级确认 / 争议裁决：resolution 非空表示人工裁决（覆盖契约要点、版本 +1、传导对端 stale）；

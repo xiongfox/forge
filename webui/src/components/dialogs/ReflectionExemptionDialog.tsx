@@ -93,7 +93,7 @@ export function ReflectionExemptionDialog({
               value={exemption.reason}
               onChange={(e) => onReasonChange(e.target.value)}
               placeholder="说明为何跳过反思质量门禁直接确认（将记入确认豁免记录，供审计追溯）"
-              className="mt-1 min-h-[80px] w-full rounded-lg border border-input bg-card p-3 text-[13px] leading-6 outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 resize-y"
+              className="mt-1 min-h-[80px] w-full rounded-lg border border-input bg-card p-3 text-[13px] leading-6 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring resize-y"
               spellCheck={false}
             />
           </div>

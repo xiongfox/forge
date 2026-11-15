@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Play, Check, RotateCcw, Pencil, Save, Maximize2, Lock, Loader2, AlertTriangle, Cpu, Settings2, ArrowDown, FileText, Sparkles, Download, FolderGit2, Wrench, Boxes, BookMarked, Wand2 } from "lucide-react";
-import { cn, STATUS_META, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Play, Check, RotateCcw, Pencil, Save, Maximize2, Lock, Loader2, AlertTriangle, Cpu, Settings2, ArrowDown, FileText, Sparkles, Download, FolderGit2, Wrench, Boxes, BookMarked, Wand2, Scale } from "lucide-react";
+import { cn, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
+import { stageLabel, parallelSystemChips } from "../lib/stageView";
+import { deriveStageState } from "../lib/stageState";
 import { Button, Badge, Modal } from "./ui";
 import { MarkdownView } from "./MarkdownView";
 import { ThoughtPanel } from "./ThoughtPanel";
@@ -10,7 +12,11 @@ import { BuildChangesPanel } from "./BuildChangesPanel";
 import { BuildVerifyPanel, TestVerifyPanel } from "./BuildVerifyPanel";
 import type { ObjectiveCheck } from "./ReflectionPanel";
 import { ReflectionPanel } from "./ReflectionPanel";
-import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference } from "../lib/api";
+import { ModelPlanSummary } from "./modelPlan/ModelPlanSummary";
+import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
+import { PLAN_SELECT_CLASS, type PlanWriteResult } from "./modelPlan/modelPlanSelect";
+import { modelPlanKey, useModelPlanDisclosure } from "./modelPlan/useModelPlanDisclosure";
+import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo } from "../lib/api";
 
 // token 数格式化：>=10000 用 k 缩写，否则加千分位
 function fmtTokens(n?: number): string {
@@ -57,7 +63,11 @@ export function StageCard({
   // 每阶段独立 LLM：当前生效的 provider/model + 可选项 + 变更回调
   llm, providers, modelsByProvider, onLLMChange,
   // 执行模式（自研 self / 执行器 shell）与执行器 CLI（claude）：决定下拉是模型还是执行器芯片
-  executionMode, shellCli,
+  executionMode, shellCli, executors, selfLabel,
+  // 验收方案（谁判产出是否达标）：与执行方案独立，可各自选执行器 / 供应商 / 模型。
+  // 生效值来自后端 stages 响应里的 stage.reviewer（已按四层优先级解析好），
+  // 组件内不再单独接一份 props，避免「两处来源不一致」。
+  onReviewerChange, onReviewerReset,
   // 卡片内直接切换执行方式（自研 / 执行器 Claude），无需进「定制」弹窗
   onExecutionModeChange,
   onCustomize,
@@ -72,6 +82,8 @@ export function StageCard({
   scopeMismatch,
   references,
   stages,
+  // 并行运行（跨系统扇出）：已绑定系统清单 + 逐系统运行状态 + 并行入口 / 全部停止
+  codebases, systemRuns, onRunAll, onCancelAll,
 }: {
   stage: StageInfo;
   content: string | null;
@@ -95,10 +107,20 @@ export function StageCard({
   llm: { provider: string; model: string };
   providers: { name: string; label: string; type?: string; default_model?: string }[];
   modelsByProvider: Record<string, string[]>;
-  onLLMChange: (provider: string, model: string) => void;
+  onLLMChange: (provider: string, model: string) => PlanWriteResult;
   executionMode?: string;   // self（自研）/ shell（执行器）
-  shellCli?: string;         // 执行器时借用的外部 CLI：claude
-  onExecutionModeChange?: (mode: string, cli?: string, clear?: boolean) => void;
+  shellCli?: string;         // 执行器时借用的外部 CLI（claude / workbuddy / qoder / trae / dsh）
+  onExecutionModeChange?: (mode: string, cli?: string, clear?: boolean) => PlanWriteResult;
+  /** 外部 CLI 执行器清单（含本机安装探测），由 /api/executors 下发 */
+  executors?: ExecutorInfo[];
+  /** 「自研」项展示名（后端下发，避免前端重复硬编码文案） */
+  selfLabel?: string;
+  /** 局部修改验收方案（只传需要改的维度，其余继续向外回落） */
+  onReviewerChange?: (patch: {
+    execution_mode?: string; shell_cli?: string; provider?: string; model?: string;
+  }) => PlanWriteResult;
+  /** 清除本阶段验收方案的全部覆盖，恢复「跟随执行方案」 */
+  onReviewerReset?: () => PlanWriteResult;
   onCustomize?: () => void;
   reviewScope?: ReviewScope | null;
   onBindCodebase?: () => void;
@@ -111,6 +133,14 @@ export function StageCard({
   // 需求级文件引用（全阶段共享）与阶段定义列表（用于把上游 stage id 映射为中文名）
   references?: RequirementReference[];
   stages?: StageInfo[];
+  /** 已绑定系统清单：>=2 时才提供「并行运行全部系统」（单系统并行没有意义） */
+  codebases?: CodebaseBinding[];
+  /** 逐系统运行状态（key = codebase_id，空串=无系统），由并行运行的状态轮询填充 */
+  systemRuns?: Record<string, SystemRunState>;
+  /** 并行运行全部系统（跨系统扇出） */
+  onRunAll?: () => void;
+  /** 停止全部系统正在运行的执行器（自研路径无长驻子进程，后端会如实返回 0） */
+  onCancelAll?: () => void;
 }) {
   // 作用域匹配后的实际展示内容：选中具体系统但本阶段产出不归属该系统时，强制视为无内容（清空看板）
   const shownContent = scopeMismatch ? null : content;
@@ -266,7 +296,9 @@ export function StageCard({
     onDirtyChange?.(val !== (content || ""));
   }, [val, content, onDirtyChange]);
 
-  const meta = STATUS_META[stage.status] || STATUS_META.pending;
+  // 主状态统一走 8 态派生（运行态作为上下文传入），本卡片不再自定义状态文案 / 色档。
+  // 下方的 canConfirm / canReject / 门禁判断属于「操作权限」，仍按后端同源的 status + runnable 判定。
+  const state = deriveStageState(stage, { runningStageId: running ? stage.id : null });
   const locked = !stage.runnable && stage.status === "pending";
   // build 阶段（sdlc.yaml: confirm_without_run: true）允许「未运行直接确认」：代码修改可能通过
   // 外部工具（自有 Claude Code 会话 / IDE）完成，使用者确认后即解锁下游。
@@ -312,6 +344,17 @@ export function StageCard({
   // （confirm_without_run 的 build，pending 未运行或 draft 无需重跑）；运行中不可确认。
   const canConfirm = (stage.status === "draft" || showDirectConfirm) && !running;
   const canReject = (stage.status === "confirmed" || stage.status === "draft") && !running;
+  // 确认门单一事实源：三条警告、按钮 title 与主 CTA 权重都从这里派生。
+  // 旧实现警告写「请先重新反思再确认」，确认按钮却仍是绿色主按钮且 title 只说
+  // 「确认并解锁」，点击后才被后端 409 拦并弹出带责豁免——提示与可行动作互相矛盾。
+  // 不禁用按钮：后端才是门禁裁决者，且反思过期存在合法的「带责豁免」路径，
+  // 直接禁用会把这条路径堵死；改为降级 CTA 权重 + 明确告知下一步。
+  const confirmGate = [
+    state.key === "stale" && "产出已标为需重做：建议重新运行并再次确认",
+    stage.reflection_stale && "反思已过期：请先「重新反思」；若仍需确认，需填写带责豁免理由",
+    stage.reflection_stalled && "多轮反思未收敛：建议人工核查验收标准或产出",
+  ].filter(Boolean) as string[];
+  const confirmDegraded = confirmGate.length > 0;
   // 上一阶段（上游）仍未确认的待确认事项计数：确认本阶段前的门禁（后端 confirm_stage
   // 同款校验，409 兜底）。按「每阶段只展示自己的待确认 / 已确认事项」原则，这里只把计数
   // 放在「确认」按钮的提示上，不在本阶段卡片罗列他阶段事项——点击「确认」会由 App 指引
@@ -346,44 +389,185 @@ export function StageCard({
   // 是否已有产出（草稿 / 已确认 / 已驳回）：决定显示「运行」还是「重新运行」
   const hasOutput = !!shownContent || (scopeMismatch ? false : (stage.has_draft || stage.status !== "pending"));
 
+  // 并行运行（跨系统扇出）：>=2 个绑定系统才提供入口。逐系统进度由 stageView 统一判定
+  //（单系统 / 全部 idle 时不展示那排状态，避免日常运行平白多出一排灰点）。
+  const parallelAvailable = (codebases?.length ?? 0) >= 2;
+  const parallelChips = useMemo(
+    () => parallelSystemChips(codebases, systemRuns),
+    [codebases, systemRuns]
+  );
+
   // 徽章展示的模型：优先阶段定制 / 静态默认模型，缺失时回退到当前生效模型（全局默认），
   // 保证每个阶段卡片都看得到「将用哪个模型跑」。
   const shownModel = stage.model || llm.model;
   // 生效执行模式：后端已按 覆盖 > sdlc.yaml > 默认 解析并随 stages 返回；缺失时按 kind 兜底
   const effMode = executionMode || (stage.kind === "claude_code" ? "shell" : "self");
   const effShell = effMode === "shell";
-  const cliLabel = "Claude CLI";
+  // 执行器展示名：跟着实际执行器走（原来写死 "Claude CLI"，换成 qoder 后徽标仍显示 Claude）
+  const cliLabel =
+    (executors || []).find((e) => e.id === (shellCli || "claude"))?.label || "Claude CLI";
   // 执行器后端（claude_cli）的模型清单：执行器模式下模型由其经 LiteLLM 决定，但仍可在卡片选择
   const cliProvider = (providers || []).find((p) => p.type === "claude_cli");
   const cliDefaultModel = cliProvider?.default_model;
   // 执行器(shell)态供应商下拉：仅作「模型筛选器」——执行器实际由 LiteLLM 代理按模型别名路由，
   // 不持久化 provider（模型本身经 onLLMChange("", model) 写入覆盖）。execProvider 为本地态，
-  // 初始由当前生效模型反查其所属供应商，找不到则回落到首个供应商。
+  // 初始由当前生效模型反查其所属供应商，找不到则回落到首个非执行器供应商。
+  // 反查「模型所属供应商」时必须排除执行器后端(claude_cli)：它只是代理出口，不是「模型供应商」，
+  // 且下方下拉选项已过滤掉该类型。若反查到它，select 的 value 会不在任何选项内——
+  // 界面显示首个可见项（如 ollama）、实际取值却是 claude_litellm，模型清单也随之错位。
+  // （典型触发：执行器模型取别名 chat 时，chat 只登记在 claude_litellm / vllm 下。）
   const initExecProvider = (): string => {
     const m = stage.model || cliDefaultModel;
     if (m) {
-      const hit = (providers || []).find((p) => (modelsByProvider[p.name] || []).includes(m));
+      const hit = (providers || []).find(
+        (p) => p.type !== "claude_cli" && (modelsByProvider[p.name] || []).includes(m));
       if (hit) return hit.name;
     }
-    return (providers && providers[0]?.name) || "";
+    const first = (providers || []).find((p) => p.type !== "claude_cli");
+    return first?.name || "";
   };
   const [execProvider, setExecProvider] = useState<string>(initExecProvider);
-  // 外部刷新（refreshStages）导致 stage.model 变化、而当前 execProvider 不含它时，
-  // 自动把供应商下拉对齐到该模型所属供应商，避免下拉位置与已选模型错位。
+  // 供应商目录指纹（异步加载完成后也要重新对齐一次）
+  const catalogKey = useMemo(
+    () => (providers || []).map((p) => p.name).join(",") + "|" + Object.keys(modelsByProvider || {}).length,
+    [providers, modelsByProvider]
+  );
+  // 只在「后端生效模型 / 供应商目录」变化时对齐下拉。
+  // 原实现把 execProvider 放进依赖却在用户本地切换时重跑：本地 setExecProvider 立即
+  // 触发 render，此时 stage.model 还是旧值，反查会把下拉拉回旧供应商——请求往返期间
+  // 出现「显示 A、生效 B」，甚至先把用户的选择冲掉。用 sync key 把「外部刷新」与
+  // 「本地操作」区分开，写入失败时再由 commitPlan 显式回滚本地态。
+  const execSyncKeyRef = useRef<string>("");
   useEffect(() => {
     const m = stage.model || cliDefaultModel;
+    const key = `${m ?? ""}@@${catalogKey}`;
+    if (execSyncKeyRef.current === key) return;
+    execSyncKeyRef.current = key;
     if (!m) return;
     if ((modelsByProvider[execProvider] || []).includes(m)) return;
-    const hit = (providers || []).find((p) => (modelsByProvider[p.name] || []).includes(m));
-    if (hit) setExecProvider(hit.name);
-  }, [stage.model, cliDefaultModel, execProvider, providers, modelsByProvider]);
+    const hit = (providers || []).find(
+      (p) => p.type !== "claude_cli" && (modelsByProvider[p.name] || []).includes(m));
+    if (hit) {
+      setExecProvider(hit.name);
+      return;
+    }
+    // 反查未命中、且当前 execProvider 指向执行器后端（不可能是下拉可见项）：回落到首个非执行器供应商，
+    // 否则 select 会停在「显示 A、取值 B」的错位态。
+    const usable = (providers || []).filter((p) => p.type !== "claude_cli");
+    if (usable.length && !usable.some((p) => p.name === execProvider)) {
+      setExecProvider(usable[0].name);
+    }
+  }, [stage.model, cliDefaultModel, execProvider, providers, modelsByProvider, catalogKey]);
+  // ---- 执行器清单（后端下发，含本机安装探测）----
+  // 兜底：接口未返回时至少保留 claude，避免下拉空掉导致无法切换执行方式。
+  const cliList: ExecutorInfo[] = (executors && executors.length)
+    ? executors
+    : [{
+        id: "claude", label: "Claude CLI", bins: ["claude"], installed: true,
+        install_hint: "", output_mode: "stream-json", supports_tools: true,
+        routes_via_proxy: true, env_kind: "anthropic",
+      }];
+  const execMeta = cliList.find((e) => e.id === (shellCli || "claude"));
+  // 自带账号体系的 CLI（workbuddy / qoder / trae / dsh）：forge 不注入代理、
+  // 模型在 CLI 自身配置里，卡片上不该再展示 LiteLLM 的供应商/模型下拉——那会让人
+  // 误以为选了 `ollama/chat` 就能给 qoder 用（实际会被 CLI 当未知模型拒绝）。
+  const execNative = !!execMeta && !execMeta.routes_via_proxy;
+
+  // ---- 验收方案（谁判产出是否达标）：与执行方案完全独立 ----
+  const reviewer = stage.reviewer;
+  const reviewerOverridden = stage.reviewer_overridden;
+  const rvMode = reviewer?.execution_mode || effMode;
+  const rvShell = rvMode === "shell";
+  const rvMeta = cliList.find((e) => e.id === (reviewer?.shell_cli || "claude"));
+  const rvNative = !!rvMeta && !rvMeta.routes_via_proxy;
+  const rvModel = reviewer?.model || "";
+  // 验收侧供应商下拉为本地态：执行器态下 provider 仅作「模型筛选器」不持久化，
+  // 自研态下才会写 reviewer_provider 覆盖。初始值由生效供应商 / 生效模型反查。
+  const initRvProvider = (): string => {
+    const p = reviewer?.provider;
+    if (p && (providers || []).some((x) => x.name === p && x.type !== "claude_cli")) return p;
+    if (rvModel) {
+      const hit = (providers || []).find(
+        (x) => x.type !== "claude_cli" && (modelsByProvider[x.name] || []).includes(rvModel));
+      if (hit) return hit.name;
+    }
+    const first = (providers || []).find((x) => x.type !== "claude_cli");
+    return first?.name || "";
+  };
+  const [rvProvider, setRvProvider] = useState<string>(initRvProvider);
+  // 与执行侧同款：只在后端生效验收方案 / 目录变化时对齐，别在用户本地切换时抢跑。
+  // 旧 effect 还漏了 rvProvider 依赖：写入失败后本地值停在 B、后端仍是 A，
+  // 却没有依赖变化能触发重新对齐，「显示 B、生效 A」就固化了。改为显式 key +
+  // 失败回滚双保险，不再依赖依赖数组碰巧变化。
+  const rvSyncKeyRef = useRef<string>("");
+  useEffect(() => {
+    const key = `${reviewer?.provider ?? ""}|${rvModel}@@${catalogKey}`;
+    if (rvSyncKeyRef.current === key) return;
+    rvSyncKeyRef.current = key;
+    const p = reviewer?.provider;
+    if (p && (providers || []).some((x) => x.name === p && x.type !== "claude_cli")) {
+      if (rvProvider !== p) setRvProvider(p);
+      return;
+    }
+    if (!rvModel) return;
+    if ((modelsByProvider[rvProvider] || []).includes(rvModel)) return;
+    const hit = (providers || []).find(
+      (x) => x.type !== "claude_cli" && (modelsByProvider[x.name] || []).includes(rvModel));
+    if (hit) setRvProvider(hit.name);
+  }, [reviewer?.provider, rvModel, rvProvider, providers, modelsByProvider, catalogKey]);
+
   // 该阶段累计 token 消耗（后端按阶段累加；供应商未返回 usage 时为全 0）
   const tokens = stage.token_usage;
+
+  // ---- 模型方案：默认只读摘要 + 同容器向下展开配置 ----
+  const planDomId = useId().replace(/:/g, "");
+  const planAnchorId = `model-plan-${planDomId}`;
+  const planConfigId = `model-plan-config-${planDomId}`;
+  const { open: planOpen, setOpen: setPlanOpen, toggle: togglePlan } =
+    useModelPlanDisclosure(modelPlanKey(requirementId, stage.id));
+  const [planBusy, setPlanBusy] = useState(false);
+  const planBusyRef = useRef(false);
+
+  /**
+   * 所有 select 的写入都走这里：串行化（in-flight 锁）+ 失败回滚本地筛选态。
+   * 返回值 void 表示调用方未接真实后端（只读卡片 / 测试替身），不触发回滚。
+   */
+  const commitPlan = async (write: (() => PlanWriteResult) | undefined, onFail?: () => void) => {
+    if (!write || planBusyRef.current) return;
+    planBusyRef.current = true;
+    setPlanBusy(true);
+    try {
+      const ok = await Promise.resolve(write());
+      if (ok === false) onFail?.();
+    } catch {
+      onFail?.();
+    } finally {
+      planBusyRef.current = false;
+      setPlanBusy(false);
+    }
+  };
+
+  /** 页脚「去修改 ↗」：展开配置区并把它滚进视野 */
+  const openModelPlan = () => {
+    setPlanOpen(true);
+    window.setTimeout(() => {
+      document.getElementById(planAnchorId)?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    }, 0);
+  };
+
+  const execModeText = effShell ? cliLabel : "自研";
+  const execModelText = effShell
+    ? (execNative ? "CLI 自带模型" : (stage.model || cliDefaultModel || "—"))
+    : (llm.model || stage.model || "—");
+  const reviewModeText = rvShell ? (rvMeta?.label || "执行器") : "自研";
+  const reviewModelText = rvNative ? "CLI 自带模型" : (rvModel || "跟随执行方案");
+  const planExecText = `${execModeText} · ${execModelText}`;
+  const planReviewText = `${reviewModeText} · ${reviewModelText}`;
 
   const doSave = () => { onSave(val); onEditingChange(false); };
 
   return (
-    <div className={cn("rounded-xl border bg-card shadow-sm overflow-hidden", locked ? "opacity-70 border-border" : "border-border")}>
+    <div className={cn("rounded-xl border bg-card shadow-card overflow-hidden", locked ? "opacity-70 border-border" : "border-border")}>
       {/* 本阶段引用的文档（需求点 2）：调研/各阶段引用需求文档；其余阶段额外引用上游已确认产出；
           需求级文件引用（外部接口 / 三方平台地址 / 参考文件）作为全阶段可引用的资料列出。 */}
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-1.5 border-b border-border bg-muted/40 text-[11px]">
@@ -393,7 +577,7 @@ export function StageCard({
         <span className="text-muted-foreground">需求文档《{requirementName || "—"}》</span>
         {(stage.input_doc_types || []).length > 0 && (
           <span className="text-muted-foreground">
-            · 上游：{(stage.input_doc_types || []).map((up) => stages?.find((s) => s.id === up)?.name || up).join("、")}
+            · 上游：{(stage.input_doc_types || []).map((up) => stageLabel(stages?.find((s) => s.id === up)) || up).join("、")}
           </span>
         )}
         {references && references.length > 0 && (
@@ -408,17 +592,17 @@ export function StageCard({
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="font-bold text-[15px] text-foreground">{stage.label || stage.name}</div>
+            <div className="font-bold text-[17px] leading-tight tracking-tight text-foreground">{stageLabel(stage)}</div>
             {currentSystemName ? (
               <span
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-brand bg-brand/10 border border-brand/30"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-brand bg-brand/10 border border-brand/30 whitespace-nowrap shrink-0"
                 title="当前系统：本阶段将仅基于该代码库运行 / 查看，而非跨库合一"
               >
                 <FolderGit2 className="h-3 w-3" /> {currentSystemName}
               </span>
             ) : null}
           </div>
-          <div className="text-[11px] text-muted-foreground truncate">
+          <div className="text-[12px] text-fg-2 truncate">
             执行：{stage.roles.join(" → ")} ｜ 验收：{stage.accept_role}
           </div>
         </div>
@@ -434,7 +618,7 @@ export function StageCard({
               )}
               title={[
                 stage.customized ? "该阶段已定制（执行模式 / 提示词 / 验收标准）" : "该阶段使用默认配置",
-                `执行方式：执行器 · ${cliLabel}（模型由 CLI 后端决定）`,
+                `执行方式：执行器 · ${cliLabel}（模型由 CLI 自身/代理决定）`,
                 tokens?.total_tokens
                   ? `累计消耗：${fmtTokens(tokens?.prompt_tokens)} 输入 + ${fmtTokens(tokens?.completion_tokens)} 输出 = ${fmtTokens(tokens?.total_tokens)} tokens`
                   : "累计消耗：暂未统计",
@@ -472,7 +656,8 @@ export function StageCard({
             </span>
           )}
           {locked && <Lock className="h-3.5 w-3.5 text-warn" />}
-          <Badge className={meta.cls}>{meta.label}</Badge>
+          {/* 状态徽标：8 态主状态唯一来源（含运行态），不再用「进行中」覆盖状态色 */}
+          <Badge className={state.badgeCls}>{state.label}</Badge>
           {/* 缺章自愈环标记：本阶段已执行过一次自动补章（最多 1 次），确认被拦时不再提示自动补章 */}
           {stage.section_fill_applied && (
             <Badge className="bg-sky-100 text-sky-700 border border-sky-300/60">
@@ -485,7 +670,8 @@ export function StageCard({
       {/* 产出区（全宽，中间看板直接查看 / 修改，无弹窗）
           验收标准 / 门禁提示已移至右侧「流程进度」面板底部，此处只聚焦产出 */}
       <div className="px-4 py-3 flex flex-col gap-2">
-          {stage.stale && (
+          {/* 需重跑的详细原因（上游 / 需求变更来源）属于修饰信息，单独展示，不改写主状态名 */}
+          {state.key === "stale" && (
             <div className="flex items-start gap-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2">
               <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
               <div className="text-[12px] text-foreground/90">
@@ -513,7 +699,7 @@ export function StageCard({
               <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="flex-1 text-[12px] text-foreground/90">
                 <span className="font-bold text-amber-700">反思已过期</span>
-                <span className="ml-1">产出已变更，既有反思结论不再代表当前产出。请先「重新反思」再确认。</span>
+                <span className="ml-1">产出已变更，既有反思结论不再代表当前产出。请先「重新反思」；若仍需确认，需在确认时填写带责豁免理由。</span>
               </div>
               {onReReflect && !running && (
                 <Button size="sm" variant="ok" onClick={onReReflect} title="仅基于当前产出重新跑一遍验收反思，不重写产出、不进迭代">
@@ -554,7 +740,7 @@ export function StageCard({
               {/* 实时产出面板：阶段文档（Markdown 源码）随生成逐步呈现 */}
               <div className="relative">
                 <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 text-[11px] font-semibold text-slate-300 border border-border border-b-0 rounded-t-lg">
-                  <FileText className="h-3.5 w-3.5 text-brand" /> 实时产出
+                  <Sparkles className="h-3.5 w-3.5 text-brand" /> 实时产出
                   <span className="ml-auto text-[10px] font-normal text-muted-foreground">
                     {liveOutputStarted ? "正在生成文档…" : "等待输出…"}
                   </span>
@@ -588,6 +774,10 @@ export function StageCard({
             </div>
           ) : shownContent ? (
             <>
+              {/* AI 生成内容标识：强化「AI 原生」心智，统一置于产出区顶部 */}
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-brand">
+                <Sparkles className="h-3.5 w-3.5" /> AI 生成内容
+              </div>
               {/* 思考过程回看（本次运行）：阶段结束后保留为折叠块，供对照「文档为何如此写」；
                   区别于运行期随进度自动展开/收起。无思考内容（无 thinking 的模型 / 未跑过）时不渲染。 */}
               {thought && <ThoughtPanel thought={thought} running={false} />}
@@ -643,7 +833,11 @@ export function StageCard({
               {/* 运行后验收反思：产出是否满足本阶段验收标准的逐条判定（随草稿持久化，
                   每次运行 / 重跑重新生成）。置于正文之后、待确认事项之前，作为产出的质量自检。 */}
               {stage.reflection && (
-                <ReflectionPanel reflection={stage.reflection} objectiveChecks={objectiveChecks} />
+                <ReflectionPanel
+                  reflection={stage.reflection}
+                  objectiveChecks={objectiveChecks}
+                  onEditModelPlan={openModelPlan}
+                />
               )}
               {/* 反思闭环（F6）：收敛进度条——本轮是第几次产出（iteration），并用历史每轮
                   unmet 条数画一条收敛曲线。unmet 单调下降 = 收敛中；两轮不降 = 触发「多轮未收敛」。 */}
@@ -686,47 +880,90 @@ export function StageCard({
             </div>
           )}
 
-          {/* 每阶段执行方式：自研 / 执行器（Claude）一键切换，无需进「定制」弹窗。
-              选「自研」展示供应商 / 模型下拉；选「执行器」展示 CLI 名 + 该执行器后端的模型下拉
-              （模型由 CLI 后端经 LiteLLM 决定，仍可在卡片直接选择）。 */}
-          <div className="flex items-center gap-1.5 rounded-lg bg-muted/60 px-2 py-1 text-[11px] text-muted-foreground">
-            <Boxes className="h-3 w-3 text-brand" />
+          {/* 模型方案：默认一行只读摘要（谁写 / 谁判 / 会不会自评），展开后仍是
+              执行 / 验收两行同构配置。每个 select 都是「选择即写后端」，没有
+              保存 / 取消二段式，所以触发按钮只叫「展开配置 / 收起配置」。 */}
+          <section id={planAnchorId} className="rounded-lg border border-border bg-card/40">
+            <ModelPlanSummary
+              configId={planConfigId}
+              open={planOpen}
+              busy={planBusy}
+              onToggle={togglePlan}
+              execText={planExecText}
+              reviewText={planReviewText}
+              hasReviewer={!!reviewer}
+              independent={reviewer?.independent}
+              sourceLabel={reviewer?.source_label}
+            />
+            <div id={planConfigId} hidden={!planOpen} className="space-y-1 border-t border-border px-2 py-1.5">
+            <ModelPlanRow
+              label="执行方案"
+              icon={<Sparkles className="h-3 w-3 text-info shrink-0" />}
+              tone="exec"
+            >
             <select
               value={effShell ? (shellCli || "claude") : "self"}
+              disabled={planBusy}
               onChange={(e) => {
                 const v = e.target.value;
                 const defMode = stage.kind === "claude_code" ? "shell" : "self";
                 const defCli = stage.kind === "claude_code" ? "claude" : undefined;
                 if (v === "self") {
                   // 切回自研：若该阶段默认就是自研 → 清除覆盖；否则显式写 self
-                  onExecutionModeChange?.("self", undefined, defMode === "self");
+                  void commitPlan(() => onExecutionModeChange?.("self", undefined, defMode === "self"));
                 } else {
                   // 切到执行器：若为默认 CLI（Claude 默认阶段）→ 清除覆盖；否则显式写 shell+cli
-                  onExecutionModeChange?.("shell", v, defMode === "shell" && v === defCli);
+                  void commitPlan(() => onExecutionModeChange?.("shell", v, defMode === "shell" && v === defCli));
                 }
               }}
-              className="h-6 bg-transparent font-semibold outline-none"
+              className={PLAN_SELECT_CLASS}
               title="切换本阶段执行方式：自研（内置模型调用）或执行器外部 CLI"
             >
-              <option value="self">自研（内置模型）</option>
-              <option value="claude">Claude CLI（执行器）</option>
+              <option value="self">{selfLabel || "自研（内置模型）"}</option>
+              {cliList.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  {ex.label}{ex.installed ? "" : "（未安装）"}
+                </option>
+              ))}
             </select>
             {effShell ? (
               <>
                 <span className="font-semibold text-brand">· {cliLabel}</span>
+                {execMeta && !execMeta.installed && (
+                  <span
+                    className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700"
+                    title={`未在 PATH 中发现 ${execMeta.bins.join(" / ")}。安装：${execMeta.install_hint}；也可设置环境变量 FORGE_CLI_${execMeta.id.toUpperCase()}_BIN 或在 config/executors.yaml 的 overrides.${execMeta.id}.bin 指定路径`}
+                  >
+                    ⚠ 未安装
+                  </span>
+                )}
+                {execNative ? (
+                  <span
+                    className="text-[10px] text-fg-3"
+                    title={execMeta?.note || "该 CLI 自带账号与模型配置，forge 不注入代理地址"}
+                  >
+                    · 模型由 CLI 自身配置（不经 LiteLLM 代理）
+                  </span>
+                ) : (
+                <>
                 <span>/</span>
                 {/* 执行器态供应商下拉：仅作「模型筛选器」——执行器实际由 LiteLLM 代理按模型别名路由，
                     不持久化 provider（模型本身经 onLLMChange("", model) 写入覆盖）。
                     过滤 claude_cli 类型：执行器后端本身不应作为「模型供应商」出现。 */}
                 <select
                   value={execProvider}
+                  disabled={planBusy}
                   onChange={(e) => {
                     const np = e.target.value;
+                    const old = execProvider;
                     setExecProvider(np);
                     const ms = modelsByProvider[np] || [];
-                    onLLMChange("", ms[0] || stage.model || "");
+                    void commitPlan(
+                      () => onLLMChange("", ms[0] || stage.model || ""),
+                      () => setExecProvider(old),
+                    );
                   }}
-                  className="h-6 bg-transparent font-semibold outline-none"
+                  className={PLAN_SELECT_CLASS}
                   title="执行器模型所属供应商（用于筛选模型；执行器实际由 LiteLLM 代理按模型别名路由）"
                 >
                   {(providers || []).filter((p) => p.type !== "claude_cli").map((p) => (
@@ -734,52 +971,242 @@ export function StageCard({
                   ))}
                 </select>
                 <span>/</span>
-                <select
-                  value={stage.model || cliDefaultModel || ""}
-                  onChange={(e) => {
-                    const m = e.target.value;
-                    // 供应商下拉跟随所选模型所属供应商（若该模型归属其它供应商）
-                    const hit = (providers || []).find((p) => (modelsByProvider[p.name] || []).includes(m));
-                    if (hit) setExecProvider(hit.name);
-                    onLLMChange("", m);
-                  }}
-                  className="h-6 max-w-[200px] bg-transparent font-semibold outline-none"
-                  title="执行器使用的模型（LiteLLM 别名，由 CLI 后端经代理决定）"
-                >
-                  {(modelsByProvider[execProvider] || []).map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
+                {/* 执行器态模型下拉：严格按 execProvider 过滤（该供应商支持的模型）。
+                    若当前已存模型不在该供应商清单内（历史 override 残留），仍保留为可选项防误清空；
+                    该供应商无可用模型时禁用并提示。 */}
+                {(() => {
+                  const shellModels = modelsByProvider[execProvider] || [];
+                  const cur = stage.model || cliDefaultModel || "";
+                  const modelOutdated = cur && !shellModels.includes(cur);
+                  return (
+                    <select
+                      value={cur}
+                      disabled={planBusy || shellModels.length === 0}
+                      onChange={(e) => {
+                        const m = e.target.value;
+                        const old = execProvider;
+                        // 选项本已按 execProvider 过滤，选中项通常就属当前供应商；
+                        // 仅当它来自「不在该供应商清单」的历史残留项时，才把供应商下拉跟到真正归属方
+                        // （同样排除 claude_cli，理由见 execProvider 反查处注释）。
+                        if (!(modelsByProvider[execProvider] || []).includes(m)) {
+                          const hit = (providers || []).find(
+                            (p) => p.type !== "claude_cli" && (modelsByProvider[p.name] || []).includes(m));
+                          if (hit) setExecProvider(hit.name);
+                        }
+                        void commitPlan(() => onLLMChange("", m), () => setExecProvider(old));
+                      }}
+                      className={PLAN_SELECT_CLASS}
+                      title={shellModels.length === 0 ? "该供应商暂无可选模型" : "执行器使用的模型（LiteLLM 别名，由 CLI 后端经代理决定）"}
+                    >
+                      {shellModels.length === 0 && <option value="">（无可用模型）</option>}
+                      {modelOutdated && cur && <option key={cur} value={cur}>{cur}（不在该供应商清单）</option>}
+                      {shellModels.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  );
+                })()}
+                </>
+                )}
               </>
             ) : (
               <>
                 <span>/</span>
+                {/* 自研(self)路径的供应商下拉：排除执行器(claude_cli)类型后端——
+                    它仅服务 Claude Code CLI，不应作为自研路径的供应商出现。 */}
                 <select
                   value={llm.provider}
+                  disabled={planBusy}
                   onChange={(e) => {
                     const np = e.target.value;
                     const ms = modelsByProvider[np] || [];
-                    onLLMChange(np, ms[0] || llm.model);
+                    // 切换供应商即把模型吸附到该供应商首个模型，保证「选供应商后只能选其模型」
+                    void commitPlan(() => onLLMChange(np, ms[0] || llm.model));
                   }}
-                  className="h-6 bg-transparent font-semibold outline-none"
-                  title="本阶段 LLM 供应商"
+                  className={PLAN_SELECT_CLASS}
+                  title="本阶段 LLM 供应商（执行器后端不在此列）"
                 >
-                  {(providers || []).map((p) => <option key={p.name} value={p.name}>{p.label}</option>)}
+                  {(providers || []).filter((p) => p.type !== "claude_cli").map((p) => (
+                    <option key={p.name} value={p.name}>{p.label}</option>
+                  ))}
                 </select>
                 <span>/</span>
+                {/* 模型下拉：严格按已选供应商过滤（modelsByProvider[provider]）。
+                    未选有效供应商 / 该供应商无可用模型时禁用并提示，落实「先选供应商再选模型」。
+                    若已存模型不在当前清单内（如历史 override 残留），仍保留为可选项防止误清空。 */}
+                {(() => {
+                  const selfModels = modelsByProvider[llm.provider] || [];
+                  const providerValid = (providers || []).some((p) => p.name === llm.provider && p.type !== "claude_cli");
+                  const modelOutdated = llm.model && !selfModels.includes(llm.model);
+                  return (
+                    <select
+                      value={llm.model}
+                      disabled={planBusy || !providerValid || selfModels.length === 0}
+                      onChange={(e) => void commitPlan(() => onLLMChange(llm.provider, e.target.value))}
+                      className={PLAN_SELECT_CLASS}
+                      title={
+                        !providerValid
+                          ? "请先选择供应商"
+                          : selfModels.length === 0
+                            ? "该供应商暂无可选模型（请到 LLM 配置补充）"
+                            : "本阶段模型（仅列当前供应商支持模型）"
+                      }
+                    >
+                      {selfModels.length === 0 && (
+                        <option value="">（无可用模型）</option>
+                      )}
+                      {modelOutdated && llm.model && (
+                        <option key={llm.model} value={llm.model}>{llm.model}（不在该供应商清单）</option>
+                      )}
+                      {selfModels.map((m) => (
+                        <option key={m} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  );
+                })()}
+              </>
+            )}
+            </ModelPlanRow>
+
+            {/* 验收方案行：谁判本阶段产出是否达标。
+                「自研 / 执行器」与执行行语义一致；供应商 / 模型独立于执行方案（后端按
+                需求覆盖 > 阶段定义 > 全局策略 > 跟随执行方案 逐字段解析）。 */}
+            <ModelPlanRow
+              label="验收方案"
+              icon={<Scale className="h-3 w-3 text-emerald-600 shrink-0" />}
+              tone="review"
+              trailing={
+                <>
+                  {/* 警示色只放配置区：这里才是用户当下能改的地方；摘要条与反思页脚
+                      分别是「预测」和「既成事实」，用中性色，不做成可撤销的告警。 */}
+                  {reviewer?.independent === false && (
+                    <span
+                      className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                      title="当前验收与执行共用同一模型，结论可能存在自评偏差；换一个模型做验收更可信"
+                    >
+                      ⚠ 建议换验收模型
+                    </span>
+                  )}
+                  {reviewerOverridden && (
+                    <button
+                      type="button"
+                      disabled={planBusy}
+                      onClick={() => void commitPlan(() => onReviewerReset?.())}
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
+                      title="清除本阶段验收方案的定制，恢复为「跟随执行方案」"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" /> 跟随执行
+                    </button>
+                  )}
+                  <span
+                    className={cn(
+                      "rounded px-1 py-0.5 text-[10px]",
+                      reviewer?.independent
+                        ? "bg-emerald-500/10 text-emerald-700"
+                        : "bg-muted text-fg-2 ring-1 ring-border"
+                    )}
+                    title={
+                      reviewer?.independent
+                        ? "裁判模型与执行模型不同源（判定更可信）"
+                        : "按当前配置，下一轮验收将与生成共用同一模型，可能存在自评偏差"
+                    }
+                  >
+                    {reviewer?.source_label || "跟随执行方案"}
+                    {reviewer?.independent ? " · 独立裁判" : " · 将同模型自评"}
+                  </span>
+                </>
+              }
+            >
+            <select
+              value={rvShell ? (reviewer?.shell_cli || "claude") : "self"}
+              disabled={planBusy}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (v === "self") void commitPlan(() => onReviewerChange?.({ execution_mode: "self" }));
+                else void commitPlan(() => onReviewerChange?.({ execution_mode: "shell", shell_cli: v }));
+              }}
+              className={PLAN_SELECT_CLASS}
+              title="验收执行器：自研（内置模型调用）或外部 CLI。验收只做判定、不需要工具，自研通常更快更省"
+            >
+              <option value="self">{selfLabel || "自研（内置模型）"}</option>
+              {cliList.map((ex) => (
+                <option key={ex.id} value={ex.id}>
+                  {ex.label}{ex.installed ? "" : "（未安装）"}
+                </option>
+              ))}
+            </select>
+            {rvMeta && !rvMeta.installed && (
+              <span
+                className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700"
+                title={`未在 PATH 中发现 ${rvMeta.bins.join(" / ")}。安装：${rvMeta.install_hint}；也可设置环境变量 FORGE_CLI_${rvMeta.id.toUpperCase()}_BIN 或在 config/executors.yaml 的 overrides.${rvMeta.id}.bin 指定路径`}
+              >
+                ⚠ 未安装
+              </span>
+            )}
+            {rvNative ? (
+              <span
+                className="text-[10px] text-fg-3"
+                title={rvMeta?.note || "该 CLI 自带账号与模型配置，forge 不注入代理地址"}
+              >
+                · 模型由 CLI 自身配置（不经 LiteLLM 代理）
+              </span>
+            ) : (
+            <>
+            <span>/</span>
+            <select
+              value={rvProvider}
+              disabled={planBusy}
+              onChange={(e) => {
+                const np = e.target.value;
+                const old = rvProvider;
+                setRvProvider(np);
+                const ms = modelsByProvider[np] || [];
+                void commitPlan(
+                  () => onReviewerChange?.({ provider: np, model: ms[0] || rvModel }),
+                  () => setRvProvider(old),
+                );
+              }}
+              className={PLAN_SELECT_CLASS}
+              title="验收模型所属供应商（执行器后端不在此列）"
+            >
+              {(providers || []).filter((p) => p.type !== "claude_cli").map((p) => (
+                <option key={p.name} value={p.name}>{p.label}</option>
+              ))}
+            </select>
+            <span>/</span>
+            {(() => {
+              const rvModels = modelsByProvider[rvProvider] || [];
+              const outdated = rvModel && !rvModels.includes(rvModel);
+              return (
                 <select
-                  value={llm.model}
-                  onChange={(e) => onLLMChange(llm.provider, e.target.value)}
-                  className="h-6 max-w-[180px] bg-transparent font-semibold outline-none"
-                  title="本阶段模型"
+                  value={rvModel}
+                  disabled={planBusy || rvModels.length === 0}
+                  onChange={(e) => void commitPlan(() => onReviewerChange?.({ model: e.target.value }))}
+                  className={PLAN_SELECT_CLASS}
+                  title={
+                    rvModels.length === 0
+                      ? "该供应商暂无可选模型（请到 LLM 配置补充）"
+                      : "验收使用的模型（建议与执行方案不同，避免同模型自评）"
+                  }
                 >
-                  {(modelsByProvider[llm.provider] || []).map((m) => (
+                  {rvModels.length === 0 && <option value="">（无可用模型）</option>}
+                  {outdated && rvModel && (
+                    <option key={rvModel} value={rvModel}>{rvModel}（不在该供应商清单）</option>
+                  )}
+                  {rvModels.map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
-              </>
+              );
+            })()}
+            </>
             )}
-          </div>
+            </ModelPlanRow>
+            <p className="px-1 text-[10px] leading-5 text-fg-3">
+              选择后立即写入本需求的阶段覆盖，无需保存；改动影响下一次运行 / 重新反思，不会改写已生成的结论。
+            </p>
+            </div>
+          </section>
 
           {/* review 阶段：未绑定可用代码库 / 采集失败时引导去绑定（绑定后范围自动解析）；
               评审范围 4 要素会在上方标准「待确认 / 已确认事项」区随确认进度自动出现。 */}
@@ -806,6 +1233,52 @@ export function StageCard({
                 （尚有 {ownPendingCount} 项）。运行 / 重新运行 / 确认 / 重新确认 暂不可用，
                 请先在上方「待确认事项」区逐项确认 / 勾除后再继续。
               </div>
+            </div>
+          )}
+
+          {/* 并行运行逐系统状态：实时正文只跟随「当前系统」（多条流合并会把正文拼成乱序），
+              这里补的是全局进度——哪个系统跑完了、哪个被上游门禁拦下，一眼可见。 */}
+          {parallelChips.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 mb-2">
+              <span className="text-[11px] font-semibold text-fg-2">并行进度</span>
+              {parallelChips.map((c) => {
+                const st = c.status;
+                const sr = systemRuns?.[c.id];
+                return (
+                  <span
+                    key={c.id}
+                    title={sr?.error
+                      || (st === "blocked" ? "上游阶段未确认，该系统的本阶段未启动" : `${c.name}：${c.label}`)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] border whitespace-nowrap",
+                      st === "running" && "border-brand/40 bg-brand/10 text-brand",
+                      st === "done" && "border-emerald-300 bg-emerald-50 text-emerald-700",
+                      st === "error" && "border-red-300 bg-red-50 text-red-700",
+                      st === "blocked" && "border-amber-300 bg-amber-50 text-amber-700",
+                      st === "idle" && "border-border bg-muted text-fg-2",
+                    )}
+                  >
+                    {st === "running" && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                    {st === "done" && <Check className="h-2.5 w-2.5" />}
+                    {st === "error" && <AlertTriangle className="h-2.5 w-2.5" />}
+                    {st === "blocked" && <Lock className="h-2.5 w-2.5" />}
+                    <span className="font-semibold">{c.name}</span>
+                    <span className="opacity-80">{c.label}</span>
+                  </span>
+                );
+              })}
+              {/* 并行时同时有多个执行器在跑：单系统的「停止」不够用，给一次全停的入口。
+                  自研路径没有可独立终止的子进程，后端返回 0 时会如实提示。 */}
+              {onCancelAll && parallelChips.some((c) => c.status === "running") && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={onCancelAll}
+                  title="停止所有系统正在运行的执行器子进程（自研路径需等本轮结束）"
+                >
+                  停止全部
+                </Button>
+              )}
             </div>
           )}
 
@@ -843,6 +1316,26 @@ export function StageCard({
               </Button>
             )}
 
+            {/* 并行运行：一次在所有已绑定系统上跑同一阶段。各系统产出与门禁独立判定，
+                实时正文只跟随「当前系统」（多条流合并会串稿），其余系统看上方并行进度。
+                单系统时不展示——与左侧「运行」完全等价，多一个按钮只会造成选择困难。 */}
+            {parallelAvailable && onRunAll && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={onRunAll}
+                disabled={!stage.runnable || running || opBlocked}
+                title={opBlocked
+                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再并行运行`
+                  : !stage.runnable
+                    ? "上游阶段尚未确认：请先确认上游阶段，再并行运行本阶段"
+                    : `在全部 ${codebases?.length} 个已绑定系统上并行运行本阶段`}
+              >
+                <Boxes className="h-3.5 w-3.5" />
+                并行运行全部系统（{codebases?.length ?? 0}）
+              </Button>
+            )}
+
             {/* 反思闭环（F2/F7）：改进重跑——将上一轮反思的未达标项作为差分反馈注入本轮运行，
                 并递增 iteration。仅在已产过至少一次（iteration>0）且非运行态时显示；与「重新运行」
                 的区别：会带上「上一轮为何没过」的改进指令，而非从零重跑。 */}
@@ -862,7 +1355,7 @@ export function StageCard({
             {stage.status !== "confirmed" ? (
               <Button
                 size="sm"
-                variant="ok"
+                variant={confirmDegraded ? "outline" : "ok"}
                 onClick={() => { if (showDirectConfirm) { setExtConfirmOpen(true); return; } onConfirm(); }}
                 disabled={!canConfirm || opBlocked || showUpstreamGate || buildUpstreamGate || (confirmRequiresRun && !hasOutput)}
                 title={buildUpstreamGate
@@ -873,16 +1366,18 @@ export function StageCard({
                       ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再确认本阶段`
                       : showUpstreamGate
                         ? `上一阶段尚有 ${upstreamPendingTotal} 项待确认事项，需全部确认后才能确认本阶段`
-                        : showDirectConfirm
-                          ? "本阶段可不经运行直接确认（外部工具已完成，或无需重跑）"
-                          : "确认本阶段产出并解锁下一阶段"}
+                        : confirmDegraded
+                          ? confirmGate.join("；")
+                          : showDirectConfirm
+                            ? "本阶段可不经运行直接确认（外部工具已完成，或无需重跑）"
+                            : "确认本阶段产出并解锁下一阶段"}
               >
                 <Check className="h-3.5 w-3.5" /> {showDirectConfirm ? "直接确认（不运行）" : "确认"}
               </Button>
             ) : (
               <Button
                 size="sm"
-                variant="ok"
+                variant={confirmDegraded ? "outline" : "ok"}
                 onClick={onConfirm}
                 disabled={running || opBlocked || showUpstreamGate || buildUpstreamGate || (confirmRequiresRun && !hasOutput)}
                 title={buildUpstreamGate
@@ -893,7 +1388,9 @@ export function StageCard({
                       ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再重新确认`
                       : showUpstreamGate
                         ? `上一阶段尚有 ${upstreamPendingTotal} 项待确认事项，需全部确认后才能重新确认本阶段`
-                        : "重新确认本阶段（已确认状态下再次确认）"}
+                        : confirmDegraded
+                          ? confirmGate.join("；")
+                          : "重新确认本阶段（已确认状态下再次确认）"}
               >
                 <RotateCcw className="h-3.5 w-3.5" /> 重新确认
               </Button>
@@ -924,7 +1421,7 @@ export function StageCard({
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={() => downloadMarkdown(shownContent, buildStageDocName(requirementName, stage.label || stage.name, `V1.${stage.minor_version ?? 0}`, currentSystemName))}
+                  onClick={() => downloadMarkdown(shownContent, buildStageDocName(requirementName, stageLabel(stage), `V1.${stage.minor_version ?? 0}`, currentSystemName))}
                   title="下载本阶段产出（Markdown 文件，文件名含代码库 / 需求 / 阶段前缀）"
                 >
                   <Download className="h-3.5 w-3.5" /> 下载
@@ -946,7 +1443,7 @@ export function StageCard({
           <textarea
             value={val}
             onChange={(e) => setVal(e.target.value)}
-            className="min-h-[60vh] w-full rounded-lg border border-input bg-card p-4 text-[13px] font-mono leading-7 outline-none focus:border-brand focus:ring-2 focus:ring-brand/20 resize-y"
+            className="min-h-[60vh] w-full rounded-lg border border-input bg-card p-4 text-[13px] font-mono leading-7 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring resize-y"
             spellCheck={false}
           />
           <div className="flex items-center gap-2 pt-3 border-t border-border mt-3">
@@ -964,7 +1461,7 @@ export function StageCard({
         open={extConfirmOpen}
         onClose={() => setExtConfirmOpen(false)}
         title={stage.has_draft ? "直接确认（不重跑）？" : "直接确认（未运行）？"}
-        description={`「${stage.name}」${stage.has_draft ? "已在 forge 内运行过产出" : "尚未在 forge 内运行"}`}
+        description={`「${stageLabel(stage)}」${stage.has_draft ? "已在 forge 内运行过产出" : "尚未在 forge 内运行"}`}
         width="max-w-md"
         footer={
           <>

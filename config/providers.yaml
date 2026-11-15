@@ -24,34 +24,13 @@
 #   models           UI 可选模型清单
 #
 # 环境变量：
-#   - LITELLM_MASTER_KEY  覆盖 LiteLLM 代理主密钥（须与 litellm_config.yaml 一致）
+#   - 代理开放模式：forge 的 LiteLLM 代理不启用 master_key，无需 LITELLM_MASTER_KEY（详见 litellm_config.yaml）。
 #   - FORGE_LLM_PROVIDER  覆盖全局默认供应商（默认取下方 default_provider）
 # =============================================================================
 
-default_provider: lan_gateway
+default_provider: ollama
 
 providers:
-
-  # ---------------------------------------------------- vllm（局域网，经全局 LiteLLM 代理）
-  # 局域网内 vLLM / 千问服务，经全局 LiteLLM 代理以「请求级动态路由」转发到该真实地址。
-  lan_gateway:
-    label: "vllm"
-    category: lan
-    type: openai
-    # 真实后端地址：随请求交给代理（api_base）转发到此；上游网关需该密钥鉴权
-    provider_url: http://<UPSTREAM_GATEWAY_HOST>:4000/v1
-    api_key: ${FORGE_LLM_KEY}
-    default_model: chat
-    # chat 走 thinking（把 <thought> 思考标签内联到正文），forge 已支持把思考过程单独输出；
-    # 默认仍用 chat-nothink 保证产出稳定，需要思考过程时阶段可显式指定 model: chat（如 research）。
-    # model_aliases：上游局域网网关实际只托管 chat / chat-nothink 两个文本模型，
-    # 旧别名 qwen2.5-72b-instruct 已无效 → 回落到 openai/chat（与旧 litellm_config 行为一致）。
-    model_aliases:
-      qwen2.5-72b-instruct: chat
-    models:
-      - chat
-      - chat-nothink
-      - qwen2.5-72b-instruct
 
   # ---------------------------------------------------- ollama（局域网，经全局 LiteLLM 代理）
   ollama:
@@ -65,17 +44,25 @@ providers:
     provider_url: http://127.0.0.1:11434
     api_key: ""
     default_model: qwen3:14b
+    # 逻辑模型名 → 真实本地模型（临时回落：上游 vLLM 网关 no_db_connection，
+    # 统一落本地 Ollama qwen3:14b；上游恢复后删掉本段 model_aliases 即可）。
+    model_aliases:
+      chat: qwen3:14b
+      chat-nothink: qwen3:14b
+      qwen2.5-72b-instruct: qwen3:14b
     # 本地 14B 模型：冷加载 + 超长提示词预填充都慢，读超时放宽到 10 分钟
     timeout: 600
+    # 生成上限。**与提示词预算直接抢窗口**：ollama 窗口 32768，输出预留每多 1000 tokens，
+    # 提示词就少 1000（research 的固定注入实测已达 ≈18,000 tokens，见 forge/stage_repo.py）。
+    # 默认 16384 会让 research 的「固定注入 + 代码库素材」必然溢出 → 自研路径被预检拦下。
+    # 9000 ≈ 9000 中文字，对一份调研 / 规划 / 设计文档足够，同时给提示词留出约 5.7k tokens。
+    max_tokens: 9000
     # qwen3:14b 上下文窗口 32768：提示词估算超过该值直接报错（服务端会静默截断、
     # 预填充数分钟后必超时），引导换大上下文模型或精简需求，而不是让用户干等
     context_limit: 32768
     models:
-      - qwen3:14b
-      - qwen2.5:7b
-      - qwen2.5:14b
-      - llama3.1
-      - deepseek-r1:7b
+      - "qwen3:14b"
+
     # 注：forge 启动后会自动拉取 Ollama 本地已安装模型，补充到上面清单
 
   claude_litellm:
@@ -83,14 +70,24 @@ providers:
     category: executor
     type: claude_cli
     proxy_url: http://127.0.0.1:4000        # LiteLLM 代理地址（默认端口 4000，不带 /v1）
-    api_key: ${FORGE_LLM_KEY}   # 须与 LiteLLM master_key 一致
-    # 注意：上游局域网网关（<UPSTREAM_GATEWAY_HOST>:4000）实际只托管 chat / chat-nothink 两个文本模型，
-    # qwen2.5-72b-instruct 等旧别名对它已无效；执行器默认模型须落到 chat / chat-nothink。
-    default_model: chat                      # LiteLLM model_name 别名（→ 局域网网关，已在线）
-    small_fast_model: chat                   # 子任务/快速分类模型（Claude Code 必填）
+    api_key: ${FORGE_LLM_KEY}   # 执行器（Claude Code）所需的 ANTHROPIC_API_KEY 占位；本地代理开放模式不校验此值，留空时回退 "local"
+    # 临时回落（2026-11-13）：上游网关 no_db_connection，执行器默认模型改落本地 Ollama qwen3:14b
+    # （已加入 models 以便生成器登记裸别名 qwen3:14b，否则执行器选 qwen3:14b 会报 Invalid model name）。
+    # 上游恢复后把 default_model/small_fast_model 改回 chat 并移除 models 里的 qwen3:14b 即可。
+    default_model: qwen3:14b                 # LiteLLM model_name 别名（→ 本地 Ollama qwen3:14b）
+    small_fast_model: qwen3:14b              # 子任务/快速分类模型（Claude Code 必填）
+    # 上下文预算（执行器路径准入校验，详见 forge/runners/common.py 的常量说明）：
+    #   context_limit    执行器实际落地模型的窗口。当前 default_model 回落本地 qwen3:14b
+    #                    （num_ctx=32768），故与 ollama 段保持一致；换云端大窗口模型时须同步调大。
+    #   max_output_tokens Claude Code 的 max_tokens。默认 32000 会把 32k 窗口挤到只剩几百
+    #                    token 给提示词，任务描述被整段截断——必须压到「窗口 - 固有开销 - 提示词」
+    #                    的合理区间。调大可换来更长产出，但会挤压提示词预算。
+    context_limit: 32768
+    max_output_tokens: 6000
     models:
       - chat
       - chat-nothink
+      - qwen3:14b
       - qwen2.5:7b
       - qwen2.5:14b
       - llama3.1
@@ -107,4 +104,19 @@ providers:
     default_model: "test"
     models:
       - "test"
+
+  # ---------------------------------------------------- vllm（局域网）
+  vllm:
+    label: "vllm"
+    category: lan
+    type: openai
+    provider_url: "http://your-vllm-host:4000/v1"
+    api_key: "${VLLM_API_KEY}"   # 本地 vLLM 免鉴权可留空；需鉴权时在 .env 注入
+    default_model: "chat"
+    models:
+      - "chat"
+      - "chat-nothink"
+      - "qwen2.5-72b-instruct"
+
+
 

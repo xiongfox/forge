@@ -1,22 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import mermaid from "mermaid";
-
-let initialized = false;
-function ensureInit() {
-  if (!initialized) {
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: "default",
-      // antiscript：允许标签内 HTML（<br/> 才能真正换行，否则在 strict 下被转义成字面文本，
-      // 导致「长标签换行防重叠」的提示词意图失效）；同时屏蔽 <script> 与 javascript:，对首方 LLM
-      // 产出内容保持 XSS 安全。请勿改回 strict。
-      securityLevel: "antiscript",
-      fontFamily:
-        'ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif',
-    });
-    initialized = true;
-  }
-}
+import { configureMermaid } from "../lib/mermaidSetup";
+import { useIsDark } from "../hooks/useIsDark";
 
 let seq = 0;
 
@@ -58,15 +42,28 @@ function sanitizeMermaid(chart: string): string {
 export function Mermaid({ chart }: { chart: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [err, setErr] = useState<string | null>(null);
+  // 主题变化必须进 effect 依赖：旧实现模块级单例 + theme:"default" 锁死，
+  // 切 .dark 后不重渲染，深底上出现浅色节点块 + 深色边标签，整块不可读。
+  const dark = useIsDark();
 
   useEffect(() => {
     let alive = true;
-    ensureInit();
     const id = `mermaid-${seq++}`;
-    mermaid
-      .render(id, sanitizeMermaid(chart))
-      .then(({ svg }) => {
-        if (alive && ref.current) ref.current.innerHTML = svg;
+    // 单图主题指令（照抄 lib/stageView.ts 的成熟做法）绕开 mermaid 全局 config：
+    // render() 内部会 reset + addDirective 改写全局配置，多图并存时全局 theme 会互相覆盖。
+    // LLM 偶尔自带的 init 指令先去掉，避免它覆盖我们注入的主题。
+    const body = sanitizeMermaid(chart).replace(/^\s*%%\{init:[\s\S]*?\}%%\s*/i, "");
+    const source = `%%{init: {"theme": "${dark ? "dark" : "default"}"}}%%\n${body}`;
+    // 动态 import：mermaid + katex/d3/dagre 约 3.2MB，只有真正渲染图表时才加载，
+    // 不再被 Vite 全量 modulepreload 到首屏。
+    import("mermaid")
+      .then(({ default: mermaid }) => {
+        if (!alive) return null;
+        configureMermaid(mermaid);
+        return mermaid.render(id, source);
+      })
+      .then((res) => {
+        if (alive && res && ref.current) ref.current.innerHTML = res.svg;
       })
       .catch((e) => {
         if (alive) setErr(typeof e === "string" ? e : String(e?.message || e));
@@ -74,7 +71,7 @@ export function Mermaid({ chart }: { chart: string }) {
     return () => {
       alive = false;
     };
-  }, [chart]);
+  }, [chart, dark]);
 
   if (err) {
     return (

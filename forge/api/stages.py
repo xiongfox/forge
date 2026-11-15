@@ -25,10 +25,12 @@ from .deps import (
     _session_cache_get, _session_cache_set, _session_cache_invalidate,
 )
 from .. import auth as auth_mod
+from ..cli_executors import DEFAULT_SHELL_CLI
 from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+    REVIEWER_OVERRIDE_KEYS,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..stage_ledger import ledger_auto_ingest_allowed
@@ -56,7 +58,11 @@ def _stale_reason(stale_from, orch) -> Optional[str]:
     if stale_from == LEDGER_STAGE_ID:
         return ("跨系统交互契约台账已修订（对端接口契约变更），本阶段产出基于旧契约生成，"
                 "建议重新运行并再次确认。")
-    up_name = (orch.stages.get(stale_from) or {}).get("name") or stale_from
+    # 自定义阶段不在 orch.stages（catalog），经 get_stage 走实例缓存拿展示名
+    try:
+        up_name = (orch.get_stage(stale_from) or {}).get("name") or stale_from
+    except (KeyError, TypeError):
+        up_name = stale_from
     return f"上游（{up_name}）已变更，本阶段产出基于旧输入生成，建议重新运行并再次确认。"
 
 
@@ -72,14 +78,19 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
     # （兼容升级前的单记录数据），保证旧产出不被一刀切隐藏。
     states = (await state.list_states_for_system(requirement_id, codebase_id)
               if requirement_id else {})
+    # 需求级覆盖 + 有效管道（唯一权威口径）：阶段顺序 / 启停 / 自定义阶段都由此决定。
+    # 无 requirement_id 时回落 catalog 原序，行为与改造前一致。
+    overrides = await db.list_stage_overrides(requirement_id) if requirement_id else {}
+    eff = await orchestrator.effective_pipeline(requirement_id, overrides=overrides)
+    eff_stages, eff_order = eff["stages"], eff["order"]
     # 各系统胶囊进度：{codebase_id: "done"|"running"|"waiting"}
-    # done=六阶段全部确认；running=已开始（有产出）但未全确认；waiting=尚未运行任何阶段。
+    # done=全部生效阶段已确认；running=已开始（有产出）但未全确认；waiting=尚未运行任何阶段。
     codebase_statuses: Dict[str, str] = {}
     if requirement_id:
         try:
             binds = await db.list_codebase_bindings(requirement_id)
             all_states = await state.list_states(requirement_id)
-            stage_ids = [s["id"] for s in orchestrator.stage_order]
+            stage_ids = list(eff_order)
             for b in binds:
                 cb = b.get("id") or ""
                 done_n = 0
@@ -102,11 +113,10 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
         except Exception as e:
             logger.warning(f"计算各系统阶段进度失败: {e}")
     # 需求级覆盖（每需求 × 每阶段），用于返回生效的 provider/model/acceptance
-    overrides = await db.list_stage_overrides(requirement_id) if requirement_id else {}
     out = []
     build_status = None  # 用于判定 review 的「评审范围待确认事项」是否应生成（build 确认之后才展示）
-    for st in orchestrator.stage_order:
-        sid = st["id"]
+    for sid in eff_order:
+        st = eff_stages[sid]
         # P0-A：优先用顶部已预取的 states（一次性全量读取）取阶段状态，避免逐阶段
         # get_state 的 N+1（此前每阶段再触发一次按记录 id 的读取 + 一次建表检查）。
         # 仅当 list_states 因 SurrealDB 版本问题返回空（理论上不应发生）时，回落逐阶段
@@ -120,7 +130,7 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
         if sid == "build":
             build_status = status
         gate = await orchestrator.check_gate(
-            requirement_id, sid, states, codebase_id=codebase_id
+            requirement_id, sid, states, codebase_id=codebase_id, pipeline=eff
         ) if requirement_id else {"ok": st.get("order", 1) == 1, "missing": []}
         # 生效的 LLM / 验收标准：需求覆盖 > sdlc.yaml 默认
         ov = overrides.get(sid)
@@ -133,7 +143,18 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             "shell" if st.get("kind") == "claude_code" else "self")
         eff_cli = (ov or {}).get("shell_cli") or st.get("shell_cli")
         if eff_mode == "shell" and not eff_cli:
-            eff_cli = "claude"
+            eff_cli = DEFAULT_SHELL_CLI
+        # 生效的验收方案（执行器 / 供应商 / 模型）：与执行方案独立解析。
+        # 需求覆盖已在上方一次性取到，这里直接透传给解析器，避免逐阶段重复查库。
+        try:
+            rv_mode, rv_cli, rv_provider, rv_model, rv_meta = await orchestrator._effective_reviewer(
+                st, requirement_id, override=(ov or {}))
+        except Exception as e:
+            logger.warning(f"解析阶段验收方案失败（回落执行方案）: {e}")
+            rv_mode, rv_cli = eff_mode, eff_cli
+            rv_provider, rv_model = eff_provider, eff_model
+            rv_meta = {"source": "generator", "source_label": "跟随执行方案",
+                       "independent": False, "mode": "self_review"}
         # 「定制」判定：需求级覆盖（override）存在，或阶段在 sdlc.yaml 里定义了专属 skills
         # （即该阶段由流水线做了配置化，而非仅用全局默认），流程进度里均显示「定制 · 模型」徽章。
         stage_customized = bool(ov) or bool(st.get("skills"))
@@ -168,7 +189,7 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             content_confirmed = [it for it in content_confirmed if it["text"] not in scope_texts]
         out.append({
             "id": sid,
-            "order": st.get("order"),
+            "order": (overrides.get(sid) or {}).get("order", st.get("order")),
             "name": st.get("name"),
             # 阶段产出文档下载用的纯中文短名（如「需求调研」），与展示名 name
             # （「Research · 需求调研」）区分；缺省回落到 name。
@@ -183,6 +204,19 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             "model": eff_model,
             "execution_mode": eff_mode,
             "shell_cli": eff_cli,
+            # 验收方案（谁判本阶段产出是否达标）：执行器 / 供应商 / 模型 + 来源标注。
+            # 与上面执行方案并列返回，卡片据此并排渲染「执行 / 验收」两行选择器。
+            "reviewer": {
+                "execution_mode": rv_mode,
+                "shell_cli": rv_cli,
+                "provider": rv_provider,
+                "model": rv_model,
+                "source": rv_meta.get("source"),
+                "source_label": rv_meta.get("source_label"),
+                "independent": rv_meta.get("independent"),
+                "mode": rv_meta.get("mode"),
+            },
+            "reviewer_overridden": any((ov or {}).get(k) for k in REVIEWER_OVERRIDE_KEYS),
             "customized": stage_customized,
             # 该阶段累计 token 消耗（跨多次运行累加）；供应商未返回 usage 时为全 0
             "token_usage": st_state.get("token_usage") or {
@@ -262,7 +296,7 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             items = pending_by_stage.get(up) or []
             if items:
                 up_pending[up] = {
-                    "name": (orchestrator.stages.get(up) or {}).get("name", up),
+                    "name": (eff_stages.get(up) or orchestrator.stages.get(up) or {}).get("name", up),
                     "items": items,
                 }
         if up_pending:
@@ -276,12 +310,25 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
 
 
 @router.get("/api/pipeline")
-async def pipeline():
+async def pipeline(requirement_id: Optional[str] = Query(None), request: Request = None):
+    """管道阶段定义。
+
+    无 requirement_id：返回 catalog（全局提示词维护用），行为与改造前一致。
+    带 requirement_id：返回该需求的有效管道（顺序 / 启停 / 自定义阶段），
+    并附停用与自定义 id 列表，供流程定制面板使用。
+    """
+    if requirement_id:
+        await _require_requirement_access(request, requirement_id)
+    eff = await orchestrator.effective_pipeline(requirement_id)
     return {"stages": [
-        {"id": st["id"], "order": st.get("order"), "name": st.get("name"),
-         "label": st.get("label") or st.get("name")}
-        for st in orchestrator.stage_order
-    ]}
+        {"id": sid,
+         "order": (eff["overrides"].get(sid) or {}).get("order", eff["stages"][sid].get("order")),
+         "name": eff["stages"][sid].get("name"),
+         "label": eff["stages"][sid].get("label") or eff["stages"][sid].get("name"),
+         "kind": eff["stages"][sid].get("kind"),
+         "is_custom": sid in eff["custom"]}
+        for sid in eff["order"]
+    ], "disabled": eff["disabled"], "custom": eff["custom"]}
 
 
 # ============ 运行阶段（SSE，后台执行 + 可订阅/重连）============
@@ -344,19 +391,6 @@ async def update_draft(stage: str, requirement_id: str = Query(...), body: Draft
     await orchestrator.mark_downstream_stale(requirement_id, stage, codebase_id)
     return {"success": True, "stage": stage, "status": "draft",
             "codebase_id": codebase_id or None}
-
-
-# ============ 阶段提示词维护 ============
-
-
-@router.get("/api/stage/prompt/{stage}")
-async def get_stage_prompt(stage: str, requirement_id: Optional[str] = Query(None)):
-    """某阶段的提示词：默认模板 + 自定义状态。
-    requirement_id 传入时，会优先以「该需求对该阶段的覆盖」展示并标记 custom。"""
-    try:
-        return await orchestrator.get_stage_prompts(stage, requirement_id=requirement_id)
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
 
 
 # ============ 技能有效性 / 工具一致性辅助 ============

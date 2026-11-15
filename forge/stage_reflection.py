@@ -25,7 +25,11 @@ import json
 import re
 import difflib
 import logging
+import shutil
+import tempfile
 from datetime import datetime
+
+from .cli_executors import get_executor
 from typing import Dict, Any, List, AsyncIterator
 
 from .stage_constants import _PENDING_HEADING_RE, _CONFIRMED_HEADING_RE
@@ -164,11 +168,13 @@ class StageReflectionMixin:
         生成器 yield 的字典由 run_stage 消费：
           - {"type": "content", "text": <markdown>}  → 渲染为控制台正文流实时展示（不计入草稿 full）；
           - {"type": "notice",  "text": ...}         → 过程提示（跳过 / 失败降级）；
-          - {"type": "usage",   ...}                 → 供 run_stage 累计 token 消耗。
-        最终结构化结论存于 `self._last_reflection`，由 run_stage 读取后随草稿持久化。
+          - {"type": "usage",   ...}                 → 供 run_stage 累计 token 消耗；
+          - {"type": "reflection_result", "data": {}} → 本轮结构化结论（终态事件，不展示）。
+        结论**随事件流返回**而非存实例属性：编排器是进程级单例，同一阶段的多系统可并行
+        运行（run_manager 按 (需求, 阶段, 系统) 分会话），实例属性会被并发运行互相覆盖，
+        导致 B 系统把 A 系统的反思结论写成自己的。消费方各自从终态事件取本轮结论。
         任何异常都在内部消化并降级为 notice，绝不向上抛（避免拖垮阶段运行）。
         """
-        self._last_reflection = None
         if not acceptance:
             yield {"type": "notice", "text": "\n⚠️ 本阶段未配置验收标准，跳过运行后反思。\n"}
             return
@@ -186,9 +192,9 @@ class StageReflectionMixin:
             logger.warning(f"验收反思调用失败（非致命，不影响草稿保存）: {e}", exc_info=True)
             yield {"type": "notice", "text": f"\n⚠️ 验收反思执行失败（不影响产出保存）：{e}\n"}
             return
-        # 先落实例属性再 emit 事件：调用方若在收到某事件后提前结束消费，
-        # run_stage 仍能读到本轮反思结论（与重构前「计算完即设置」的时序一致）。
-        self._last_reflection = data
+        # 结论**先于其它事件**发出：调用方即便在收到后续 notice / 正文后提前结束消费，
+        # 也已拿到本轮结论（等价于重构前「计算完即设置实例属性」的时序保证）。
+        yield {"type": "reflection_result", "data": data}
         # 独立性告警：配置要求独立裁判、实际仍与生成模型同源时，让用户当场看到
         # （否则「不达标」结论的可信度会被误读为终审判决）。
         rv = data.get("reviewer") or {}
@@ -219,29 +225,92 @@ class StageReflectionMixin:
     ):
         """解析「验收反思裁判」实际使用的后端，并标注是否与生成侧同源。
 
-        默认（sdlc.yaml 未配置 `sdlc.reflection_reviewer.provider/model`）= 沿用阶段自身
-        provider / model，与改造前完全一致；配置后改用独立裁判模型，切断「同模型自评」的
-        自恋偏差（self-preference bias）。
+        完整解析逻辑在 `StagePromptsMixin._effective_reviewer`（四层优先级：需求级
+        `reviewer_*` 覆盖 > 阶段 `acceptance_llm` > 全局 `policies.reflection_reviewer`
+        > 跟随执行方案）。本方法保留三元组签名供既有调用点使用，执行器信息随 `meta`
+        一并返回（`meta["execution_mode"]` / `meta["shell_cli"]`）。
 
         返回 `(provider, model, meta)`；meta 会随反思结论落库，供前端展示裁判身份与
         可信度提示（`mode`：independent=独立裁判 / self_review=同模型自评）。
         """
-        gen_provider, gen_model = await self._effective_llm(
+        _mode, _cli, rv_provider, rv_model, meta = await self._effective_reviewer(
             stage, requirement_id, param_provider=provider, param_model=model)
+        return rv_provider, rv_model, meta
+
+    async def _run_reviewer_shell(
+        self,
+        prompt: str,
+        provider_name: str,
+        model: str,
+        stage: dict,
+        events: List[dict] = None,
+        shell_cli: str = None,
+    ) -> AsyncIterator[str]:
+        """验收方案选择「执行器（shell）」时，用外部 CLI 做一次单轮反思判定。
+
+        与阶段执行复用同一套 CLI 启动链路（`_run_shell_stream`：预算预检 / 代理注入 /
+        超时看门狗），差别只在**不授予任何工具、不改动任何文件、不登记取消表**：
+          - 反思是「读已有产出 + 判定」，不需要工具；授予工具反而让 14B 模型把时间耗在
+            翻文件上（且本地窗口不足）；
+          - 不登记 `_EXEC_PROCS`：反思紧跟在阶段执行之后，若沿用同一 (需求, 阶段, 系统)
+            键会覆盖真正的阶段执行子进程项，让「停止」误杀 / 误清。
+        仅 yield 正文字符串（dict 事件由本方法内部转投 events）。
+        """
+        # 验收方案可能选的是 native 执行器（workbuddy / qoder / trae / dsh）：
+        # 这类 CLI 自带账号与模型配置，不需要也不应该解析 claude_cli 代理后端。
+        ex = get_executor(shell_cli)
+        if ex.requires_proxy:
+            _cli_provider_name, cli_provider = self._resolve_cli_backend(provider_name)
+        else:
+            cli_provider = {}
+        # 反思的产出只是一段结构化 JSON（通常 <1k tokens），没必要按阶段的输出上限预留。
+        # 执行器路径的预算预检里「输出预留」是硬扣项：沿用阶段配置的 6000 会让 32k 窗口
+        # 只剩约 4.7k 给提示词，而反思提示词要装下整份阶段产出 → 稍长就触顶、被迫降级。
+        # 这里按反思体量单独压到 2000，把窗口让给输入。
         try:
-            cfg = self.reflection_reviewer() or {}
+            cli_provider = dict(cli_provider)
+            cli_provider["max_output_tokens"] = min(
+                int(cli_provider.get("max_output_tokens") or 2000), 2000)
         except Exception:
-            cfg = {}
-        rv_provider = str(cfg.get("provider") or "").strip() or gen_provider
-        rv_model = str(cfg.get("model") or "").strip() or gen_model
-        independent = (rv_provider, rv_model) != (gen_provider, gen_model)
-        return rv_provider, rv_model, {
-            "provider": rv_provider,
-            "model": rv_model,
-            "independent": independent,
-            "mode": "independent" if independent else "self_review",
-            "generator": {"provider": gen_provider, "model": gen_model},
-        }
+            pass
+        scratch = tempfile.mkdtemp(prefix="forge_review_")
+        try:
+            async for chunk in self._run_shell_stream(
+                    ex.id, scratch, prompt, [], cli_provider,
+                    model or None, edit_files=False,
+                    requirement_id=None, stage=None, codebase_id=None):
+                if isinstance(chunk, dict):
+                    if events is not None and chunk.get("type") in ("notice", "banner"):
+                        events.append(chunk)
+                    continue
+                yield chunk
+        finally:
+            try:
+                shutil.rmtree(scratch)
+            except Exception:
+                pass
+
+    def _resolve_cli_backend(self, provider_name: str):
+        """把「验收方案里的供应商名」解析成可用的 claude_cli 后端（返回 (name, dict)）。
+
+        执行器语义上必须落到 `type: claude_cli` 的后端；用户在验收方案里选的往往仍是
+        自研供应商（只为借它的模型别名清单），此时忽略它并回退到第一个 claude_cli 后端，
+        与 `_run_shell_stage` 的处理口径一致。
+        """
+        try:
+            p = self.llm.get_provider(provider_name) if provider_name else None
+        except Exception:
+            p = None
+        if p and p.get("type") == "claude_cli":
+            return provider_name, p
+        for item in (self.llm.list_providers() or {}).get("providers", []):
+            if item.get("type") == "claude_cli":
+                return item["name"], self.llm.get_provider(item["name"])
+        raise RuntimeError(
+            "验收方案选择了「执行器」，但 config/providers.yaml 中没有任何 "
+            "`type: claude_cli` 的供应商后端。请新增一个（经 LiteLLM 代理）"
+            "或把验收方案的执行器改回「自研」。"
+        )
 
     async def _run_reflection_llm(
         self,
@@ -280,22 +349,66 @@ class StageReflectionMixin:
         except Exception:
             strict = True
         raw = ""
-        async for ev in self.llm.run_agent_stream(
-                "quality_reviewer", prompt,
-                provider=rv_provider, model=rv_model,
-                system_prompt_override=_reflection_system_prompt(strict), temperature=0):
-            et = ev.get("type", "content")
-            if et == "content":
-                raw += ev.get("text", "")
-            elif et == "usage":
+        sys_prompt = _reflection_system_prompt(strict)
+        rv_exec_mode = (reviewer_meta.get("execution_mode") or "self")
+        if rv_exec_mode == "shell":
+            # 验收方案选了执行器：用外部 CLI 做一次单轮判定。CLI 没有独立 system 通道，
+            # 严格证据纪律必须并入正文前置，否则「作者自述不算证据」的约束会整体丢失。
+            if events is not None:
+                events.append({"type": "notice", "text":
+                               f"\n🧑‍⚖️ 验收方案走执行器（{reviewer_meta.get('shell_cli') or 'claude'}）"
+                               f" · 模型 `{rv_model or '后端默认'}`"
+                               f"（来源：{reviewer_meta.get('source_label')}）\n"})
+            try:
+                async for chunk in self._run_reviewer_shell(
+                        f"{sys_prompt}\n\n---\n\n{prompt}", rv_provider, rv_model, stage, events,
+                        shell_cli=reviewer_meta.get("shell_cli")):
+                    raw += chunk
+            except Exception as e:
+                # 执行器起不来（CLI 未安装 / 预算超限 / 代理不可达）时不放弃验收：
+                # 降级为「自研 + 执行方案同一模型」重跑一次，并如实记录降级原因与真实裁判。
+                logger.warning(f"验收执行器失败，降级为自研同模型：{e}", exc_info=True)
                 if events is not None:
-                    events.append(ev)
-            elif et == "error":
-                # 反思调用层面的网关 / 体量预检错误：降级提示，不影响产出保存
-                if events is not None:
-                    events.append({"type": "notice",
-                                   "text": f"\n⚠️ 反思调用返回错误（不影响产出保存）：{ev.get('text', '')}\n"})
-            # thought 事件忽略：反思的思考过程无需展示
+                    events.append({"type": "notice", "text":
+                                   f"\n⚠️ 验收执行器启动失败（{e}），已降级为自研同模型重试；"
+                                   "结论仍有效，但裁判执行方式与配置不一致。\n"})
+                gen = reviewer_meta.get("generator") or {}
+                reviewer_meta["requested"] = {
+                    "execution_mode": "shell", "provider": rv_provider, "model": rv_model}
+                reviewer_meta["degraded_to"] = "self"
+                rv_provider = gen.get("provider") or rv_provider
+                rv_model = gen.get("model") or rv_model
+                reviewer_meta["provider"] = rv_provider
+                reviewer_meta["model"] = rv_model
+                reviewer_meta["execution_mode"] = "self"
+                reviewer_meta["shell_cli"] = None
+                raw = ""
+                async for ev in self.llm.run_agent_stream(
+                        "quality_reviewer", prompt,
+                        provider=rv_provider, model=rv_model,
+                        system_prompt_override=sys_prompt, temperature=0):
+                    _et = ev.get("type", "content")
+                    if _et == "content":
+                        raw += ev.get("text", "")
+                    elif _et in ("usage", "error") and events is not None:
+                        events.append(ev)
+        else:
+            async for ev in self.llm.run_agent_stream(
+                    "quality_reviewer", prompt,
+                    provider=rv_provider, model=rv_model,
+                    system_prompt_override=sys_prompt, temperature=0):
+                et = ev.get("type", "content")
+                if et == "content":
+                    raw += ev.get("text", "")
+                elif et == "usage":
+                    if events is not None:
+                        events.append(ev)
+                elif et == "error":
+                    # 反思调用层面的网关 / 体量预检错误：降级提示，不影响产出保存
+                    if events is not None:
+                        events.append({"type": "notice",
+                                       "text": f"\n⚠️ 反思调用返回错误（不影响产出保存）：{ev.get('text', '')}\n"})
+                # thought 事件忽略：反思的思考过程无需展示
         data = self._normalize_reflection(raw, rv_provider, rv_model)
         # 确定性 source 归类：LLM 回填不可靠时，用章节契约 / 交互格式门禁 / 客观验证的
         # 确定性结果给每条未达标项打 source（section_contract/interaction_gate/objective），
@@ -518,7 +631,8 @@ class StageReflectionMixin:
     # --------------------------------------------------------------- JSON 容错解析
     @staticmethod
     def _extract_json_object(raw: str):
-        """从模型输出中抽取首个 JSON 对象：容忍 ```json 围栏、前后说明文字、尾随逗号。"""
+        """从模型输出中抽取首个 JSON 对象：容忍 ```json 围栏、前后说明文字、嵌套花括号、
+        字符串内含花括号、尾随逗号与尾随文字。"""
         if not raw:
             return None
         s = raw.strip()
@@ -529,10 +643,36 @@ class StageReflectionMixin:
                 if s.lower().startswith(pref):
                     s = s[len(pref):].strip()
                     break
-        i, j = s.find("{"), s.rfind("}")
-        if i == -1 or j == -1 or j < i:
+        start = s.find("{")
+        if start == -1:
             return None
-        frag = s[i:j + 1]
+        # 从首个 { 起按括号配平找到闭合的 }，避免 rfind('}') 在嵌套 / 字符串内含花括号时误截
+        depth = 0
+        in_str = False
+        esc = False
+        end = -1
+        for idx in range(start, len(s)):
+            ch = s[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end == -1:
+            return None
+        frag = s[start:end + 1]
         try:
             return json.loads(frag)
         except Exception:
@@ -541,6 +681,15 @@ class StageReflectionMixin:
                 return json.loads(re.sub(r",\s*([}\]])", r"\1", frag))
             except Exception:
                 return None
+
+    @staticmethod
+    def _coerce_met(raw) -> bool:
+        """把 met 统一归为布尔：模型有时返回字符串 "true"/"false"，bool("false") 会误判为 True。"""
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            return raw.strip().lower() in ("true", "1", "yes", "y")
+        return bool(raw)
 
     def _normalize_reflection(self, raw: str, provider: str = None, model: str = None) -> Dict[str, Any]:
         """把模型原始输出规整为结构化反思；解析失败回落为 narrative（overall=unknown）。"""
@@ -572,7 +721,7 @@ class StageReflectionMixin:
                 src = None  # 交由 _classify_reflection_sources 确定性兜底
             items.append({
                 "criterion": crit,
-                "met": bool(it.get("met")),
+                "met": self._coerce_met(it.get("met")),
                 "comment": str(it.get("comment") or "").strip(),
                 "source": src,
             })

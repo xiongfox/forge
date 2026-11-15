@@ -61,20 +61,25 @@ def test_health_supports_dotted_placeholders():
 
 
 async def test_get_stage_prompts_exposes_health(orch):
-    """看板提示词接口必须把健康度透出，前端才能提示「建议恢复默认」。"""
+    """看板提示词接口必须把健康度透出，前端才能提示「建议恢复默认」。
 
-    async def fake_get_stage_prompt(stage_id, key):
-        if stage_id == "research" and key == "main":
-            # 模拟线上那份旧快照：只有两段正文，缺所有系统注入占位符
-            return {"prompt": "# 旧版调研模板\n\n# 原始需求\n{requirement_content}\n"
-                              "\n# 关联代码库\n{codebase}\n"}
+    旧版「全局即时覆盖 stage_prompts 表」已退役，改为管理员阶段模板（创建需求时播种到
+    需求覆盖层）。此处改用需求级覆盖路径验证：某需求对 research 的提示词覆盖缺系统
+    注入占位符时，接口必须透出 degraded 健康度。
+    """
+
+    async def fake_get_stage_override(requirement_id, stage_id):
+        if stage_id == "research":
+            # 模拟某需求对 research 的覆盖：一份旧快照，缺所有系统注入占位符
+            return {"prompts": {"main": "# 旧版调研模板\n\n# 原始需求\n{requirement_content}\n"
+                                          "\n# 关联代码库\n{codebase}\n"}}
         return None
 
-    orch.state.forge_db.get_stage_prompt = fake_get_stage_prompt
-    data = await orch.get_stage_prompts("research")
+    orch.state.forge_db.get_stage_override = fake_get_stage_override
+    data = await orch.get_stage_prompts("research", requirement_id="requirements:abc")
     p = data["prompts"][0]
     assert p["custom"] is True
-    assert p["source"] == "global"
+    assert p["source"] == "requirement"
     assert p["health"]["degraded"] is True
     assert "multi_codebase_guidance" in p["health"]["missing_placeholders"]
     # 默认模板里必须有该占位符，否则这条检查本身没意义

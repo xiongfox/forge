@@ -1,4 +1,8 @@
-"""外部 CLI 执行器（Claude Code）经 LiteLLM 代理运行阶段。"""
+"""外部 CLI 执行器运行阶段（claude / workbuddy / qoder / trae / dsh）。
+
+差异（命令形态 / 环境注入 / 输出解析）全部由 forge/cli_executors.py 的执行器描述符表达，
+本模块只负责「起进程、读流、取正文、超时与取消」这套与具体 CLI 无关的骨架。
+"""
 
 import asyncio
 import json
@@ -6,6 +10,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 
 from pathlib import Path
 from typing import (
@@ -14,9 +19,17 @@ from typing import (
     AsyncIterator,
 )
 from ..stage_constants import SHELL_CLIS
+from ..cli_executors import DEFAULT_SHELL_CLI, get_executor, is_known_cli
+from .cli_parsers import (
+    extract_final_text,
+    parse_stream_event,
+    try_parse_json_line,
+)
 
 from . import common
 from .common import (
+    CLI_FIXED_OVERHEAD_TOKENS,
+    DEFAULT_CLI_MAX_OUTPUT_TOKENS,
     ExecutorCancelled,
     _EXEC_CANCEL,
     _EXEC_PROCS,
@@ -25,17 +38,32 @@ from .common import (
     _escalate_kill,
     _parse_claude_stream_event,
     _phase_scratch_dir,
+    estimate_tokens,
 )
 from .guidance import (
     _DOC_OUTPUT_RULES,
     _PENDING_FORMAT_GUIDE,
 )
+from .phase_graph import PhaseFatalError, run_phase_graph
 
 logger = logging.getLogger(__name__)
 
 
 class RunnersShellMixin:
-    """外部 CLI 执行器（Claude Code）经 LiteLLM 代理运行阶段。"""
+    """外部 CLI 执行器运行阶段（多种 CLI，按描述符分派形态）。"""
+
+    async def _build_upstream_design(self, requirement_id: str, stage: dict,
+                                     codebase_id: str = None) -> str:
+        """构建阶段的上游定稿：按有效管道的前驱倒序取最近一份已确认产出。
+
+        不写死 "design"：design 被停用 / 改序 / 换成自定义阶段时，依然取到
+        正确的上游依据，而不是绕开编排硬取某个内置阶段 id。
+        """
+        for up in reversed(list(stage.get("input_doc_types") or [])):
+            text = await self.state.get_confirmed_input(requirement_id, up, codebase_id)
+            if text:
+                return text
+        return ""
 
     async def _run_shell_stage(self, stage: dict, requirement_id: str,
                                provider: str = None, model: str = None,
@@ -50,14 +78,15 @@ class RunnersShellMixin:
           CLI 调用（scratch 空目录、edit_files=False 仅捕获文本产出），后置子阶段经
           {phase.<role>} 引用前置子阶段产出——与自研 _run_multi_doc 同构；
         - 其余 kind（research/plan 等 doc 阶段）：顶层 prompt 单次执行（edit_files=False）。
-        执行器 CLI 一律经 LiteLLM 代理（Claude Code → ANTHROPIC_BASE_URL），
-        做到「所有 LLM 调用统一走 LiteLLM」。
+        LLM 出口按执行器类型分派：claude 经 LiteLLM 代理（ANTHROPIC_BASE_URL）统一路由；
+        workbuddy / qoder / trae / dsh 自带账号与模型配置，forge 不注入、不覆盖。
 
         code_changes: 评审（review）阶段采集的 git 变更，透传给各子阶段提示词的
             {code_changes} 占位符（与自研 _run_multi_doc 一致）。
         """
-        if shell_cli not in SHELL_CLIS:
-            shell_cli = "claude"
+        # 执行器归一化：未知 id 回落默认（claude），其余一律以描述符为准
+        ex = get_executor(shell_cli)
+        shell_cli = ex.id
         is_build = stage.get("kind") == "claude_code"
 
         # 解析执行器后端（provider 须为 claude_cli 类型，经 LiteLLM 代理）
@@ -68,49 +97,60 @@ class RunnersShellMixin:
         except KeyError:
             cli_provider = None
         # 执行器后端解析：看板执行器模式下前端不持久化 provider（仅持久化模型别名），
-        # 传入的 provider 往往是自研路径的全局默认（如 lan_gateway，openai 类型）——此时
+        # 传入的 provider 往往是自研路径的全局默认（如 ollama，openai 类型）——此时
         # 忽略它，回退到本阶段 sdlc.yaml 配置的 claude_cli 后端。
         # ⚠️ 关键：模型（cli_model）一律尊重显式选择（参数 / 需求覆盖 / 阶段模型别名），
         # 即使后端回退也【不】在此清零——用户显式选的模型别名仍由 LiteLLM 统一路由。
         # 仅当完全未指定模型时，_run_shell_stream 才会用后端 default_model。
-        if not cli_provider or cli_provider.get("type") != "claude_cli":
-            # 优先用本阶段配置的 claude_cli 后端；否则回退到全局第一个 claude_cli 类型供应商。
-            # 执行器 shell 模式语义上必须走 claude_cli 后端；provider 字段在 shell 模式下仅作
-            # 「模型筛选器」，不决定后端。故当其仍为自研 openai 后端时（如把 research/plan 等
-            # 自研阶段切到执行器），忽略它并自动选用 claude_litellm，避免「选了执行器却因
-            # provider 仍是自研后端而报错」导致无法执行。
-            fb_name = stage.get("provider")
-            fb = None
-            if fb_name:
-                try:
-                    fb = self.llm.get_provider(fb_name)
-                except KeyError:
-                    fb = None
-            if fb and fb.get("type") == "claude_cli":
-                cli_provider_name, cli_provider = fb_name, fb
+        if ex.requires_proxy:
             if not cli_provider or cli_provider.get("type") != "claude_cli":
-                # 全局回退：遍历供应商表，取第一个 type==claude_cli 的后端（如 claude_litellm）。
-                # 注意 list_providers() 返回 {default_provider, providers:[{name,type,...}]}，
-                # 须取 providers 列表遍历；并用 get_provider 取完整后端字典（含 api_key/base_url）。
-                for _item in self.llm.list_providers().get("providers", []):
-                    if _item.get("type") == "claude_cli":
-                        cli_provider_name = _item["name"]
-                        cli_provider = self.llm.get_provider(cli_provider_name)
-                        break
-            # 注意：cli_model 保持原值（显式选择的模型别名），不重置为 None。
-        if not cli_provider or cli_provider.get("type") != "claude_cli":
-            raise RuntimeError(
-                f"执行器模式需要 `claude_cli` 类型供应商后端（当前解析为 `{cli_provider_name}`，"
-                f"类型 `{cli_provider.get('type') if cli_provider else '未知'}`）。\n"
-                "请在 config/sdlc.yaml 该阶段设置 provider: claude_litellm，"
-                "并确保 config/providers.yaml 中存在 type: claude_cli 的供应商（经 LiteLLM 代理）。"
-            )
+                # 优先用本阶段配置的 claude_cli 后端；否则回退到全局第一个 claude_cli 类型供应商。
+                # 执行器 shell 模式语义上必须走 claude_cli 后端；provider 字段在 shell 模式下仅作
+                # 「模型筛选器」，不决定后端。故当其仍为自研 openai 后端时（如把 research/plan 等
+                # 自研阶段切到执行器），忽略它并自动选用 claude_litellm，避免「选了执行器却因
+                # provider 仍是自研后端而报错」导致无法执行。
+                fb_name = stage.get("provider")
+                fb = None
+                if fb_name:
+                    try:
+                        fb = self.llm.get_provider(fb_name)
+                    except KeyError:
+                        fb = None
+                if fb and fb.get("type") == "claude_cli":
+                    cli_provider_name, cli_provider = fb_name, fb
+                if not cli_provider or cli_provider.get("type") != "claude_cli":
+                    # 全局回退：遍历供应商表，取第一个 type==claude_cli 的后端（如 claude_litellm）。
+                    # 注意 list_providers() 返回 {default_provider, providers:[{name,type,...}]}，
+                    # 须取 providers 列表遍历；并用 get_provider 取完整后端字典（含 api_key/base_url）。
+                    for _item in self.llm.list_providers().get("providers", []):
+                        if _item.get("type") == "claude_cli":
+                            cli_provider_name = _item["name"]
+                            cli_provider = self.llm.get_provider(cli_provider_name)
+                            break
+                # 注意：cli_model 保持原值（显式选择的模型别名），不重置为 None。
+            if not cli_provider or cli_provider.get("type") != "claude_cli":
+                raise RuntimeError(
+                    f"执行器模式需要 `claude_cli` 类型供应商后端（当前解析为 `{cli_provider_name}`，"
+                    f"类型 `{cli_provider.get('type') if cli_provider else '未知'}`）。\n"
+                    "请在 config/sdlc.yaml 该阶段设置 provider: claude_litellm，"
+                    "并确保 config/providers.yaml 中存在 type: claude_cli 的供应商（经 LiteLLM 代理）。"
+                )
+        else:
+            # native 执行器（workbuddy / qoder / trae / dsh）自带账号体系与模型配置，
+            # **不经 LiteLLM 代理**：不做 claude_cli 后端解析与回退，provider 仅用于
+            # 预算估算与展示；模型留空即用 CLI 自身的默认模型。
+            cli_provider = None
+            cli_model = (cli_model or "").strip()
 
         # 阶段提示词（与 doc / multi_doc 阶段共用同一套覆盖优先级）
         requirement_content = await self._requirement_content(requirement_id)
+        # 注入预算随模型窗口缩放。执行器路径必须按 cli=True 计算：CLI 固有开销（tools
+        # schema ≈17k tokens）不参与提示词，却真占窗口，不扣就会把仓库素材注入到把窗口撑爆。
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
-            filter_ids=[codebase_id] if codebase_id else None)
+            filter_ids=[codebase_id] if codebase_id else None,
+            repo_budget_chars=self._repo_budget(
+                cli_provider_name if cli_provider else provider, cli=True))
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
 
         if is_build:
@@ -140,9 +180,13 @@ class RunnersShellMixin:
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # ---- 构建：需要已确认 Design + 可用本地代码库，CLI 直接改码 ----
-            design = await self.state.get_confirmed_input(requirement_id, "design", codebase_id)
+            # 构建依据按有效管道的 input_doc_types（由编排顺序推导）取最近一份
+            # 已确认上游产出，不写死内置阶段 id。
+            design = await self._build_upstream_design(requirement_id, stage, codebase_id)
             if not design:
-                raise RuntimeError("Build 阶段需要已确认的 Design 产出，但未取到。")
+                raise RuntimeError(
+                    "Build 阶段需要已确认的上游设计产出，但未取到。请确认前置阶段已定稿"
+                    "（或检查流程编排中是否停用了上游阶段）。")
             binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
             valid = [cb for cb in binds
                      if cb.get("local_path") and Path(cb["local_path"]).exists()]
@@ -234,7 +278,8 @@ class RunnersShellMixin:
             if not phases:
                 raise RuntimeError(
                     f"阶段 `{stage['id']}`（multi_doc）未配置 phases，无法按子阶段执行。"
-                    "请在 config/sdlc.yaml 为该阶段补充 phases[].prompt。"
+                    "内置阶段请检查 config/sdlc.yaml 的 phases 声明与 config/stage_content 文件；"
+                    "自定义阶段请在流程编排面板补齐子阶段（每个子阶段需有 role 与提示词）。"
                 )
             # 过程性提示改为 notice 事件：仅前端展示、不计入草稿正文（避免执行过程污染产出文档）
             yield {"type": "notice", "text":
@@ -248,23 +293,34 @@ class RunnersShellMixin:
             prior_confirmed = await self.get_own_confirmed_items(requirement_id, stage["id"], codebase_id)
             # 上游阶段已确认决策：下游 / 后续阶段直接采用、严禁再次列为待确认
             up_confirmed = await self.get_upstream_confirmed_items(requirement_id, stage["id"], codebase_id)
-            phase_outputs: Dict[str, str] = {}
-            for ph in phases:
-                role = ph["role"]
-                label = ph.get("label") or role
+            accept_block = (
+                "\n\n# 验收标准（产出须满足，供人工确认）\n"
+                + "\n".join(f"- {c}" for c in acceptance)
+                + "\n\n" + _DOC_OUTPUT_RULES
+                + "\n\n请直接输出完整 Markdown 文档。"
+            )
+
+            async def execute(node: dict, ctx: Dict[str, str], emit) -> str:
+                """单个子阶段的执行体：组装提示词 → 起一次 CLI → 正文经 emit 回传调度器。
+
+                `ctx` 是依赖子阶段已完成的正文（供 `{phase.<role>}` 渲染），由调度器按
+                needs 图提供；默认依赖全部前置子阶段，与改造前的串行累积语义一致。
+                """
+                role = node["role"]
+                label = node["label"]
                 prompt_tpl, prompt_src = await self._prompt_tpl(stage, role, requirement_id)
                 # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
                 prompt_tpl = self._patch_missing_placeholders(stage, role, prompt_tpl)
-                yield {"type": "notice", "text":
-                       f"\n📝 子阶段「{label}」提示词生效来源：{self._prompt_source_label(prompt_src)}"
-                       "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
-                       + self._prompt_health_notice(stage, role)}
+                emit({"type": "notice", "text":
+                      f"\n📝 子阶段「{label}」提示词生效来源：{self._prompt_source_label(prompt_src)}"
+                      "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
+                      + self._prompt_health_notice(stage, role)})
                 prompt = self._render(
                     prompt_tpl,
                     requirement_content=requirement_content,
                     codebase=codebase, inputs=inputs,
                     code_changes=code_changes,
-                    phase=phase_outputs,
+                    phase=ctx,
                     realized=realized,
                     # 执行器 multi_doc（design/review/test）：同样注入台账投影
                     interaction_ledger=await self.render_interaction_ledger(
@@ -284,23 +340,18 @@ class RunnersShellMixin:
                 # 注入「上游阶段已确认决策」：下游 / 后续阶段直接采用、严禁再次列为待确认
                 if up_confirmed:
                     prompt += self._format_upstream_confirmed_reference(up_confirmed)
-                prompt += (
-                    "\n\n# 验收标准（产出须满足，供人工确认）\n"
-                    + "\n".join(f"- {c}" for c in acceptance)
-                    + "\n\n" + _DOC_OUTPUT_RULES
-                    + "\n\n请直接输出完整 Markdown 文档。"
-                )
+                prompt += accept_block
                 if not prompt.strip():
-                    raise RuntimeError(
-                        f"子阶段 `{label}` 的提示词为空：请在 config/sdlc.yaml 的 "
+                    # 提示词为空属配置级错误：不能被当成「该子阶段未完成」静默继续，
+                    # 否则并发时会低调产出一份缺章草稿，问题被掩盖。
+                    raise PhaseFatalError(
+                        f"子阶段 `{label}` 的提示词为空：请在阶段定义的 "
                         f"phases[{role}].prompt 或「阶段定制」中补充后再以执行器模式运行。"
                     )
-                # 子阶段分隔：以干净的章节标题写入草稿（不暴露内部角色名 /「子阶段：」框架标记）
-                yield f"\n## {label}\n"
-                phase_text = ""
                 # C3: 每个子阶段分配独立 scratch 目录（带 stage/role/codebase 维度，
-                # 可追溯到具体阶段·子阶段），避免不同子阶段交叉污染工作区。
+                # 可追溯到具体阶段·子阶段），并行执行时互不交叉污染工作区。
                 scratch = _phase_scratch_dir(stage.get("id"), role, codebase_id)
+                text = ""
                 try:
                     async for chunk in self._run_shell_stream(
                             shell_cli, scratch, prompt, [], cli_provider, cli_model,
@@ -309,26 +360,26 @@ class RunnersShellMixin:
                             codebase_id=codebase_id):
                         if isinstance(chunk, dict):
                             # thought/notice 等事件：仅前端展示，不计入本子阶段正文
-                            yield chunk
+                            emit(chunk)
                         else:
-                            phase_text += chunk
-                            yield chunk
+                            text += chunk
+                            emit(chunk)
                 finally:
                     try:
                         shutil.rmtree(scratch)
                     except Exception:
                         pass
-                # 作为后置子阶段上下文时把待确认 / 已确认章节转为「已确认决策」块，
-                # 避免下游重复确认，同时保留用户填入的确认结论（不影响已 yield 进草稿的原文）
-                phase_outputs[role] = self.strip_pending_section(phase_text)
-                n = len(phase_text.strip())
-                if n < 30:
-                    # 仅前端展示（notice），不计入草稿正文（run_stage shell 分支只累积 str，这里改 dict 即不进草稿）
-                    yield {"type": "notice", "text":
-                           f"\n⚠️ 子阶段 `{label}` 产出偏薄（{n} 字），视为未完成，请重点审阅并可重跑该子阶段。\n"}
-                else:
-                    yield {"type": "notice", "text": f"\n✅ 子阶段 `{label}` 完成（{n} 字）\n"}
-            yield {"type": "notice", "text": f"\n✅ 阶段 `{stage['id']}` 全部子阶段完成。\n"}
+                return text
+
+            # 依赖图调度：默认串行（与改造前一致），声明 needs: [] 的子阶段才会并发。
+            # 正文按声明顺序落稿（执行器路径用裸字符串，故 header 也给字符串），
+            # 过程事件即时交错，由 run_phase_graph 保证。
+            async for ev in run_phase_graph(
+                    stage, phases, execute,
+                    # 喂给下游子阶段的上下文用「已确认决策」块，避免重复确认
+                    postprocess=self.strip_pending_section,
+                    header_format=lambda label: f"\n## {label}\n"):
+                yield ev
         else:
             # ---- doc 类阶段（research/plan）执行器：顶层 prompt 单次执行，仅捕获文本 ----
             prompt_tpl, prompt_src = await self._prompt_tpl(stage, "main", requirement_id)
@@ -339,23 +390,40 @@ class RunnersShellMixin:
                    f"\n📝 提示词生效来源：{self._prompt_source_label(prompt_src)}"
                    "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
                    + self._prompt_health_notice(stage, "main")}
+            ledger_text = await self.render_interaction_ledger(
+                requirement_id, codebase_id=codebase_id,
+                stage_id=stage.get("id") or "")
+            realized_text = await self._realized_implementation(
+                requirement_id, codebase_id=codebase_id)
+            guidance_text = await self._multi_codebase_guidance(
+                requirement_id, filter_ids=[codebase_id] if codebase_id else None)
             stage_prompt = self._render(
                 prompt_tpl,
                 requirement_content=requirement_content,
                 codebase=codebase, inputs=inputs,
                 code_changes=code_changes,
                 # 执行器 doc 阶段（research/plan 等）同样注入台账投影
-                interaction_ledger=await self.render_interaction_ledger(
-                    requirement_id, codebase_id=codebase_id,
-                    stage_id=stage.get("id") or ""),
+                interaction_ledger=ledger_text,
                 # research 引用 {realized}、research/plan 引用 {multi_codebase_guidance}：
                 # 此前该分支均未传，占位符会原样漏进交付文档（_render 保留未知占位符原文）。
-                realized=await self._realized_implementation(
-                    requirement_id, codebase_id=codebase_id),
-                multi_codebase_guidance=await self._multi_codebase_guidance(
-                    requirement_id, filter_ids=[codebase_id] if codebase_id else None),
+                realized=realized_text,
+                multi_codebase_guidance=guidance_text,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
+            # 执行器 doc 阶段同样注入关联技能方法论与可用技能清单（与 build / multi_doc 路径一致：
+            # research/plan 在提示词中「披露」关联技能，模型才能按需调用其方法论；此前仅自研 / build /
+            # multi_doc 注入，执行器 doc 分支遗漏，导致该阶段即使关联了 skill 也拿不到方法论正文）。
+            # doc 阶段不改码、无 .claude/skills 工作区，故只把方法论正文内联进提示词。
+            skills_ctx = await self._stage_skills_context(stage, requirement_id)
+            if skills_ctx:
+                stage_prompt += "\n\n" + skills_ctx
+            skill_names = await self._effective_skills(stage, requirement_id)
+            if skill_names:
+                stage_prompt += (
+                    "\n\n本阶段已关联技能（方法论正文见上方内联内容）："
+                    + "、".join(skill_names)
+                    + "。请在执行调研时按需调用其方法论。"
+                )
             # 执行器 doc 阶段同样强制「只输出交付物、禁过程独白」（与自研 _run_doc 一致），
             # 此前该分支漏加，导致 research/plan 在执行器模式下仍可能把中间产物写进交付文档。
             # 注入「本阶段历史已确认」与「上游阶段已确认决策」：重跑 / 下游阶段直接采用、不重复确认。
@@ -369,6 +437,15 @@ class RunnersShellMixin:
             # F1 闭环：修复性重跑时注入上一轮未达标项 + 上一轮产出（CLI 在既有稿上修订）
             if fix_feedback:
                 stage_prompt += "\n\n" + fix_feedback
+            # 可观测性：提示词体量分段。超窗预检只报总数，看不出是哪一块撑爆的，
+            # 故把模板 / 需求 / 多库指引 / 台账 / 已实现 / 技能逐项记进日志，便于定位压缩点。
+            logger.info(
+                "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
+                "多库指引 %d / 台账 %d / 已实现 %d / 技能 %d / 输出规范 %d",
+                stage["id"], len(stage_prompt), estimate_tokens(stage_prompt),
+                len(prompt_tpl), len(requirement_content or ""),
+                len(guidance_text), len(ledger_text), len(realized_text),
+                len(skills_ctx), len(_DOC_OUTPUT_RULES))
             if not stage_prompt.strip():
                 # 快速失败：空 prompt 传给 claude -p 只会得到
                 # "Input must be provided either through stdin or as a prompt argument"，
@@ -398,19 +475,25 @@ class RunnersShellMixin:
     def _normalize_cli_model(cli: str, model: str) -> str:
         """归一化传给执行器 CLI 的 --model 参数。
 
-        CLI 对模型名的客户端校验策略：
-        - claude：客户端白名单校验，只认 opus/sonnet/haiku 档位别名或 claude-* 全名。
-          LiteLLM 别名（如 vllm 运行时的 "chat"）会被 unrecognized_model 拦截，
-          请求根本不会发到代理——因此 --model 只传档位别名，实际请求名由已注入的
+        CLI 对模型名的客户端校验策略完全不同，按描述符的 `model_style` 分派：
+
+        - `claude-tier`（claude）：客户端白名单校验，只认 opus/sonnet/haiku 档位别名或
+          claude-* 全名。LiteLLM 别名（如 vllm 运行时的 "chat"）会被 unrecognized_model
+          拦截，请求根本不会发到代理——因此 --model 只传档位别名，实际请求名由已注入的
           ANTHROPIC_DEFAULT_SONNET_MODEL（= LiteLLM 别名）在发请求时映射。
-        - 自研执行器（execution_mode=self）不经此函数：模型别名直接作为请求体
-          model 字段发给 LiteLLM，天然无此问题。
+        - `raw`（workbuddy / qoder / trae / dsh）：没有客户端白名单，模型 ID 原样传。
+          空字符串表示「用 CLI 自身的默认模型」，此时不追加 --model。
         """
+        if not is_known_cli(cli):
+            # 未登记的执行器：不做任何模型名改写（保持改造前「原样透传」的行为，
+            # 也不在这里拦截——拦截交给 _build_cli_command，避免两处报错口径不一）
+            return model or ""
+        ex = get_executor(cli)
+        if ex.model_style != "claude-tier":
+            return (model or "").strip()
         if not model:
             raise RuntimeError("执行器 CLI 的模型名为空，无法启动。")
-        if cli == "claude" and not (
-            model.startswith("claude-") or model in ("opus", "sonnet", "haiku")
-        ):
+        if not (model.startswith("claude-") or model in ("opus", "sonnet", "haiku")):
             logger.warning(
                 f"执行器模型别名 `{model}` 不是 Claude Code 认识的档位名，"
                 "已降级为 --model sonnet（实际请求名由 ANTHROPIC_DEFAULT_SONNET_MODEL 映射）"
@@ -418,33 +501,56 @@ class RunnersShellMixin:
             return "sonnet"
         return model
 
-    def _build_cli_command(self, cli: str, prompt: str, model: str, allowed_tools) -> List[str]:
-        """构造执行器 CLI 的启动命令。
+    def _build_cli_command(self, cli: str, prompt: str, model: str, allowed_tools,
+                           edit_files: bool = False,
+                           final_file: str = None) -> List[str]:
+        """构造执行器 CLI 的启动命令（差异全部由执行器描述符表达）。
 
-        - claude：`-p <prompt> --output-format stream-json --verbose --model <m>` + 允许的 tools；
-          stream-json 逐事件输出，便于解析 assistant 文本与 tool_use。
+        各 CLI 的非交互形态并不统一：claude / qoder / workbuddy 用 `-p PROMPT`，
+        trae 是独立子命令 `exec` 且提示词为位置参数，dsh 是 `--profile headless PROMPT`。
+        把提示词放错位置会被 CLI 当成交互式启动、卡住不返回——这是适配层存在的首要原因。
         """
+        if not is_known_cli(cli):
+            raise RuntimeError(f"不支持的执行器 CLI：{cli}（仅支持 {SHELL_CLIS}）")
+        ex = get_executor(cli)
+        exe = ex.command_name()
         model = self._normalize_cli_model(cli, model)
-        if cli == "claude":
-            cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--model", model]
-            for t in (allowed_tools or []):
-                cmd.extend(["--allowedTools", t])
-            return cmd
-        raise RuntimeError(f"不支持的执行器 CLI：{cli}（仅支持 {SHELL_CLIS}）")
+        argv = ex.build_argv(exe, prompt, model=model or None,
+                             allowed_tools=allowed_tools, edit_files=edit_files,
+                             final_file=final_file)
+        extra = ex.configured_extra_args()
+        if extra:
+            # config/executors.yaml 的追加参数：位置参数型执行器必须插在提示词之前，
+            # 否则提示词会被当成追加参数的取值。
+            if ex.prompt_style == "positional":
+                idx = len(argv) - 1
+            elif "--model" in argv:
+                idx = argv.index("--model")
+            else:
+                idx = len(argv)
+            argv[idx:idx] = list(extra)
+        return argv
 
     async def _run_shell_stream(self, cli: str, cwd, dev_doc, allowed_tools, cli_provider,
                                 override_model=None, edit_files: bool = False,
                                 requirement_id: str = None, stage: str = None,
                                 codebase_id: str = None):
-        """经 LiteLLM 代理启动外部 CLI（claude）执行本阶段。
+        """启动外部 CLI 执行器执行本阶段。
 
-        把 claude_cli 供应商的 base_url / api_key / model 注入为对应的 *_BASE_URL / *_API_KEY
-        环境变量，使 CLI 把请求发到 LiteLLM 代理（而非官方云）；模型名映射、协议翻译
-        由 LiteLLM 服务端完成——所有 LLM 调用统一走 LiteLLM。"""
-        if cli not in SHELL_CLIS:
-            cli = "claude"
+        按执行器描述符决定「怎么起、怎么注环境、怎么取正文」：
+
+        - `env_kind=anthropic`（claude）：把 claude_cli 供应商的 base_url / api_key / model
+          注入为 ANTHROPIC_*，请求发到 LiteLLM 代理，模型名映射与协议翻译由代理完成；
+        - `env_kind=native`（workbuddy / qoder / trae / dsh）：只继承白名单环境，
+          鉴权与模型由 CLI 自身配置，forge 不介入（不注入、不覆盖）；
+        - `output_mode`：`stream-json` 逐行解析事件 / `text` 直接累积 stdout /
+          `last-message-file` 结束后从落盘文件取最终正文（stdout 仅作过程展示）。
+        """
+        ex = get_executor(cli)
+        cli = ex.id
+        cli_provider = cli_provider or {}
         if not (dev_doc or "").strip():
-            # 空 prompt 传给 claude -p 只会得到
+            # 空 prompt 传给 `-p` 只会得到
             # "Input must be provided either through stdin or as a prompt argument
             #  when using --print" 这类对用户毫无指引的报错；在启动 CLI 前快速失败。
             raise RuntimeError(
@@ -453,29 +559,97 @@ class RunnersShellMixin:
                 "或在「阶段定制」中补充。"
             )
         base = (cli_provider.get("base_url") or "").rstrip("/")
-        model = override_model or cli_provider.get("default_model") or ""
-        small = cli_provider.get("small_fast_model") or model
+        if ex.requires_proxy:
+            model = override_model or cli_provider.get("default_model") or ""
+            small = cli_provider.get("small_fast_model") or model
+        else:
+            # native 执行器：模型只认它自己的配置。forge 里的模型名是 LiteLLM 别名
+            # （chat / qwen3:14b），传给自带账号体系的 CLI 会被当「不存在的模型」拒绝；
+            # 留空则用 CLI 默认模型，是最不容易出错的默认行为。
+            model = ex.default_model
+            small = model
         api_key = cli_provider.get("api_key") or "local"
-        if not model:
-            raise RuntimeError("claude_cli 后端未配置 default_model，无法启动执行器 CLI。")
-        if not base:
-            raise RuntimeError("claude_cli 后端未配置代理地址（LiteLLM 代理地址）。")
+        # native 执行器不要求代理后端：模型留空即「用 CLI 自身默认模型」，不传 --model。
+        if ex.requires_proxy:
+            if not model:
+                raise RuntimeError("claude_cli 后端未配置 default_model，无法启动执行器 CLI。")
+            if not base:
+                raise RuntimeError("claude_cli 后端未配置代理地址（LiteLLM 代理地址）。")
 
-        # B2: 子进程环境仅继承白名单（CLI_ALLOWED_ENV）+ 下方显式注入的 ANTHROPIC_* 变量，
+        # 上下文预算预检（执行器路径此前完全缺失，是 research「跑完却答非所问」的根因）：
+        # 自研路径有 provider.context_limit 拦截（见 llm_client），执行器路径只检查 prompt
+        # 非空、对体量毫无概念。CLI 会把「工具 schema + system + 整个提示词」一次性送进
+        # 模型，超出 Ollama num_ctx 后服务端静默截断——任务描述位于消息末尾，首当其冲被整段
+        # 丢弃，模型只看到 system，于是复述工具清单、反问用户要做什么；这段反问还会被当作
+        # result 正文落库、污染草稿。故在启动子进程前按预算快速失败，并给出可操作建议。
+        # 未配置 context_limit 的后端（云厂商窗口大 / native CLI 未知窗口）不启用该预检。
+        ctx_limit = cli_provider.get("context_limit")
+        max_output = int(cli_provider.get("max_output_tokens")
+                         or DEFAULT_CLI_MAX_OUTPUT_TOKENS)
+        overhead = ex.fixed_overhead_tokens
+        est_prompt = estimate_tokens(dev_doc)
+        est_total = overhead + est_prompt + max_output
+        if ctx_limit:
+            if est_total > int(ctx_limit):
+                raise RuntimeError(
+                    f"执行器上下文预算超限，已阻止运行（避免截断后跑偏 + 长时间挂起）。\n"
+                    f"   预算 ≈ {est_total:,} tokens = CLI 固有开销 "
+                    f"{overhead:,}（工具 schema + system）"
+                    f" + 本阶段提示词 {est_prompt:,} + 输出上限 {max_output:,}，"
+                    f"超过 {cli_provider.get('label', '执行器后端')} 的窗口 {int(ctx_limit):,}。\n"
+                    f"   可选处理：\n"
+                    f"   ① 该阶段改用「自研」执行模式——纯文档阶段用不到 CLI 的工具能力，"
+                    f"自研路径没有那 {overhead // 1000} 千 tokens 的固定开销，且同样有超限预检；\n"
+                    f"   ② 换用大上下文的云 / 网关模型，或在 providers.yaml 的 claude_litellm "
+                    f"上调大 context_limit；\n"
+                    f"   ③ 精简本阶段提示词、减少关联技能（当前提示词已占 {est_prompt:,} tokens）；\n"
+                    f"   ④ 如确需强行尝试，可调小 claude_litellm.max_output_tokens "
+                    f"腾出空间（产出会被压短，质量无保证）。"
+                )
+
+        # B2: 子进程环境仅继承白名单（CLI_ALLOWED_ENV）+ 按执行器类型注入的变量，
         # 不再全量透传父进程环境——避免密钥 / 内部 host / 外部代理配置泄漏给 CLI 子进程。
-        env = _build_cli_env(cli, base, model, small, api_key)
+        norm_model = self._normalize_cli_model(cli, model)
+        env = _build_cli_env(cli, base, model, small, api_key, norm_model, max_output)
 
         full = ""
         # F7 取消钩子：子进程 key（执行器路径登记用）；先置 None，避免极端路径下 finally 引用未定义。
         _exec_key = None
         # F4 观测性：执行器对模型名的处理对上层不可见（claude 因客户端仅认档位名，
         # 被迫降级为 sonnet 再靠 ANTHROPIC_DEFAULT_SONNET_MODEL 映射回别名），实际请求的
-        # LiteLLM 别名只能翻代理日志反推。这里显式输出「UI 选择 → 实际请求别名」，
-        # 让运行面板可见，消除歧义。
-        yield {"type": "notice", "text":
-               f"\n🤖 执行器 {cli} 模型：UI 选择 `{override_model or cli_provider.get('default_model')}`"
-               f" → 实际请求 LiteLLM 别名 `{model}`（经本地代理 127.0.0.1:4000 统一路由）\n"}
-        cmd = self._build_cli_command(cli, dev_doc, model, allowed_tools)
+        # LiteLLM 别名只能翻代理日志反推。这里显式输出「UI 选择 → 实际请求」，消除歧义。
+        if ex.requires_proxy:
+            yield {"type": "notice", "text":
+                   f"\n🤖 执行器 {cli} 模型：UI 选择 `{override_model or cli_provider.get('default_model')}`"
+                   f" → 实际请求 LiteLLM 别名 `{model}`（经本地代理 {base or 'LiteLLM 代理'} 统一路由）\n"
+                   f"📐 上下文预算：CLI 固有 {overhead:,} + 提示词 {est_prompt:,}"
+                   f" + 输出上限 {max_output:,} ≈ {est_total:,} tokens"
+                   + (f"（窗口 {int(ctx_limit):,}）\n" if ctx_limit
+                      else "（未配置窗口上限，不做拦截）\n")}
+        else:
+            yield {"type": "notice", "text":
+                   f"\n🤖 执行器 {ex.label}：模型 `{model or '（CLI 自身默认）'}`，"
+                   f"鉴权与模型路由由 CLI 自身配置（不经 LiteLLM 代理）\n"
+                   f"📐 提示词体量 ≈ {est_prompt:,} tokens"
+                   f"{'（未配置窗口上限，不做拦截）' if not ctx_limit else f'，窗口 {int(ctx_limit):,}'}\n"}
+
+        # 未安装快速失败：与其让 create_subprocess_exec 抛裸 FileNotFoundError
+        # （用户只看到 "No such file or directory: 'qoder'"），不如在此给出安装与配置路径。
+        if not ex.is_installed():
+            raise RuntimeError(
+                f"未找到执行器 {ex.label}（尝试过：{' / '.join(ex.bins)}）。\n"
+                f"   安装：{ex.install_hint}\n"
+                f"   若已装在非 PATH 位置：设置环境变量 {ex.env_bin_var()}，"
+                f"或在 config/executors.yaml 写 overrides.{ex.id}.bin"
+            )
+        # last-message-file 型执行器（trae）需要把「智能体最后一条消息」落盘再读，
+        # 因为它的 stdout 是过程流、事件格式也未公开承诺稳定。
+        final_file = None
+        if ex.output_mode == "last-message-file":
+            fd, final_file = tempfile.mkstemp(prefix="forge_cli_final_", suffix=".md")
+            os.close(fd)
+        cmd = self._build_cli_command(cli, dev_doc, model, allowed_tools,
+                                      edit_files=edit_files, final_file=final_file)
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, cwd=cwd, env=env,
@@ -528,10 +702,23 @@ class RunnersShellMixin:
                 doc_mode = not edit_files
                 final_result = ""      # 最终 result 事件正文（文档类阶段草稿来源）
                 streamed_text = ""     # 兜底：若未产生 result 事件，用中间轮 text 拼接为正文
+                n_result_events = 0    # D1: 诊断——统计捕获到的 result 事件数（判解析是否命中）
+                first_chunk_ts = None  # D1: 首包时间，判 claude 是否真的在产出
                 while True:
-                    chunk = await proc.stdout.read(65536)
+                    try:
+                        chunk = await proc.stdout.read(65536)
+                    except asyncio.CancelledError:
+                        # D1: 前端断流会取消本 generator；记录以免误判为「跑完了但没产出」
+                        logger.warning(
+                            f"[{cli}] 流式读取被取消（疑似前端 SSE 断流）："
+                            f"final_result长度={len(final_result)} streamed_text长度={len(streamed_text)} "
+                            f"result事件数={n_result_events}")
+                        raise
                     if not chunk:
                         break
+                    if first_chunk_ts is None:
+                        first_chunk_ts = time.monotonic()
+                        logger.info(f"[{cli}] 收到首包 stdout（doc_mode={doc_mode}），开始解析流")
                     buf += chunk
                     *lines, buf = buf.split(b"\n")
                     for raw in lines:
@@ -551,6 +738,7 @@ class RunnersShellMixin:
                                 # 纯字符串 = 草稿正文：doc_mode 下仅 result 文本，build 下含工具/完成标记
                                 if doc_mode:
                                     final_result = ev
+                                    n_result_events += 1
                                 else:
                                     full += ev
                                 yield ev
@@ -560,6 +748,15 @@ class RunnersShellMixin:
                                     # doc_mode 兜底：无 result 事件时用中间轮 assistant 文本拼接正文
                                     streamed_text += ev["text"]
                                 yield ev
+                # D1: 流入诊断：确认 result 事件是否真的被解析到（Claude 2.x stream-json 格式兼容）
+                logger.info(
+                    f"[{cli}] 流读取结束 doc_mode={doc_mode} result事件数={n_result_events} "
+                    f"final_result长度={len(final_result)} streamed_text长度={len(streamed_text)}")
+                if doc_mode and not final_result and not streamed_text:
+                    logger.warning(
+                        f"[{cli}] doc_mode 未捕获任何正文（final_result 与 streamed_text 均为空），"
+                        f"草稿将为空——疑似 Claude stream-json 解析未命中 result 事件，"
+                        f"请检查 Claude Code 版本与 _parse_claude_stream_event 兼容性")
                 # 文档类阶段：正文仅用最终 result（丢弃 agentic 中间轮 text，避免执行过程污染文档）；
                 # 若未产生 result 事件，则兜底用中间轮 text 拼接（退化路径，保证仍产出草稿）。
                 if doc_mode:
@@ -567,8 +764,109 @@ class RunnersShellMixin:
                 await proc.wait()
                 if proc.returncode != 0:
                     err = (await proc.stderr.read()).decode("utf-8", errors="replace")
+                    # D1: 同时写进 forge.log，断流时也能看到 claude 的真实报错
                     if err.strip():
+                        logger.warning(f"[{cli}] 子进程退出码={proc.returncode}，stderr:\n{err[:800]}")
                         yield f"\n⚠️ Claude Code 警告:\n```\n{err[:500]}\n```\n"
+            else:
+                # 非 claude 执行器：按描述符的 output_mode 取正文。
+                # 各家 CLI 的 stream-json 事件形状不同（workbuddy 用 type:"message" +
+                # content[].output_text，qoder 未承诺逐字兼容），统一交给 cli_parsers
+                # 归一化；认不出的行只作过程提示，绝不当作正文（正文宁缺勿脏）。
+                doc_mode = not edit_files
+                clean_text_mode = ex.output_mode == "text"
+                final_result = ""
+                streamed_text = ""
+                buf = b""
+                while True:
+                    try:
+                        chunk = await proc.stdout.read(65536)
+                    except asyncio.CancelledError:
+                        logger.warning(f"[{cli}] 流式读取被取消（疑似前端 SSE 断流）")
+                        raise
+                    if not chunk:
+                        break
+                    buf += chunk
+                    *lines, buf = buf.split(b"\n")
+                    for raw in lines:
+                        line = raw.decode("utf-8", errors="replace").rstrip()
+                        if not line.strip():
+                            continue
+                        if clean_text_mode:
+                            # 纯文本执行器（dsh headless）：stdout 即最终响应，逐行进正文
+                            full += line + "\n"
+                            yield line + "\n"
+                            continue
+                        if ex.output_mode == "last-message-file":
+                            # 最终正文从落盘文件取；stdout 只是过程日志 → 仅前端可见
+                            yield {"type": "thought", "text": line, "src": "cli_stdout"}
+                            continue
+                        p_ev = try_parse_json_line(line)
+                        if p_ev is None:
+                            yield _bad_line_event(line)
+                            continue
+                        for ev in parse_stream_event(p_ev, doc_mode):
+                            if isinstance(ev, str):
+                                if doc_mode:
+                                    final_result = ev
+                                else:
+                                    full += ev
+                                yield ev
+                            else:
+                                if (ev.get("type") == "thought"
+                                        and ev.get("src") == "assistant_text" and doc_mode):
+                                    streamed_text += ev["text"]
+                                yield ev
+                # 行缓冲区残留（最后一行没有换行符）
+                tail = buf.decode("utf-8", errors="replace").strip()
+                if tail:
+                    if clean_text_mode:
+                        full += tail
+                        yield tail
+                    elif ex.output_mode != "last-message-file":
+                        p_tail = try_parse_json_line(tail)
+                        if p_tail is not None:
+                            for ev in parse_stream_event(p_tail, doc_mode):
+                                if isinstance(ev, str):
+                                    if doc_mode:
+                                        final_result = ev
+                                    else:
+                                        full += ev
+                                    yield ev
+                                else:
+                                    if (ev.get("type") == "thought"
+                                            and ev.get("src") == "assistant_text" and doc_mode):
+                                        streamed_text += ev["text"]
+                                    yield ev
+                await proc.wait()
+                if ex.output_mode == "last-message-file":
+                    file_text = extract_final_text(final_file or "")
+                    if file_text:
+                        # CLI 未落文件时退回 stdout 兜底拼接（部分版本参数可能不生效）
+                        full = file_text
+                        yield file_text
+                    else:
+                        logger.warning(
+                            f"[{cli}] 未读到 --output-last-message 落盘内容（{final_file}），"
+                            f"stdout 长度={len(full)}")
+                elif doc_mode and not clean_text_mode:
+                    # 纯文本执行器（dsh）的正文已逐行累加进 full，不能再按「result 事件」
+                    # 的口径覆盖成空——那会让 _last_build_result 丢失（构建变更检测依赖它）。
+                    full = final_result or streamed_text
+                    if not full:
+                        logger.warning(
+                            f"[{cli}] doc_mode 未捕获任何正文（result 与 assistant 文本均为空）——"
+                            f"疑似事件格式未命中，请核对 {ex.label} 的输出格式")
+                if proc.returncode != 0:
+                    err = (await proc.stderr.read()).decode("utf-8", errors="replace")
+                    if err.strip():
+                        logger.warning(f"[{cli}] 子进程退出码={proc.returncode}，stderr:\n{err[:800]}")
+                        yield f"\n⚠️ {ex.label} 警告:\n```\n{err[:500]}\n```\n"
+                        # 典型故障：CLI 装好了但没登录 / token 过期。headless 模式无法交互，
+                        # 必须显式提示，否则用户只会看到「跑完但没产出」。
+                        if any(k in err.lower() for k in ("login", "sign in", "auth", "token", "unauthorized", "401")):
+                            yield (f"\n> 💡 {ex.label} 疑似未登录或凭证过期：请先在终端执行 "
+                                   f"`{ex.bins[0]}` 完成登录（headless 模式无法弹出登录界面）。\n")
             # F7 取消钩子收尾：若子进程是用户「停止」终止的，抛 ExecutorCancelled，
             # 由 stage_run_manager._run 捕获并标记阶段为 error（提示已取消，可重跑）。
             if _exec_key and _EXEC_CANCEL.get(_exec_key):
@@ -576,9 +874,10 @@ class RunnersShellMixin:
                     f"执行器 {cli} 已被用户取消（子进程已终止）。可重新运行本阶段。")
         except FileNotFoundError:
             hint = (
-                "未找到 `claude` 命令（需安装 Claude Code CLI）。\n"
-                "安装：curl -fsSL https://claude.ai/install.sh | bash\n"
-                "并确保 claude 在 PATH 中；执行器路径依赖它经 LiteLLM 代理直连本地模型。"
+                f"未找到执行器 {ex.label}（尝试过：{' / '.join(ex.bins)}）。\n"
+                f"安装：{ex.install_hint}\n"
+                f"若已装在非 PATH 位置：设置环境变量 {ex.env_bin_var()}，"
+                f"或在 config/executors.yaml 写 overrides.{ex.id}.bin"
             )
             raise RuntimeError(hint)
         except Exception as e:
@@ -588,6 +887,11 @@ class RunnersShellMixin:
             raise RuntimeError(f"{cli} 执行异常: {e}")
         finally:
             _wd.cancel()
+            if final_file:
+                try:
+                    os.unlink(final_file)
+                except OSError:
+                    pass
             # F7 取消钩子收尾：无论正常 / 异常 / 取消，都从注册表摘除本阶段子进程，避免残留句柄。
             if _exec_key:
                 _EXEC_PROCS.pop(_exec_key, None)

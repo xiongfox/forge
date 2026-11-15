@@ -101,6 +101,31 @@ class RequirementsRepoMixin:
             raise ValueError(f"需求 {requirement_id} 不存在或更新失败")
         return rec
 
+    async def remove_collaborator_everywhere(self, user_id: str) -> int:
+        """账号删除后，清理所有需求中残留的该用户协作人 id。
+
+        旧实现只删 users / sessions，需求里的 collaborators 会留下悬空 id：侧栏照常
+        把它显示成协作者，但协作人多选框没有对应按钮，用户既看不见也删不掉。
+        兼容「裸 id」与「users:<id>」两种写法，返回被修正的需求条数。
+        """
+        uid = str(user_id)
+        if not uid.startswith("users:"):
+            uid = f"users:{uid}"
+        res = await self._q("SELECT id, collaborators FROM requirements")
+        cleaned = 0
+        for rec in parse_records(res):
+            rid = rec.get("id")
+            if not rid:
+                continue
+            cur = [str(c) for c in (rec.get("collaborators") or [])]
+            nxt = [c for c in cur if c != uid and f"users:{c}" != uid]
+            if len(nxt) == len(cur):
+                continue
+            await self._q("UPDATE $rid SET collaborators = $next",
+                          {"rid": self._rid_obj(norm_mid(str(rid))), "next": nxt})
+            cleaned += 1
+        return cleaned
+
     async def delete_requirement(self, requirement_id: str) -> bool:
         """删除需求实体（不含阶段状态 / 代码库绑定等关联数据，由调用方按需清理）。
 

@@ -38,16 +38,96 @@ const OVERALL_META: Record<
   unknown: { label: "未知", badge: "text-muted-foreground bg-muted ring-border", icon: AlertTriangle },
 };
 
+// 后端 JSON 解析失败时，会把原始模型输出（往往是合法 JSON）塞进 narrative 兜底。
+// 这里做一次前端自救：尝试把 narrative 解析为结构化反思，让历史 / 兜底数据也能正常展示，
+// 而不是把原始 JSON 直接甩给用户。模型有时把 met 写成字符串 "true"/"false"，需统一归布尔。
+type RecoveredReflection = Pick<
+  StageReflection,
+  "overall" | "summary" | "items" | "suggestions" | "checked" | "unmet"
+>;
+
+const VALID_OVERALL = new Set(["pass", "partial", "fail", "unknown"]);
+const VALID_SOURCES = new Set(["met", "section_contract", "interaction_gate", "objective", "llm"]);
+
+function coerceMet(raw: unknown): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (typeof raw === "string") {
+    const v = raw.trim().toLowerCase();
+    return v === "true" || v === "1" || v === "yes" || v === "y";
+  }
+  return !!raw;
+}
+
+function recoverFromNarrative(reflection: StageReflection): RecoveredReflection | null {
+  if (reflection.overall !== "unknown") return null;
+  const raw = reflection.narrative?.trim();
+  if (!raw) return null;
+  let data: any;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+
+  const items = Array.isArray(data.items)
+    ? data.items
+        .filter((it: any) => it && typeof it === "object")
+        .map((it: any) => {
+          const crit = String(it.criterion ?? "").trim();
+          if (!crit) return null;
+          const src = String(it.source ?? "").trim().toLowerCase();
+          return {
+            criterion: crit,
+            met: coerceMet(it.met),
+            comment: String(it.comment ?? "").trim(),
+            source: VALID_SOURCES.has(src)
+              ? (src as StageReflection["items"][number]["source"])
+              : undefined,
+          };
+        })
+        .filter((x: any) => x !== null)
+    : [];
+
+  const rawOverall = String(data.overall ?? "").trim().toLowerCase();
+  let overall: StageReflection["overall"];
+  if (VALID_OVERALL.has(rawOverall)) overall = rawOverall as StageReflection["overall"];
+  else if (items.length && items.every((i: { met: boolean }) => i.met)) overall = "pass";
+  else if (items.length && items.some((i: { met: boolean }) => i.met)) overall = "partial";
+  else if (items.length) overall = "fail";
+  else overall = "unknown";
+
+  const suggestions = Array.isArray(data.suggestions)
+    ? data.suggestions.map((s: any) => String(s ?? "").trim()).filter(Boolean)
+    : [];
+
+  return {
+    overall,
+    summary: String(data.summary ?? "").trim(),
+    items,
+    suggestions,
+    checked: items.length,
+    unmet: items.filter((i: { met: boolean }) => !i.met).length,
+  };
+}
+
 export function ReflectionPanel({
   reflection,
   objectiveChecks,
+  onEditModelPlan,
 }: {
   reflection: StageReflection;
   objectiveChecks?: ObjectiveCheck[];
+  /** 展开本阶段「模型方案」配置区并滚动定位（页脚「去修改 ↗」） */
+  onEditModelPlan?: () => void;
 }) {
-  const meta = OVERALL_META[reflection.overall] || OVERALL_META.unknown;
+  // 后端 parse 失败时 overall=unknown 且原始输出落在 narrative；前端自救解析一次，
+  // 用恢复出的结构化数据覆盖 overall/summary/items/suggestions，裁判 / 时间等仍取原 reflection。
+  const recovered = recoverFromNarrative(reflection);
+  const eff = recovered ? { ...reflection, ...recovered } : reflection;
+  const meta = OVERALL_META[eff.overall] || OVERALL_META.unknown;
   const Icon = meta.icon;
-  const items = reflection.items || [];
+  const items = eff.items || [];
   // 验收裁判身份（G5）：后端记录本次反思由谁判定、是否与生成模型同源。
   // 同模型自评（independent=false）时结论可能存在自评偏差，需显式提示，避免被当成终审判决。
   const rv = reflection.reviewer;
@@ -56,6 +136,15 @@ export function ReflectionPanel({
       ? `${rv.provider ?? "?"}/${rv.model ?? "?"}`
       : reflection.model;
   const reviewerIndependent = rv ? !!rv.independent : undefined;
+  // 验收方案用的执行器（与执行方案可不同）：shell=外部 CLI，self=自研内置调用。
+  // 显式展示，避免用户以为「验收一定跟着执行方式走」。
+  const reviewerExec =
+    rv?.execution_mode === "shell"
+      ? `${rv.shell_cli === "claude" || !rv.shell_cli ? "Claude CLI" : rv.shell_cli} 执行器`
+      : rv?.execution_mode === "self"
+        ? "自研"
+        : null;
+  const reviewerDegraded = rv?.degraded_to === "self";
 
   return (
     <div className="rounded-lg border border-border bg-card p-3 space-y-2.5">
@@ -76,8 +165,8 @@ export function ReflectionPanel({
         </span>
         {items.length > 0 && (
           <span className="text-[11.5px] text-muted-foreground">
-            满足 {items.length - reflection.unmet}/{items.length} 条验收标准
-            {reflection.unmet > 0 && `，${reflection.unmet} 条待完善`}
+            满足 {items.length - eff.unmet}/{items.length} 条验收标准
+            {eff.unmet > 0 && `，${eff.unmet} 条待完善`}
           </span>
         )}
       </div>
@@ -108,8 +197,8 @@ export function ReflectionPanel({
       )}
 
       {/* 一句话整体结论 */}
-      {reflection.summary && (
-        <p className="text-[12.5px] leading-relaxed text-muted-foreground">{reflection.summary}</p>
+      {eff.summary && (
+        <p className="text-[12.5px] leading-relaxed text-muted-foreground">{eff.summary}</p>
       )}
 
       {/* 逐条验收标准判定 */}
@@ -152,22 +241,22 @@ export function ReflectionPanel({
         </ul>
       )}
 
-      {/* JSON 解析失败时的原始反思文本兜底 */}
-      {reflection.narrative && (
+      {/* JSON 解析失败时的原始反思文本兜底：仅当 overall=unknown 且无法从 narrative 自救时才展示 */}
+      {reflection.overall === "unknown" && reflection.narrative && !recovered && (
         <pre className="whitespace-pre-wrap rounded-md bg-muted p-2 text-[12px] leading-relaxed text-muted-foreground border border-border">
           {reflection.narrative}
         </pre>
       )}
 
       {/* 改进建议 */}
-      {reflection.suggestions && reflection.suggestions.length > 0 && (
+      {eff.suggestions && eff.suggestions.length > 0 && (
         <div className="rounded-md bg-amber-50/60 p-2 ring-1 ring-amber-200/70">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-700">
             <Sparkles className="h-3.5 w-3.5" />
             改进建议
           </div>
           <ul className="mt-1 space-y-0.5">
-            {reflection.suggestions.map((s, i) => (
+            {eff.suggestions.map((s, i) => (
               <li key={i} className="text-[12px] leading-relaxed text-amber-800">· {s}</li>
             ))}
           </ul>
@@ -181,19 +270,47 @@ export function ReflectionPanel({
             <span className="inline-flex flex-wrap items-center gap-1">
               验收裁判
               <code className="rounded bg-muted px-1 py-px">{reviewerLabel}</code>
+              {reviewerExec && (
+                <span className="inline-flex items-center rounded px-1 py-0.5 text-[10px] text-foreground/70 bg-muted/70 ring-1 ring-border">
+                  {reviewerExec}
+                </span>
+              )}
+              {reviewerDegraded && (
+                <span
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-amber-700 bg-amber-50 ring-1 ring-amber-200"
+                  title="验收执行器启动失败（CLI 未安装 / 预算超限 / 代理不可达），已自动降级为自研同模型重跑；结论有效，但执行方式与配置不一致"
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  已降级自研
+                </span>
+              )}
               {reviewerIndependent === true && (
                 <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200">
                   <CheckCircle2 className="h-3 w-3" />
                   独立裁判
                 </span>
               )}
+              {/* 本轮事实：这个结论当时确实由同模型自评产生，改配置也不会追溯改写它。
+                  所以用中性徽标陈述事实，不做成可撤销的告警；要改的是「下一轮」，
+                  由旁边的「去修改 ↗」直达模型方案配置区。 */}
               {reviewerIndependent === false && (
-                <span
-                  title="裁判与生成共用同一模型，结论可能存在自评偏差；可在 config/sdlc.yaml 的 sdlc.reflection_reviewer 配置独立裁判模型"
-                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-amber-700 bg-amber-50 ring-1 ring-amber-200"
-                >
-                  <AlertTriangle className="h-3 w-3" />
-                  同模型自评
+                <span className="inline-flex flex-wrap items-center gap-1">
+                  <span
+                    title="本轮验收由与生成相同的模型判定，结论可能存在自评偏差；下方「模型方案」可调整下一轮的配置"
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground bg-muted ring-1 ring-border"
+                  >
+                    本轮为同模型自评
+                  </span>
+                  {onEditModelPlan && (
+                    <button
+                      type="button"
+                      onClick={onEditModelPlan}
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-info-text hover:bg-info-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
+                      title="展开本阶段的「模型方案」配置，调整下一轮的验收模型"
+                    >
+                      去修改 ↗
+                    </button>
+                  )}
                 </span>
               )}
             </span>

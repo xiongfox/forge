@@ -47,6 +47,33 @@ describe("pickCurrentStage", () => {
     expect(pickCurrentStage(stages)?.id).toBe("test");
   });
 
+  it("已确认但 stale（需重跑）不算完成：当前环节回落到它，而不是跳到下游", () => {
+    const stages = [
+      mkStage({ id: "research", order: 1, status: "confirmed" }),
+      mkStage({ id: "plan", order: 2, status: "confirmed", stale: true }),
+      mkStage({ id: "design", order: 3, status: "pending" }),
+    ];
+    expect(pickCurrentStage(stages)?.id).toBe("plan");
+  });
+
+  it("已驳回阶段同样不算完成", () => {
+    const stages = [
+      mkStage({ id: "research", order: 1, status: "confirmed" }),
+      mkStage({ id: "plan", order: 2, status: "rejected" }),
+      mkStage({ id: "design", order: 3, status: "pending" }),
+    ];
+    expect(pickCurrentStage(stages)?.id).toBe("plan");
+  });
+
+  it("全部 status=confirmed 但含 stale 时，落到第一个需重跑阶段而非最后阶段", () => {
+    const stages = [
+      mkStage({ id: "research", order: 1, status: "confirmed" }),
+      mkStage({ id: "plan", order: 2, status: "confirmed", stale: true }),
+      mkStage({ id: "test", order: 3, status: "confirmed" }),
+    ];
+    expect(pickCurrentStage(stages)?.id).toBe("plan");
+  });
+
   it("无阶段返回 null", () => {
     expect(pickCurrentStage([])).toBe(null);
   });

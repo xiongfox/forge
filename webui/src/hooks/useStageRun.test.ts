@@ -26,7 +26,7 @@ function makeDeps(overrides: Partial<StageRunDeps> = {}): StageRunDeps {
     model: "m",
     reviewScope: null,
     setReviewScope: vi.fn(),
-    setCodebaseOpen: vi.fn(),
+    openCodebaseSettings: vi.fn(),
     setLedgerOpen: vi.fn(),
     push: vi.fn(),
     connectStageRun: vi.fn().mockResolvedValue(undefined),
@@ -143,5 +143,42 @@ describe("useStageRun · 连接取消与去重（A6）", () => {
     const first = connect.mock.calls[0][0].clientId;
     expect(first).toBeTruthy();
     expect(connect.mock.calls[1][0].clientId).toBe(first);
+  });
+});
+
+// 回归：订阅续看曾因不传 cursor 而从 0 全量补发缓冲事件，正文/思考直接翻倍。
+describe("useStageRun · 续看进度与事件幂等", () => {
+  it("续看透传上次缓存的 cursor；启动运行重置为 0", async () => {
+    const connect = vi.fn(async (opts: any) => { opts.onCursor?.(9); });
+    const { result } = renderHook(() => useStageRun(makeDeps({ connectStageRun: connect })));
+
+    await act(async () => { await result.current.followStage("review", true); });
+    expect(connect.mock.calls[0][0].cursor).toBe(0);
+    expect(connect.mock.calls[0][0].subscribeOnly).toBe(true);
+
+    // 连接结束后重新续看：必须从缓存的 9 接着消费，而不是从 0 重放
+    await act(async () => { await result.current.followStage("review", true); });
+    expect(connect.mock.calls[1][0].cursor).toBe(9);
+
+    // 主动重新运行是新一轮会话，序号归零
+    await act(async () => { await result.current.followStage("review", false); });
+    expect(connect.mock.calls[2][0].cursor).toBe(0);
+  });
+
+  it("重复 seq 的补发事件只追加一次正文/思考", async () => {
+    const connect = vi.fn(async (opts: any) => {
+      const h = opts.handlers;
+      h.onChunk("A", 1);
+      h.onChunk("A", 1);     // 服务端边界补发
+      h.onThought("T", 2);
+      h.onThought("T", 2);
+      h.onChunk("B", 3);
+    });
+    const { result } = renderHook(() => useStageRun(makeDeps({ connectStageRun: connect })));
+
+    await act(async () => { await result.current.followStage("research", false); });
+
+    expect(result.current.streamText).toBe("AB");
+    expect(result.current.streamThought).toBe("T");
   });
 });

@@ -62,9 +62,12 @@ from .api.confirm import router as confirm_router
 from .api.review import router as review_router
 from .api.ledger import router as ledger_router
 from .api.providers import router as providers_router
+from .api.executors import router as executors_router
 from .api.litellm_config import router as litellm_config_router
 from .api.overrides import router as overrides_router
 from .api.users import router as users_router
+from .api.pipeline import router as pipeline_router
+from .api.stage_templates import router as stage_templates_router
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -113,8 +116,17 @@ async def lifespan(app: FastAPI):
             logger.warning(f"种子管理员失败（不影响启动）: {e}")
         # 幂等迁移：早期经「人工编辑草稿」首次落库的阶段状态缺 requirement_id / stage_id，
         # 按需求列举时查不到（stale 传导 / 系统进度会漏算），启动时按 record id 回填。
+        # 需求级自定义阶段：先全量预热实例缓存，既让同步的 get_stage(自定义id)
+        # 在任意运行 / 确认链路都能命中，也让下面的孤儿修复白名单覆盖自定义阶段
+        # （否则自定义阶段的历史状态会被判「阶段名非法」而永久跳过修复）。
         try:
-            await state.repair_orphan_states([s["id"] for s in orchestrator.stage_order])
+            n_custom = await orchestrator.refresh_custom_stages()
+            if n_custom:
+                logger.info(f"已加载 {n_custom} 个需求级自定义阶段定义")
+        except Exception as e:
+            logger.warning(f"预热自定义阶段缓存失败（不影响启动）: {e}")
+        try:
+            await state.repair_orphan_states(orchestrator.known_stage_ids())
         except Exception as e:
             logger.warning(f"修复孤儿阶段状态失败（不影响启动）: {e}")
         # 垃圾回收：需求删除后残留的阶段状态 / 代码库绑定 / 覆盖层等记录不会再被任何
@@ -267,9 +279,12 @@ app.include_router(confirm_router)
 app.include_router(review_router)
 app.include_router(ledger_router)
 app.include_router(providers_router)
+app.include_router(executors_router)
 app.include_router(litellm_config_router)
 app.include_router(overrides_router)
 app.include_router(users_router)
+app.include_router(pipeline_router)
+app.include_router(stage_templates_router)
 
 
 if __name__ == "__main__":

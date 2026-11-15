@@ -155,3 +155,51 @@ describe("useStages · 切需求守卫（A5）", () => {
     expect(apiMock.listCodebases).toHaveBeenCalledWith("r2");
   });
 });
+
+// 回归：旧实现在 try 之前先 setSelectedId，catch 只弹 Toast 不回滚 →
+// 「新需求 id + 旧需求 stages/content」会被拿去确认/运行；且无请求序号，快速连点会串数据。
+describe("useStages · 事务性切换与竞态作废", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMock.listCodebases.mockResolvedValue([]);
+  });
+
+  it("listCodebases 失败 → 零状态写入，不指向失败的需求", async () => {
+    apiMock.listCodebases.mockRejectedValueOnce(new Error("网络断开"));
+    const deps = makeDeps();
+    const { result } = renderHook(() => useStages(deps));
+
+    await act(async () => { await result.current.loadRequirement("r-broken"); });
+
+    expect(deps.setSelectedId).not.toHaveBeenCalled();
+    expect(deps.setCurrentCodebaseId).not.toHaveBeenCalled();
+    expect(deps.setCodebases).not.toHaveBeenCalled();
+    expect(deps.push).toHaveBeenCalledWith(expect.stringContaining("已保留当前需求"), "err");
+    expect(result.current.stages).toEqual([]);
+  });
+
+  it("快速连点两个需求：迟到的旧响应不得覆写已生效的新上下文", async () => {
+    let resolveFirst!: (v: unknown[]) => void;
+    const first = new Promise<unknown[]>((r) => { resolveFirst = r; });
+    apiMock.listCodebases
+      .mockImplementationOnce(() => first)
+      .mockResolvedValueOnce([{ id: "cb2" }]);
+    const deps = makeDeps();
+    const { result } = renderHook(() => useStages(deps));
+
+    let slow!: Promise<void>;
+    await act(async () => {
+      slow = result.current.loadRequirement("r-slow");
+      await result.current.loadRequirement("r-fast");
+    });
+
+    expect(deps.setSelectedId).toHaveBeenCalledTimes(1);
+    expect(deps.setSelectedId).toHaveBeenCalledWith("r-fast");
+
+    // 旧请求迟到：seq 已过期，必须直接作废
+    await act(async () => { resolveFirst([{ id: "cb1" }]); await slow; });
+    expect(deps.setSelectedId).toHaveBeenCalledTimes(1);
+    expect(deps.setSelectedId).toHaveBeenLastCalledWith("r-fast");
+    expect(deps.setCurrentCodebaseId).toHaveBeenLastCalledWith("cb2");
+  });
+});

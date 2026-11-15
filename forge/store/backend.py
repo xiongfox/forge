@@ -71,6 +71,15 @@ class StorageBackend(ABC):
         """删除某需求全部阶段产出文档（except_stage_ids 中的虚拟阶段除外），返回删除数。"""
         raise NotImplementedError
 
+    @abstractmethod
+    async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
+        """只删某需求下指定阶段的所有 (阶段, 系统) 状态记录，返回删除数。
+
+        用于删除自定义阶段时级联清理其遗留产出，避免 stage_states 成为永久孤儿
+        （停用时保留产出，删除定义则不再有可挂载的阶段）。
+        """
+        raise NotImplementedError
+
 
 class FileStorageBackend(StorageBackend):
     """本地 JSON 文件实现。
@@ -163,6 +172,21 @@ class FileStorageBackend(StorageBackend):
                 logger.warning(f"清空阶段产出文件失败（req={requirement_id}, stage={sid}）: {e}")
         return removed
 
+    async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
+        removed = 0
+        for (sid, cb), _rec in self._file_list(requirement_id).items():
+            if sid != stage_id:
+                continue
+            try:
+                p = self._file_path(requirement_id, sid, cb)
+                if p.exists():
+                    p.unlink()
+                    removed += 1
+            except Exception as e:
+                logger.warning(
+                    f"删除自定义阶段产出失败（req={requirement_id}, stage={sid}）: {e}")
+        return removed
+
 
 class SurrealStorageBackend(StorageBackend):
     """SurrealDB 实现（生产模式）。
@@ -248,4 +272,15 @@ class SurrealStorageBackend(StorageBackend):
         where_exc = (" AND " + " AND ".join(placeholders)) if placeholders else ""
         await self.forge_db._q(
             f"DELETE stage_states WHERE requirement_id = $mid{where_exc}", params)
+        return total
+
+    async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
+        await self.forge_db.ensure_schema()
+        states = await self.forge_db.list_stage_states(requirement_id)
+        total = sum(1 for (sid, _cb) in (states or {}) if sid == stage_id)
+        if total == 0:
+            return 0
+        await self.forge_db._q(
+            "DELETE stage_states WHERE requirement_id = $mid AND stage_id = $sid",
+            {"mid": norm_mid(requirement_id), "sid": stage_id})
         return total

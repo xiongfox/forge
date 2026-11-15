@@ -18,7 +18,7 @@ Research → Plan → Design → Build → Review → Test
 |---|---|
 | 六阶段确认门管道 | 每阶段 `draft → confirmed` 人工确认；下游只读已确认产出 |
 | stale 传导 | 上游重跑 / 编辑后，下游自动标记「上游已变更」，需重跑再确认 |
-| 多供应商 LLM | `config/providers.yaml`：lan_gateway / ollama / deepseek / qwen，OpenAI 兼容协议，环境变量插值密钥 |
+| 多供应商 LLM | `config/providers.yaml`：ollama / deepseek / qwen，OpenAI 兼容协议，环境变量插值密钥 |
 | 阶段提示词可维护 | 看板内联 + 顶栏全局入口；自定义提示词保存 SurrealDB，运行即生效 |
 | 多代码库绑定 | 需求可绑定多个代码库（git 地址 + 分支 + 可选本地路径）；Research / Plan 做现状分析，Build 对有本地路径的库直接改码 |
 | 三栏看板 UI | React + Vite：侧栏需求列表 ｜ 单环节聚焦主区 ｜ 右侧流程节点步骤条（点击联动） |
@@ -45,7 +45,8 @@ Research → Plan → Design → Build → Review → Test
 ```
 forge/                                  # 仓库根目录（项目名）
 ├── config/
-│   ├── sdlc.yaml            # 六阶段定义：角色/输入/产出/验收标准/默认提示词
+│   ├── sdlc.yaml            # 阶段目录 / 默认工作流 / 引擎策略（瘦配置，不内联提示词）
+│   ├── stage_content/       # 各阶段提示词正文（<id>.prompt.md / <id>.<role>.prompt.md）
 │   ├── providers.yaml       # LLM 供应商注册表（连接信息，密钥走环境变量插值）
 │   └── agents.yaml          # 角色 system_prompt 注册表
 ├── forge/                       # Python 包（后端）
@@ -55,7 +56,7 @@ forge/                                  # 仓库根目录（项目名）
 │   │                        #   review / ledger / providers / litellm_config /
 │   │                        #   overrides / users
 │   ├── stage_*.py           # 阶段产出/门禁/台账/反思（Mixin 组合进 StageOrchestrator）
-│   ├── stage_orchestrator.py # 六阶段编排器（确认门/上下文构造/Build 工作区）
+│   ├── stage_orchestrator.py # 工作流编排器（有效管道/确认门/上下文构造/Build 工作区）
 │   ├── stage_store.py       # ForgeDB + StageStateStore（SurrealDB 优先，本地文件兜底）
 │   ├── llm_client.py        # 多供应商 OpenAI 兼容流式调用
 │   └── litellm_config_builder.py # 由 providers.yaml 投影生成 LiteLLM 配置

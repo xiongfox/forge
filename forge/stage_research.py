@@ -53,7 +53,8 @@ class StageResearchMixin:
             p = Path(cb.get("local_path") or "")
             if not p.is_dir():
                 continue
-            _, feature_classes = self._walk_feature(p, tokens)
+            # 三元组：第三项是 all_sources（全仓源码路径），此处只用关键类
+            _, feature_classes, _ = self._walk_feature(p, tokens)
             if not feature_classes:
                 continue
             any_hit = True

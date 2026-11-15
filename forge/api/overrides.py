@@ -29,12 +29,14 @@ from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+    REVIEWER_OVERRIDE_KEYS,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..stage_ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
+from ..stage_constants import SHELL_CLIS
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +136,11 @@ class StageOverrideReq(BaseModel):
     model: Optional[str] = None
     execution_mode: Optional[str] = None  # self(自研) / shell(执行器)；null=恢复默认
     shell_cli: Optional[str] = None       # 执行器 CLI：claude；null=恢复默认
+    # ---- 验收方案（与执行方案解耦：谁判产出是否达标，可与谁写产出不同）----
+    reviewer_execution_mode: Optional[str] = None  # self / shell；""=清除覆盖
+    reviewer_shell_cli: Optional[str] = None       # claude；""=清除覆盖
+    reviewer_provider: Optional[str] = None        # 供应商；""=清除覆盖
+    reviewer_model: Optional[str] = None           # 模型；""=清除覆盖
     acceptance: Optional[List[str]] = None   # 每项一行验收标准；null=恢复默认
     prompts: Optional[Dict[str, str]] = None  # key(main/子阶段角色) -> 提示词；null=恢复默认
     skills: Optional[List[str]] = None       # 本阶段生效技能（config/skills 目录名）；[]=不使用任何技能；null=恢复默认
@@ -175,6 +182,11 @@ async def get_stage_override(requirement_id: str, stage: str):
             missing = [t for t in _skill_allowed_tools(s) if not _tool_covered(t, granted)]
             if missing:
                 incompatible_skills.append({"skill": s, "missing_tools": missing})
+    # 验收方案（谁判产出是否达标）：需求覆盖 > 阶段定义 acceptance_llm > 全局策略
+    # > 跟随执行方案。与上面「执行方案」并列返回，前端据此渲染两行独立选择器。
+    st_def = orchestrator.get_stage(stage)
+    rv_mode, rv_cli, rv_provider, rv_model, rv_meta = await orchestrator._effective_reviewer(
+        st_def, requirement_id)
     return {
         "stage": stage,
         "name": sp.get("name"),
@@ -204,6 +216,20 @@ async def get_stage_override(requirement_id: str, stage: str):
                                  else orchestrator.get_stage(stage).get("acceptance", [])),
         "acceptance_default": orchestrator.get_stage(stage).get("acceptance", []),
         "acceptance_overridden": ov.get("acceptance") is not None,
+        # ---- 验收方案（执行器 / 供应商 / 模型）：与执行方案完全独立 ----
+        "reviewer": {
+            "execution_mode": rv_mode,
+            "shell_cli": rv_cli,
+            "provider": rv_provider,
+            "model": rv_model,
+            "source": rv_meta.get("source"),
+            "source_label": rv_meta.get("source_label"),
+            "independent": rv_meta.get("independent"),
+            "mode": rv_meta.get("mode"),
+            "generator": rv_meta.get("generator"),
+        },
+        "reviewer_overridden": any(ov.get(k) for k in REVIEWER_OVERRIDE_KEYS),
+        "reviewer_override": {k: ov.get(k) for k in REVIEWER_OVERRIDE_KEYS if ov.get(k)},
         "customized": bool(ov),
         "prompts": sp.get("prompts", []),
     }
@@ -234,7 +260,20 @@ async def save_stage_override(requirement_id: str, stage: str, body: StageOverri
     if body.shell_cli is not None:
         # 仅允许白名单 CLI；空字符串视为清除覆盖
         sc = (body.shell_cli or "").strip()
-        patch["shell_cli"] = sc if sc in ("claude",) else None
+        # 白名单由执行器注册表派生（claude / workbuddy / qoder / trae / dsh）
+        patch["shell_cli"] = sc if sc in SHELL_CLIS else None
+    # 验收方案（reviewer_*）：空字符串 / 非白名单值 → 清除该字段（恢复向外回落）
+    for field, allowed in (
+        ("reviewer_execution_mode", ("self", "shell")),
+        ("reviewer_shell_cli", SHELL_CLIS),
+        ("reviewer_provider", None),
+        ("reviewer_model", None),
+    ):
+        val = getattr(body, field)
+        if val is None:
+            continue
+        v = (val or "").strip()
+        patch[field] = v if (v and (allowed is None or v in allowed)) else None
     if body.acceptance is not None:
         patch["acceptance"] = body.acceptance
     if body.prompts is not None:
@@ -274,41 +313,14 @@ async def delete_stage_override(requirement_id: str, stage: str, request: Reques
 
 
 
-class PromptBody(BaseModel):
-    key: str
-    prompt: str
 
 
 
 
-@router.put("/api/stage/prompt/{stage}")
-async def save_stage_prompt(stage: str, body: PromptBody, request: Request = None):
-    """保存某阶段的自定义提示词（覆盖 sdlc.yaml 默认；运行时立即生效）。"""
-    _require_admin(request)
-    if not body.prompt.strip():
-        raise HTTPException(status_code=400, detail="提示词不能为空")
-    try:
-        orchestrator.get_stage(stage)
-    except KeyError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    try:
-        await state.forge_db.save_stage_prompt(stage, body.key, body.prompt)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"保存提示词失败: {e}")
-    return {"success": True, "stage": stage, "key": body.key, "custom": True}
 
 
 
 
-@router.delete("/api/stage/prompt/{stage}/{key}")
-async def reset_stage_prompt(stage: str, key: str, request: Request = None):
-    """删除自定义提示词，恢复 sdlc.yaml 默认。"""
-    _require_admin(request)
-    try:
-        await state.forge_db.delete_stage_prompt(stage, key)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"恢复默认失败: {e}")
-    return {"success": True, "stage": stage, "key": key, "custom": False}
 
 
 # ============ 评审范围（review 阶段：从需求绑定的代码库自动确定） ============

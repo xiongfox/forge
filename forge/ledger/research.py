@@ -1,6 +1,7 @@
 """research 产出中的交互章节检测与初判。"""
 
 import logging
+import re
 
 from typing import (
     Any,
@@ -28,6 +29,7 @@ from .entries import (
     _map_columns,
     parse_interaction_entries,
 )
+from .evidence import verify_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,78 @@ def _chapter_titles(text: str) -> List[str]:
                 and title not in out):
             out.append(title)
     return out
+
+# 「未调研系统不得判缺口」用的判定词与豁免词。
+# 缺口词：出现即说明模型对某系统下了「要做事」的判断；
+# 豁免词：出现即说明它已经按新规则标注过（未验证 / 待对端确认 / 待确认事项），不算违规。
+_GAP_VERDICT_WORDS = ("缺口", "缺失", "未实现", "需新增", "需新建", "需扩展", "待新增", "待新建")
+# 否定式表述不算违规：「（当前无缺口）」「不存在缺失」说的正是「没问题」，按关键词一刀切会误伤。
+_NEGATED_GAP_RE = re.compile(r"(无|不存在|没有|零)[^，。;；、]{0,4}(缺口|缺失)")
+_SCOPE_ESCAPE_WORDS = ("未验证", "待对端调研确认", "待确认")
+# 这些章节里提对端系统 + 缺口词是合理的：交互章必须写对端交互，待确认/已确认章是对既往
+# 结论的镜像，不参与「越界判定」扫描。
+_SCOPE_SKIP_HEADING_RE = re.compile(
+    _STRICT_INTERACTION_HEADING_RE.pattern + r"|跨系统交互清单|待确认事项|已确认事项")
+
+
+def _snippet(line: str, peers: List[str], width: int = 56) -> str:
+    """截取「对端系统名附近」的片段作为问题回显。
+
+    整行常常很长（一句话里先讲本系统、后半句才对对端下结论），按行首截断会把
+    「支付系统中已存在…」这类无害前缀顶到前面，用户看不出问题在哪。
+    """
+    idx = min((line.find(p) for p in peers if p in line), default=0)
+    start = max(0, idx - 18)
+    frag = line[start:start + width]
+    return ("…" if start > 0 else "") + frag + ("…" if start + width < len(line) else "")
+
+
+def _scope_verdict_lines(text: str,
+                         source: Optional[Dict[str, Any]],
+                         bindings: Optional[List[Dict[str, Any]]]) -> List[str]:
+    """找出「对本次未调研系统下缺口结论」的行。
+
+    前提：本函数只在「按系统推进」的 research 门禁里被调用——此时上下文只注入了 source
+    这一个系统的代码（`_codebase_str(filter_ids=[codebase_id])`）。因此 bindings 中除
+    source 外的系统 = 本次完全没看到代码的系统，对它们下「缺口 / 需新增」属无依据推测。
+
+    实测事故：只扫支付系统，结论写「缺口主要集中在订单系统侧的支付方式字段扩展」，
+    并在业务影响里写「订单系统：需扩展支付方式字段（PaymentWayEnum.YESHANG_CARD_PAY(56)）」
+    ——它列出的正是订单系统里已存在的枚举，纯粹因为没看到代码而把「已实现」当「待扩展」。
+    """
+    if not source or not bindings:
+        return []
+    peers = [b.get("name") for b in bindings
+             if b.get("id") != source.get("id") and b.get("name")]
+    if not peers:
+        return []
+    hits: List[str] = []
+    skip = False
+    for line in (text or "").splitlines():
+        m = _PENDING_SECTION_RE.match(line)
+        if m:
+            title = m.group(2).strip()
+            # 只用「交互章 + 待确认/已确认章」做豁免。**不能**复用 _EXCLUDE_HEADING_RE：
+            # 它含「可行性|结论|影响范围」等词，会把最需要检查的「可行性结论」「业务影响
+            # 范围」两章整体跳过（实测漏检：结论句里的「缺口主要集中在订单系统侧」没被报）。
+            skip = bool(_SCOPE_SKIP_HEADING_RE.search(title))
+            continue
+        if skip:
+            continue
+        s = line.strip()
+        if not s:
+            continue
+        if not any(p in s for p in peers):
+            continue
+        if not any(w in s for w in _GAP_VERDICT_WORDS):
+            continue
+        if any(e in s for e in _SCOPE_ESCAPE_WORDS):
+            continue
+        if _NEGATED_GAP_RE.search(s):
+            continue
+        hits.append(s)
+    return hits
+
 
 def _has_strict_interaction_chapter(text: str) -> bool:
     """严格判定：是否存在标题明确为「跨代码库 / 跨系统 数据交互」的专章。
@@ -153,6 +227,46 @@ def inspect_research_interaction(text: str,
                           "`证据：<相对路径>:<类名/方法>`，字段必须取自 DTO / 请求体定义或校验逻辑，"
                           "不得凭需求文档推测（若证据已在台账中确认补齐，则视为已满足）")
 
+    # 证据「真实性」校验：写了证据 ≠ 证据真实。实测模型会给出仓库里根本不存在的路径
+    # （2026-11-15：`com/x/order/...` 这种编造包名），假契约入账比无证据更危险——
+    # 下游会照着不存在的接口施工。对端侧证据允许无法核实，但必须显式标注待对端调研确认。
+    if require_evidence and parsed and bindings:
+        fake = []
+        for e in parsed:
+            ev = e.get("evidence") or []
+            if not ev:
+                continue
+            rec = verify_evidence(ev, bindings)
+            if not rec["checked"]:
+                continue
+            # 只在这条交互**一条可核实路径都没有**时判臆造：按系统推进时对端代码本就没注入，
+            # 「本侧真实证据 + 对端待确认路径」是合规写法，不能一并打成编造。
+            if rec["missing"] and rec["found"] == 0:
+                if "待对端调研确认" in (e.get("detail") or ""):
+                    continue
+                fake.append((e, rec["missing"]))
+        if fake:
+            sample = "；".join(
+                f"「{e.get('iface')}」→ {'、'.join(m[:2])}" for e, m in fake[:3])
+            issues.append(
+                f"以下交互的代码证据在绑定代码库中找不到，无法核实（疑似臆造）：{sample}"
+                + ("等" if len(fake) > 3 else "")
+                + "。请改为仓库内真实存在的相对路径；若该证据属于本次未调研的对端系统，"
+                  "请在「契约要点」写明「待对端调研确认」，并从证据中删掉具体路径")
+
+    # 未调研系统不得判缺口：本门禁只在「按系统推进」时调用，上下文只注入了 source 一个系统，
+    # 因此 bindings 里除 source 外的系统都是「本次没看到代码」的。对它们下缺口结论属无依据推测。
+    scope_hits = _scope_verdict_lines(content, source, bindings)
+    if scope_hits:
+        _peer_names = [b.get("name") or "" for b in (bindings or [])
+                       if b.get("id") != (source or {}).get("id")]
+        issues.append(
+            "以下结论对**本次未调研的系统**下了缺口判断（其代码没有注入本阶段，属无依据推测）："
+            + "；".join(f"「{_snippet(h, _peer_names)}」" for h in scope_hits[:3])
+            + ("等" if len(scope_hits) > 3 else "")
+            + "。请改为「⚠️ 未验证（本次未调研该系统的代码）」或移入「待确认事项」，"
+              "不得写成「缺口 / 缺失 / 需新增 / 需扩展」")
+
     return {
         "ok": not issues,
         "chapter": chapter,
@@ -162,4 +276,5 @@ def inspect_research_interaction(text: str,
         "chapters": titles,
         "direction_ok": not bad_dir,
         "evidence_ok": not bad_ev,
+        "scope_ok": not scope_hits,
     }

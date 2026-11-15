@@ -1,12 +1,13 @@
 """诊断：某阶段（默认 plan）提示词 / 验收标准的实际生效来源。
 
-forge 运行时提示词三级优先级（与运行时完全一致）：
-  需求级覆盖(requirement_stage_overrides) > 全局自定义覆盖(stage_prompts 表)
-  > sdlc.yaml 默认
+forge 运行时提示词生效来源（与运行时完全一致）：
+  需求级覆盖(requirement_stage_overrides) > sdlc.yaml 默认
+  （旧版「全局即时覆盖 stage_prompts 表」已退役：管理员改为维护阶段模板，
+   仅在创建需求时播种到该需求的覆盖层，不影响已存在需求，也不在运行时即时全局生效）
 
 现象：改了 config/sdlc.yaml 里的 plan 提示词 / 验收标准，重跑阶段却「没生效」——
-最常见原因是 DB 里残留了 plan 的覆盖记录，把 sdlc.yaml 默认完全盖掉了。
-本脚本用于发现并（可选）清理这类覆盖。
+最常见原因是某需求 DB 里残留了该阶段的覆盖记录，把 sdlc.yaml 默认完全盖掉了。
+本脚本用于发现并（可选）清理某阶段在各需求下的覆盖记录。
 
 用法（在宿主机、用项目 venv 运行；确保 SurrealDB 在 127.0.0.1:8001 可达）：
   ./.venv/bin/python forge/diag_plan_override.py                 # 仅查看（不改动）
@@ -84,33 +85,17 @@ async def main(stage: str, clear: bool, yes: bool) -> int:
 
     key = "main"  # doc 类阶段主提示词键
 
-    # 1) 全局自定义覆盖（stage_prompts 表）
-    res = await client.query(
-        "SELECT * FROM stage_prompts WHERE stage_id = $sid AND key = $k",
-        {"sid": stage, "k": key},
-    )
-    global_rec = parse_records(res)
-    global_prompt = None
-    if global_rec:
-        global_prompt = global_rec[0].get("prompt")
-
-    # 2) 需求级覆盖（requirement_stage_overrides 表，按 stage 列举）
+    # 需求级覆盖（requirement_stage_overrides 表，按 stage 列举）
     res = await client.query(
         "SELECT * FROM requirement_stage_overrides WHERE stage_id = $sid",
         {"sid": stage},
     )
     req_overrides = parse_records(res)
+    global_prompt = None  # 旧版全局覆盖（stage_prompts 表）已退役
 
     # ---- 报告生效来源 ----
     print("\n================ 生效来源诊断 ================")
     print(f"目标阶段：{stage}（提示词键={key}）\n")
-
-    if global_prompt:
-        print("· 全局自定义覆盖(stage_prompts 表)：存在")
-        snippet = (global_prompt or "").strip().replace("\n", " ")
-        print(f"    {snippet[:120]}{'…' if len(snippet) > 120 else ''}")
-    else:
-        print("· 全局自定义覆盖(stage_prompts 表)：无")
 
     if req_overrides:
         print(f"\n· 需求级覆盖(requirement_stage_overrides)：{len(req_overrides)} 条")
@@ -133,9 +118,9 @@ async def main(stage: str, clear: bool, yes: bool) -> int:
         print("\n· 需求级覆盖(requirement_stage_overrides)：无")
 
     print("\n---- 结论 ----")
-    if req_overrides or global_prompt:
-        print(f"⚠️  存在 DB 级覆盖，sdlc.yaml 对「{stage}」阶段的默认提示词/验收标准【不会生效】。")
-        print("    生效来源优先级：需求级覆盖 > 全局自定义覆盖 > sdlc.yaml 默认。")
+    if req_overrides:
+        print(f"⚠️  存在 DB 级需求覆盖，sdlc.yaml 对「{stage}」阶段的默认提示词/验收标准【不会生效】。")
+        print("    生效来源优先级：需求级覆盖 > sdlc.yaml 默认。")
         print("    要让自己改的 sdlc.yaml 生效，请清掉下面的覆盖（见 --clear），并重启后端加载新 yaml。")
     else:
         print(f"✅  无 DB 级覆盖，「{stage}」阶段的提示词/验收标准完全由 sdlc.yaml 默认提供。")
@@ -144,27 +129,20 @@ async def main(stage: str, clear: bool, yes: bool) -> int:
 
     # ---- 清理 ----
     if clear:
-        if not (req_overrides or global_prompt):
-            print("\n无需清理：没有该阶段的 DB 覆盖记录。")
+        if not req_overrides:
+            print("\n无需清理：没有该阶段的需求级覆盖记录。")
             await client.close()
             return 0
         if not yes:
             ans = input(
-                f"\n⚠️  即将删除「{stage}」阶段在 stage_prompts 与 requirement_stage_overrides 中的"
-                f"全部覆盖记录（共 {len(req_overrides) + (1 if global_prompt else 0)} 条）。\n"
+                f"\n⚠️  即将删除「{stage}」阶段在 requirement_stage_overrides 中的"
+                f"全部覆盖记录（共 {len(req_overrides)} 条）。\n"
                 "输入 YES 确认："
             )
             if ans.strip() != "YES":
                 print("已取消，未做任何改动。")
                 await client.close()
                 return 0
-        # 删除全局自定义覆盖
-        if global_prompt:
-            await client.query(
-                "DELETE FROM stage_prompts WHERE stage_id = $sid AND key = $k",
-                {"sid": stage, "k": key},
-            )
-            print(f"✅ 已删除全局自定义覆盖 stage_prompts:{stage}_{key}")
         # 删除需求级覆盖
         for r in req_overrides:
             req_id = r.get("requirement_id")

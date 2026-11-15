@@ -22,15 +22,17 @@ forge 定位为**内网/本机产研工作台**，默认配置面向可信环境
   `.env` 已被 `.gitignore` 排除。**切勿**把密钥写入 `providers.yaml` 字面量或提交历史。
 - **上传/路径**：附件与记录 id 经过 `safe_rid` / 文件名白名单校验，防注入与路径穿越。
 - **人在回路**：阶段产出需人工确认后才解锁下游；驳回可回退。
-- **LLM 网关**：默认经本地 LiteLLM 代理；`allow_client_side_credentials` 等便利开关
-  仅适用于可信内网，暴露到公网前必须关闭并配置强 `master_key`。
+- **LLM 网关**：默认经本地 LiteLLM 代理，且代理以**开放模式**运行（不做自身授权，无 `master_key`），
+  仅适用于本机 / 内网可信边界；**切勿**将代理直接暴露到公网。如需公网访问，应单独部署带鉴权的
+  LiteLLM 实例，并关闭 `allow_client_side_credentials`。
 - **默认凭据**：首次启动若 `users` 表为空，会用环境变量 `FORGE_ADMIN_USER` / `FORGE_ADMIN_PASSWORD`
   （默认 `admin` / `admin123`）种子一个管理员；SurrealDB 默认 `root` / `root`。两者均为公开弱口令，
   暴露到不可信网络前**必须**通过环境变量改为强口令（见下方加固清单第 1 条）。未改时服务端每次启动都会告警。
 
 ## 部署到不可信网络的加固清单
 
-1. 关闭 LiteLLM 的 `allow_client_side_credentials` / `dangerously_permit_weak_or_unset_master_key`；
+1. 将 LiteLLM 代理始终置于本机 / 内网可信边界（默认开放模式、无 `master_key`，不得直接暴露到公网）；
+   如确需公网访问，单独部署带鉴权的 LiteLLM 实例并关闭其 `allow_client_side_credentials`；
    通过 `FORGE_ADMIN_PASSWORD` / `SURREAL_PASS` 将默认 `admin123` / `root` 弱口令改为强口令。
 2. 登录接口已内置**单 worker 进程内**失败限流与锁定（键为「用户名|客户端IP」，窗口内超限即拒）。
    多 worker / 多实例部署时各进程独立计数，需在反向代理层补充分布式限流。

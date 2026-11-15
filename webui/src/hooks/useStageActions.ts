@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { api, type StageInfo } from "../lib/api";
 import { markPendingConfirmed } from "../lib/pendingMark";
 import type { ReflectionExemptionState, SectionFillState } from "./useStageRun";
@@ -60,37 +61,88 @@ export function useStageActions(deps: StageActionsDeps) {
     push, refreshStages, refreshMeta, refreshLedger, gateGuide,
   } = deps;
 
-  // 每阶段模型下拉变更 → 持久化为「需求级覆盖」（写 requirement_stage_overrides）
-  const handleLLMChange = async (stageId: string, p: string, m: string) => {
-    if (!selectedId) return;
+  /**
+   * 模型方案写入的唯一通道（执行侧 2 个 + 验收侧 2 个 handler 共用）。
+   *
+   * 卡片上的每个 select 都是「选择即写后端」（saveStageOverride → refreshStages），
+   * 没有「保存 / 取消」二段式；因此：
+   * 1. 同一时刻只允许一个写入在飞（in-flight 锁），否则快速连点会让后到的响应
+   *    覆盖先到的选择，出现「显示 A、生效 B」；
+   * 2. 返回 boolean 明确告诉调用方这次是否真的落库——失败时卡片要回滚本地
+   *    的供应商筛选态（execProvider / rvProvider），不能让下拉停在一个后端不认的值上。
+   */
+  type PlanPatch = Parameters<typeof api.saveStageOverride>[2];
+  const planWriteRef = useRef(false);
+  const writePlan = async (stageId: string, patch: PlanPatch, errLabel: string): Promise<boolean> => {
+    if (!selectedId) return false;
+    if (planWriteRef.current) {
+      push("上一条模型方案仍在保存，请稍候再改", "info");
+      return false;
+    }
+    planWriteRef.current = true;
     try {
-      await api.saveStageOverride(selectedId, stageId, { provider: p || null, model: m || null });
+      await api.saveStageOverride(selectedId, stageId, patch);
       await refreshStages(selectedId);
+      return true;
     } catch (e) {
-      push("保存模型定制失败：" + (e as Error).message, "err");
+      push(errLabel + "：" + (e as Error).message, "err");
+      return false;
+    } finally {
+      planWriteRef.current = false;
     }
   };
 
-  // 卡片内直接切换执行方式（自研 / 执行器 Claude）→ 持久化为需求级覆盖
-  const handleExecutionModeChange = async (
-    stageId: string, mode: string, cli?: string, clear?: boolean
+  // 每阶段模型下拉变更 → 持久化为「需求级覆盖」（写 requirement_stage_overrides）
+  const handleLLMChange = (stageId: string, p: string, m: string) =>
+    writePlan(stageId, { provider: p || null, model: m || null }, "保存模型定制失败");
+
+  // 卡片内直接切换执行方式（自研 / 执行器）→ 持久化为需求级覆盖
+  const handleExecutionModeChange = (
+    stageId: string, mode: string, cli?: string, _clear?: boolean
   ) => {
-    if (!selectedId) return;
-    try {
-      // 重要：后端 save_stage_override 对「全 null」patch 会返回 400（无可保存字段）。
-      // 当所选执行方式恰为该阶段默认值（clear=true）时，不能发送 {null,null}，否则触发
-      // 400 → 前端报「保存失败」。这里统一按所选 mode/cli 发送「显式等于默认值」的 patch：
-      // 既保证非空可写库，又使生效值回归默认（等价于清除覆盖），且不影响同行已定制的
-      // 模型 / 验收标准 / 提示词 / 技能等其它字段。
-      const patch: Record<string, string | null> = mode === "self"
-        ? { execution_mode: "self", shell_cli: null }
-        : { execution_mode: "shell", shell_cli: cli || null };
-      await api.saveStageOverride(selectedId, stageId, patch);
-      await refreshStages(selectedId);
-    } catch (e) {
-      push("保存执行方式失败：" + (e as Error).message, "err");
-    }
+    // 重要：后端 save_stage_override 对「全 null」patch 会返回 400（无可保存字段）。
+    // 当所选执行方式恰为该阶段默认值（_clear=true）时，不能发送 {null,null}，否则触发
+    // 400 → 前端报「保存失败」。这里统一按所选 mode/cli 发送「显式等于默认值」的 patch：
+    // 既保证非空可写库，又使生效值回归默认（等价于清除覆盖），且不影响同行已定制的
+    // 模型 / 验收标准 / 提示词 / 技能等其它字段。_clear 仅为兼容卡片侧调用签名保留。
+    const patch: PlanPatch = mode === "self"
+      ? { execution_mode: "self", shell_cli: null }
+      : { execution_mode: "shell", shell_cli: cli || null };
+    return writePlan(stageId, patch, "保存执行方式失败");
   };
+
+  /**
+   * 验收方案（谁判本阶段产出是否达标）→ 持久化为需求级覆盖。
+   *
+   * 与 handleLLMChange / handleExecutionModeChange 完全独立：写的是 reviewer_* 前缀字段，
+   * 只更新传入的维度——未传的维度继续向外回落（阶段定义 → 全局策略 → 跟随执行方案）。
+   * 这样「只换验收模型」不会顺手把执行器或供应商一起改掉。
+   */
+  const handleReviewerChange = (
+    stageId: string,
+    patch: { execution_mode?: string; shell_cli?: string; provider?: string; model?: string }
+  ) => {
+    const body: PlanPatch = {};
+    if (patch.execution_mode !== undefined) body.reviewer_execution_mode = patch.execution_mode;
+    if (patch.shell_cli !== undefined) body.reviewer_shell_cli = patch.shell_cli;
+    if (patch.provider !== undefined) body.reviewer_provider = patch.provider;
+    if (patch.model !== undefined) body.reviewer_model = patch.model;
+    // 切回自研时顺手清掉执行器 CLI 残留（自研模式没有 CLI 概念，留着只会误导）
+    if (patch.execution_mode === "self" && patch.shell_cli === undefined) {
+      body.reviewer_shell_cli = "";
+    }
+    if (!Object.keys(body).length) return Promise.resolve(false);
+    return writePlan(stageId, body, "保存验收方案失败");
+  };
+
+  /** 清除本阶段验收方案的全部覆盖 → 恢复「跟随执行方案」（后端空串 = 清除该字段）。 */
+  const handleReviewerReset = (stageId: string) =>
+    writePlan(stageId, {
+      reviewer_execution_mode: "",
+      reviewer_shell_cli: "",
+      reviewer_provider: "",
+      reviewer_model: "",
+    }, "恢复验收方案失败");
 
   // 门禁指引：上游 / 本阶段尚有未确认事项时，不在当前阶段卡片展示他阶段（或冗余的）
   // 事项清单——按「每阶段只展示自己的待确认 / 已确认事项」原则，仅提示「哪个阶段、
@@ -159,7 +211,7 @@ export function useStageActions(deps: StageActionsDeps) {
           return;
         }
         push(`${target?.name || stageId} 产出缺必备章节，无法确认：`
-          + (issues.length ? issues.join("；") : "请补全 sdlc.yaml required_sections 声明的章节"), "err");
+          + (issues.length ? issues.join("；") : "请按该阶段声明的章节契约补全产出"), "err");
         return;
       }
       const up = err.detail?.upstream_pending as Record<string, { name: string; items: unknown[] }> | undefined;
@@ -207,7 +259,8 @@ export function useStageActions(deps: StageActionsDeps) {
       push("请填写豁免理由（带责确认需说明为何跳过反思质量门禁）", "err");
       return;
     }
-    setExemption(null);
+    // 不再先 setExemption(null) 再发请求：失败时用户手输的豁免理由会一次性蒸发。
+    // 弹窗只在服务端确认成功后关闭，失败保留理由与弹窗供直接重试。
     try {
       await api.confirm(selectedId, stageId, currentCodebaseId, reason.trim());
       const idx = stages.findIndex((s) => s.id === stageId);
@@ -219,6 +272,7 @@ export function useStageActions(deps: StageActionsDeps) {
       setEditingDirty(false);
       if (next) setViewingStage(next.id);
       push("已带责豁免确认：" + stageId, "ok");
+      setExemption(null);
     } catch (e) {
       const err = e as GateError;
       // 豁免后仍被其它门禁拦（如仍有上游未确认）→ 重新引导
@@ -375,5 +429,7 @@ export function useStageActions(deps: StageActionsDeps) {
     handleReReflect,
     handleLLMChange,
     handleExecutionModeChange,
+    handleReviewerChange,
+    handleReviewerReset,
   };
 }

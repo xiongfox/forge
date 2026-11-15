@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ChevronDown, Check, GitBranch, ArrowLeftRight } from "lucide-react";
+import { ChevronDown, Check, ArrowLeftRight } from "lucide-react";
 import { cn } from "../lib/utils";
 import type { CodebaseBinding, User } from "../lib/api";
 // 状态语义定义在 lib 层（纯函数 buildSystemStatuses 产出它），这里只做转出，
@@ -7,51 +7,36 @@ import type { CodebaseBinding, User } from "../lib/api";
 import type { SystemStatus } from "../lib/stageView";
 export type { SystemStatus };
 
-// 胶囊系统条：把「代码库」从单一下拉按钮升级为常驻可见的「系统切换 + 状态仪表盘」。
+// 胶囊系统条：常驻可见的「系统切换 + 状态仪表盘」。
 // 协作场景：每个代码库（=系统）有各自负责人，确认门按系统分发；本组件让「当前系统」上下文
-// 一眼可见、一下点击即可切换，并承载负责人头像 / 执行状态等团队态信息。
+// 一眼可见、一下点击即可切换。
 //
 // 设计要点（与整体「阶段 × 系统」方案对齐）：
 //  • 不再提供「全部」汇总胶囊——每个阶段运行/查看都必须落到一个具体系统（代码库）作用域。
-//  • 每个代码库一个胶囊，含负责人头像缩写 + 执行状态配色（不用闪烁/脉冲，避免持续干扰）：
-//      绿色 = 全部完成（该系统各阶段均已确认且无待重跑）
-//      蓝色 = 进行中（有阶段已产出未完成 / 正在运行 / 上游变更需重跑）
-//      灰色 = 等待执行（该系统尚未开始任何阶段）
-//  • 选中态用「实心填充」区分，而不是靠边框颜色差异——边框颜色留给状态语义，避免两套颜色打架。
-//  • 绑定较多（>MAX_VISIBLE）时，多余胶囊收进「更多 ▾」下拉；下拉内保留「管理代码库」入口。
+//  • 降噪：常驻胶囊统一中性底 / 中性边框 / 中性文字，状态**只由左侧小圆点**承载
+//      （绿 = 全部完成，蓝 = 进行中，灰 = 等待执行；不用闪烁或脉冲）。
+//      此前整颗胶囊跟着状态染色，一排里蓝 / 绿 / 品红并存，还与导航条「已确认」绿徽标撞色。
+//  • 选中态是整条导航里唯一的强色：品牌蓝实心 + 勾选；负责人头像不再常驻（信息降层到
+//      tooltip 与「更多」下拉），避免那枚彩色圆点被误读成待办计数徽标。
+//  • 绑定较多（>MAX_VISIBLE）时，多余胶囊收进「更多 ▾」下拉；下拉只做系统切换。
+//  • 系统条不再放「管理 / 管理代码库」入口：代码库的绑定、解绑、负责人统一从
+//    「编辑需求」弹窗进入（侧栏卡片编辑 / ⌘K / 放大预览 / 运行门禁引导都是这一个落点），
+//    避免同一功能在导航条上再开一个视觉入口。
 
-const STATUS_META: Record<
-  SystemStatus,
-  { label: string; idle: string; active: string; dot: string; text: string }
-> = {
-  done: {
-    label: "全部完成",
-    idle: "bg-ok-soft text-ok border-ok/40 hover:border-ok",
-    active: "bg-ok text-white border-ok",
-    dot: "bg-ok",
-    text: "text-ok",
-  },
-  running: {
-    label: "进行中",
-    idle: "bg-brand/10 text-brand border-brand/40 hover:border-brand",
-    active: "bg-brand text-brand-foreground border-brand",
-    dot: "bg-brand",
-    text: "text-brand",
-  },
-  waiting: {
-    label: "等待执行",
-    idle: "bg-muted/60 text-muted-foreground border-border hover:border-foreground/40",
-    active: "bg-brand text-brand-foreground border-brand",
-    dot: "bg-muted-foreground/50",
-    text: "text-muted-foreground",
-  },
+// 三种状态的常驻胶囊外观完全一致，差异只在圆点色与 tooltip / 下拉里的状态文字。
+const IDLE_CAPSULE = "bg-muted/40 text-foreground border-border hover:border-foreground/40";
+const ACTIVE_CAPSULE = "bg-brand text-brand-foreground border-brand";
+
+const STATUS_META: Record<SystemStatus, { label: string; dot: string }> = {
+  done: { label: "全部完成", dot: "bg-ok" },
+  running: { label: "进行中", dot: "bg-brand" },
+  waiting: { label: "等待执行", dot: "bg-muted-foreground/50" },
 };
 
 export function SystemCapsuleBar({
   codebases,
   currentCodebaseId,
   onSelect,
-  onManage,
   statuses = {},
   users = [],
   ledger = null,
@@ -60,7 +45,6 @@ export function SystemCapsuleBar({
   codebases: CodebaseBinding[];
   currentCodebaseId: string | null;
   onSelect: (id: string | null) => void;
-  onManage: () => void;
   statuses?: Record<string, SystemStatus>;
   users?: User[];
   // 跨系统交互契约台账摘要（需求级，不归属任何单一系统）：total=0 时入口胶囊隐藏
@@ -126,23 +110,21 @@ export function SystemCapsuleBar({
     active: boolean;
   }) => {
     const ow = resolveOwner(owner);
-    const initial = (ow?.display_name || ow?.username || owner || "?").trim().charAt(0).toUpperCase();
     const meta = STATUS_META[status];
-    const avatarBg = avatarColor(ow?.id || owner || "");
     return (
       <button
         type="button"
         onClick={() => onSelect(id)}
         title={
           `系统：${label}` +
-          (ow ? ` · 负责人 ${ow.display_name}` : "") +
+          // 负责人不再以彩色头像常驻，tooltip 必须把这块信息完整兜住（含自由文本 owner）。
+          (owner ? ` · 负责人 ${ow?.display_name ?? owner}` : "") +
           ` · ${meta.label}`
         }
         className={cn(
-          "group flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border text-[12px] font-semibold whitespace-nowrap transition shrink-0",
-          // 选中态：跨状态统一的「实心品牌色填充 + 加粗 + 勾选」——所有系统选中都实心蓝，
-          // 不再因状态(等待/进行中/完成)而出现强弱差异；状态信息靠未选中时的圆点色区分。
-          active ? `${meta.active} shadow-sm font-bold` : meta.idle,
+          "group flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border text-[11.5px] font-semibold whitespace-nowrap transition shrink-0",
+          // 唯一强色留给选中态；未选中一律中性，状态只看左侧圆点。
+          active ? `${ACTIVE_CAPSULE} shadow-sm font-bold` : IDLE_CAPSULE,
         )}
       >
         {/* 选中时以「勾选」标记替代状态点，配合实心品牌色填充，使「选中」一眼可辨 */}
@@ -156,16 +138,7 @@ export function SystemCapsuleBar({
             )}
           />
         )}
-        <span className="max-w-[120px] truncate">{label}</span>
-        {owner ? (
-          <span
-            className="flex items-center justify-center w-[18px] h-[18px] rounded-full text-[10px] font-bold shrink-0 ring-1 ring-white/60"
-            style={{ background: avatarBg, color: avatarTextColor(avatarBg) }}
-            title={ow ? `负责人：${ow.display_name}` : `负责人：${owner}`}
-          >
-            {initial}
-          </span>
-        ) : null}
+        <span className="max-w-[110px] truncate">{label}</span>
       </button>
     );
   };
@@ -183,7 +156,9 @@ export function SystemCapsuleBar({
   const overflow = ordered.slice(MAX_VISIBLE);
 
   return (
-    <div className="min-w-0 max-w-[46vw] overflow-x-auto flex items-center gap-1.5 scrollbar-thin">
+    // 宽度交给父级 flex-1 控制：固定 max-w-[46vw] 会把导航条右侧工具挤出可视区，
+    // 且原先的 flex-wrap 一挤就折成两行；这里只保留「内部横向滚动」。
+    <div className="w-full min-w-0 overflow-x-auto flex items-center gap-1.5 scrollbar-thin">
       {visible.map((cb) => (
         <Capsule
           key={cb.id}
@@ -240,7 +215,7 @@ export function SystemCapsuleBar({
                     >
                       <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", meta.dot)} />
                       <span className="flex-1 truncate">{cb.name || cb.git_url}</span>
-                      <span className={cn("text-[10.5px] shrink-0", meta.text)}>
+                      <span className="text-[10.5px] shrink-0 text-muted-foreground">
                         {meta.label}
                       </span>
                       {cb.owner ? (
@@ -258,17 +233,7 @@ export function SystemCapsuleBar({
                     </button>
                   );
                 })}
-                <div className="h-px bg-border my-1" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMoreOpen(false);
-                    onManage();
-                  }}
-                  className="flex items-center gap-2 w-full h-8 px-2 rounded-lg text-[12px] text-muted-foreground hover:bg-muted/60"
-                >
-                  <GitBranch className="h-3.5 w-3.5" /> 管理代码库
-                </button>
+                {/* 下拉只列溢出系统；代码库维护统一在「编辑需求」弹窗，不在这里开第二入口 */}
               </div>
             </>
           )}
@@ -291,7 +256,7 @@ export function SystemCapsuleBar({
                   : " · 全部已确认")
           }
           className={cn(
-            "flex items-center gap-1.5 h-7 pl-2.5 pr-2 rounded-full border border-dashed text-[12px] font-semibold whitespace-nowrap transition shrink-0",
+            "flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border border-dashed text-[11.5px] font-semibold whitespace-nowrap transition shrink-0",
             ledger.total === 0
               ? "border-border bg-muted/50 text-muted-foreground hover:border-brand/60 hover:text-foreground"
               : ledger.unclosed > 0
@@ -319,17 +284,8 @@ export function SystemCapsuleBar({
         </button>
       )}
 
-      {/* 始终保留一个显式的「管理」入口（溢出场景之外的常规入口） */}
-      {overflow.length === 0 && (
-        <button
-          type="button"
-          onClick={onManage}
-          className="flex items-center gap-1 h-7 px-2 rounded-full border border-border bg-muted/60 text-[12px] text-muted-foreground hover:border-brand/60 hover:text-foreground transition"
-          title="关联 / 管理代码库"
-        >
-          <GitBranch className="h-3.5 w-3.5" /> 管理
-        </button>
-      )}
+      {/* 不再放「管理」按钮：系统条只承担系统切换 + 状态仪表盘。
+          关联代码库统一从「编辑需求」弹窗进入，见 App.tsx 的 openCodebaseEdit。 */}
     </div>
   );
 }

@@ -45,7 +45,8 @@ class StageGateMixin:
     # ============ 确认门校验 ============
     async def check_gate(self, requirement_id: str, stage_id: str,
                          states: Dict[str, Dict[str, Any]] = None,
-                         codebase_id: str = None) -> Dict[str, object]:
+                         codebase_id: str = None,
+                         pipeline: Dict[str, Any] = None) -> Dict[str, object]:
         """运行前校验：同系统（codebase_id）的上游阶段必须 confirmed。返回 {ok, missing:[...]}。
 
         多代码库下阶段按系统独立产出，门禁也按系统判定：运行 / 确认「(阶段, 系统)」时，
@@ -56,11 +57,24 @@ class StageGateMixin:
         （原实现在 check_gate 内重复全量拉取，阶段总览形成 N+1 读放大）。
         未传入时回退到按需求 + 系统取一次（list_states_for_system，含无系统共享记录兜底）。
         """
-        stage = self.get_stage(stage_id)
+        # 有效管道：被停用 / 不存在的上游「透明通过」——需求不需要调研时，
+        # plan 不应因 research 未确认而被永久卡住。调用方可传入已算好的 pipeline
+        # （如 /api/stages 批量遍历），避免逐阶段重复读库形成 N+1。
+        eff = pipeline or await self.effective_pipeline(requirement_id)
+        active = eff["stages"]
+        # 用有效定义（依赖已按编排顺序推导）而非 catalog 定义做门禁：
+        # 改序 / 停用 / 插入自定义阶段后，前置关系自动跟着变。
+        # 禁止回落 catalog 的第二份依赖：阶段不在有效管道（停用 / 已删除）时
+        # 透明通过，绝不拿 get_stage() 里那份「无需求上下文的兜底依赖」做门禁。
+        stage = active.get(stage_id)
+        if stage is None:
+            return {"ok": True, "missing": []}
         missing = []
         if states is None:
             states = await self.state.list_states_for_system(requirement_id, codebase_id)
         for up in stage.get("input_doc_types", []):
+            if up not in active:
+                continue
             st = states.get(up)
             if not self.state.is_confirmed(st):
                 missing.append(up)
@@ -77,7 +91,8 @@ class StageGateMixin:
         return bool(stage.get("confirm_without_run"))
 
     async def get_upstream_pending(self, requirement_id: str, stage_id: str,
-                                   codebase_id: str = None) -> Dict[str, Dict[str, Any]]:
+                                   codebase_id: str = None,
+                                   pipeline: Dict[str, Any] = None) -> Dict[str, Dict[str, Any]]:
         """收集「同系统」上游阶段（input_doc_types）仍未确认的待确认事项。
 
         多代码库下各系统产出独立，故上游待确认项按系统维度收集：确认「(阶段, 系统)」
@@ -88,14 +103,24 @@ class StageGateMixin:
         返回 {上游阶段 id: {"name": 阶段名, "items": [事项 dict, ...]}}，
         只含有未确认项的上游；无上游（如首个阶段）或全部已确认时返回 {}。
         """
-        stage = self.get_stage(stage_id)
         result: Dict[str, Dict[str, Any]] = {}
         # 一次取全量（key = (stage_id, codebase_id)），避免逐上游 get_state 的 N+1 读
         all_states = await self.state.list_states(requirement_id)
         cb = codebase_id or ""
+        # 停用 / 不存在的上游不参与待确认项收集（与 check_gate 透明跳过的口径一致）
+        eff = pipeline or await self.effective_pipeline(requirement_id)
+        active = eff["stages"]
+        # 依赖按编排顺序推导后的有效定义（与 check_gate 同源）
+        # 同 check_gate：禁止回落 catalog 的第二份依赖。
+        stage = active.get(stage_id)
+        if stage is None:
+            return result
         for up in stage.get("input_doc_types", []):
-            up_stage = self.stages.get(up)
-            if not up_stage:
+            if up not in active:
+                continue
+            try:
+                up_stage = self.get_stage(up)   # 内置 catalog 或自定义阶段缓存
+            except KeyError:
                 continue
             # 本系统独立记录优先，否则回落「无系统」共享记录（向后兼容升级前数据）。
             # _sys_suffix 兜底：历史文件记录的键可能只有文件名短后缀，与完整 id 对不上。
@@ -106,7 +131,11 @@ class StageGateMixin:
             content = st.get("draft_content") or st.get("confirmed_content") or ""
             items = self.extract_pending_items(content)
             if items:
-                result[up] = {"name": up_stage.get("name", up), "items": items}
+                # 与 get_own_pending 同口径：指向已删除台账条目的「契约修订：[C-x]」
+                # 已无处置对象，不该继续把下游堵住（台账是动态的，清单一并动态）。
+                items = await self._filter_stale_ledger_items(requirement_id, items)
+            if items:
+                result[up] = {"name": up_stage.get("label") or up_stage.get("name", up), "items": items}
         return result
 
     async def check_reflection_gate(self, requirement_id: str, stage_id: str,
@@ -121,8 +150,10 @@ class StageGateMixin:
         - confirm_without_run 阶段（build 外部完成）无 reflection → 不拦截（尊重现状）。
         与既有 interaction/section 门禁并列、互不替代。豁免由 confirm_stage 用 exempt_reason 处理。
         """
-        stage = self.get_stage(stage_id)
-        policy = self.reflection_policy(stage_id)
+        # 阶段定义与策略都取有效管道：自定义阶段的 reflection_policy 不再被
+        # 「只读 catalog」静默丢弃成全局默认值。
+        stage = await self.effective_stage(requirement_id, stage_id)
+        policy = self.reflection_policy(stage_id, stage=stage)
         state = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
         reflection = state.get("reflection")
         # 1) 反思过期：产出被人工编辑后，旧的反思结论已不代表当前产出 → 拦截并引导 re-reflect
@@ -165,12 +196,21 @@ class StageGateMixin:
         此时合成一份占位确认产出，如实记录「外部完成」事实（不虚构任何过程细节），
         供下游阶段读取与界面展示；状态仍为 confirmed，解锁下游的语义不变。
         """
-        stage = self.get_stage(stage_id)
+        # 有效管道预热：把该需求的自定义阶段注册进实例缓存，使后续同步的
+        # get_stage(stage_id) / 章节契约 / 反思策略都能读到自定义定义；
+        # 同时拦截「确认一个已停用阶段」这种状态倒挂。
+        eff = await self.effective_pipeline(requirement_id)
+        if stage_id not in eff["stages"]:
+            raise ValueError(
+                f"阶段 {stage_id} 不在当前需求的有效管道中（已停用或不存在），无法确认。")
+        # 用有效定义：章节契约 / 反思策略等沿用原有字段，上游依赖取「按编排顺序」推导结果
+        stage = eff["stages"][stage_id]
         # 确认门：上游 + 本阶段自身的待确认事项未全部确认 → 拦截（结构化清单由调用方转为 409）
-        pending = await self.get_upstream_pending(requirement_id, stage_id, codebase_id)
+        pending = await self.get_upstream_pending(requirement_id, stage_id, codebase_id,
+                                                  pipeline=eff)
         own_pending = await self.get_own_pending(requirement_id, stage_id, codebase_id)
         if own_pending:
-            pending[stage_id] = {"name": stage.get("name", stage_id), "items": own_pending}
+            pending[stage_id] = {"name": stage.get("label") or stage.get("name", stage_id), "items": own_pending}
         # research 产出格式门禁（把验收标准变成可执行检查）：绑定多代码库时，research 必须
         # 交付「跨代码库数据交互」专章 + `接口/事件 | 对端系统 | 契约要点` 表格。否则台账拿不到
         # 素材、下游 Plan/Design 无契约可对齐，而阶段却照样能确认——验收条款等于纸面文字。
@@ -254,13 +294,17 @@ class StageGateMixin:
         # 完成路径同样不豁免：未确认设计就确认构建属于状态倒挂。
         if stage_id == BUILD_STAGE_ID:
             states = await self.state.list_states_for_system(requirement_id, codebase_id)
+            # 与 check_gate 同口径：停用的上游透明跳过，否则「需求不需要设计」时
+            # 构建永远无法确认。
+            active = (await self.effective_pipeline(requirement_id))["stages"]
             unconfirmed = [
                 up for up in stage.get("input_doc_types", [])
-                if not self.state.is_confirmed(states.get(up))
+                if up in active and not self.state.is_confirmed(states.get(up))
             ]
             if unconfirmed:
                 names = "、".join(
-                    (self.stages.get(up) or {}).get("name", up) for up in unconfirmed
+                    (active.get(up) or {}).get("label") or (active.get(up) or {}).get("name", up)
+                    for up in unconfirmed
                 )
                 raise ValueError(
                     f"上游阶段尚未确认：{names}。请先在对应阶段卡片点「确认」"
@@ -352,7 +396,10 @@ class StageGateMixin:
         from_plan=True 时按 `stage_order` 从 stale_from_stage（默认 plan）开始截取清单——
         契约修订只影响「按契约做事」的下游阶段，不该把作为台账来源的 research 标脏。
         """
-        order_ids = [s["id"] for s in self.stage_order]
+        # 有效管道口径：顺序定制 / 阶段停用时，stale 目标也随需求变化；
+        # 未定制需求 = catalog 原序，行为不变。
+        eff = await self.effective_pipeline(requirement_id)
+        order_ids = list(eff["order"])
         targets = list(stage_ids or [])
         if from_plan:
             start = self.ledger_stale_from_stage()
@@ -396,13 +443,15 @@ class StageGateMixin:
         多代码库下各系统产出独立，stale 只在同一系统内向下传导——A 系统重跑设计
         不会让 B 系统的构建产出变脏（二者输入本就不同）。
         """
-        order_ids = [s["id"] for s in self.stage_order]
-        try:
-            idx = order_ids.index(stage_id)
-        except ValueError:
+        # 反向依赖图：下游 = 传递依赖本阶段的「仍生效」阶段（由 input_doc_types 推导）。
+        # 相比旧的「按 order 索引切片」，天然支持自定义顺序 / 停用阶段 / 分支 DAG，
+        # 且不会把停用阶段的产出标脏。未定制需求与旧行为等价。
+        eff = await self.effective_pipeline(requirement_id)
+        downstream = self.downstream_ids(eff["stages"], eff["order"], stage_id)
+        if stage_id not in eff["stages"]:
             return
         now = datetime.now().isoformat()
-        for down in order_ids[idx + 1:]:
+        for down in downstream:
             st = await self.state.get_state(requirement_id, down, codebase_id)
             # 只标记已有产出（draft/confirmed）的下游；纯 pending 无意义。
             # 注意：get_state 含「无系统共享记录」兜底，若该阶段尚未按系统拆分，
@@ -429,10 +478,14 @@ class StageGateMixin:
         now = datetime.now().isoformat()
         count = 0
         cb_filter = codebase_id or ""
+        # 只标「仍生效」的阶段：已停用 / 已删除自定义阶段的遗留产出不该被
+        # 全量扫描误标脏（它与当前管道无关，也不该继续影响进度口径）。
+        eff = await self.effective_pipeline(requirement_id)
+        active_ids = set(eff["order"])
         all_states = await self.state.list_states(requirement_id)
         for (sid, key_cb), st in all_states.items():
             # 台账是需求级共享产物，不参与「某阶段产出过期」语义（它由 research 重新入账刷新）
-            if sid == LEDGER_STAGE_ID:
+            if sid == LEDGER_STAGE_ID or sid not in active_ids:
                 continue
             if cb_filter and key_cb != cb_filter:
                 continue
@@ -441,4 +494,39 @@ class StageGateMixin:
             if st and (st.get("draft_content") or st.get("confirmed_content")):
                 await self._mark_state_stale(requirement_id, sid, st, key_cb or None, source, now)
                 count += 1
+        return count
+
+    async def reconcile_pipeline_stale(
+        self, requirement_id: str,
+        before_stages: Dict[str, Dict[str, Any]],
+        source: str = "pipeline",
+    ) -> int:
+        """流程结构变更（改序 / 启停 / 增删自定义阶段）后重算受影响阶段的 stale。
+
+        stale 是落在 stage_states 上的字段，原本只有「产出变化」才写；结构变更
+        本身不写，于是停用期间下游残留的脏不清、重新启用后该补的脏不补、
+        插入阶段后下游也不会重审。这里按「变更前后上游集合是否一致」精确补写，
+        覆盖全部系统维度；未产出过的阶段不标脏（与既有口径一致）。
+        """
+        eff = await self.effective_pipeline(requirement_id)
+        after = eff["stages"]
+        changed: set = set()
+        for sid, st in after.items():
+            new_ups = list(st.get("input_doc_types") or [])
+            old_ups = list((before_stages.get(sid) or {}).get("input_doc_types") or [])
+            if sid not in before_stages or new_ups != old_ups:
+                changed.add(sid)
+        if not changed:
+            return 0
+        now = datetime.now().isoformat()
+        all_states = await self.state.list_states(requirement_id)
+        count = 0
+        for (sid, key_cb), st in all_states.items():
+            if sid not in changed or sid == LEDGER_STAGE_ID:
+                continue
+            if not (st.get("draft_content") or st.get("confirmed_content")):
+                continue
+            await self._mark_state_stale(requirement_id, sid, st, key_cb or None,
+                                         source, now)
+            count += 1
         return count

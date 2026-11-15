@@ -28,9 +28,10 @@ export interface PendingItem {
 }
 
 export interface RunHandlers {
-  onChunk: (text: string) => void;
+  /** seq 为该事件在流中的序号；上层可据此对补发/重连事件做幂等去重 */
+  onChunk: (text: string, seq?: number) => void;
   // 模型思考过程（Qwen3 / DeepSeek-R1 等 reasoning）：可折叠展示用，不计入草稿
-  onThought?: (text: string) => void;
+  onThought?: (text: string, seq?: number) => void;
   // 阶段状态播报（如「进入阶段 / 评审范围 / 缺章自愈」）：仅作状态条展示，不计入实时产出
   // （区别于 onChunk 的文档正文），因此不会提前把思考过程（S0）收起。
   onBanner?: (text: string) => void;
@@ -57,6 +58,9 @@ export interface ConnectStageRunOptions {
   subscribeOnly?: boolean;
   /** 订阅时从哪个事件序号开始补发（用于断线后续看，避免重复接收）。 */
   cursor?: number;
+  /** 每消费一个事件回传最新序号：上层按 (阶段,系统) 缓存，下次订阅续看从该序号开始。
+   *  若只在连接结束时取返回值，中途断线/切系统会丢失进度并全量重放缓冲。 */
+  onCursor?: (cursor: number) => void;
   /** 选中某一「系统」（代码库）运行阶段时传入：使 research/plan/design 聚焦该代码库，
    *  而非跨库合一。缺省为空 = 全部代码库（现有行为）。 */
   codebaseId?: string | null;
@@ -70,8 +74,9 @@ export interface ConnectStageRunOptions {
   handlers: RunHandlers;
 }
 
-/** 把一条已解析的 SSE 事件派发到 handlers（门禁 / 思考 / 正文 / 终态）。返回是否终态。 */
-function dispatch(ev: any, handlers: RunHandlers): boolean {
+/** 把一条已解析的 SSE 事件派发到 handlers（门禁 / 思考 / 正文 / 终态）。返回是否终态。
+ *  seq 透传给正文/思考 handler：断线重连时服务端可能补发边界事件，上层据此幂等去重。 */
+function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
   if (ev.type === "blocked_pending") {
     handlers.onBlocked?.(ev.items || []);
     return true;
@@ -108,7 +113,7 @@ function dispatch(ev: any, handlers: RunHandlers): boolean {
     return true;
   }
   if (ev.type === "thought") {
-    handlers.onThought?.(String(ev.text || ""));
+    handlers.onThought?.(String(ev.text || ""), seq);
     return false;
   }
   // banner / notice 均为「状态播报」：只进状态条，不进实时产出（避免阶段刚启动就
@@ -117,7 +122,7 @@ function dispatch(ev: any, handlers: RunHandlers): boolean {
     handlers.onBanner?.(String(ev.text || ""));
     return false;
   }
-  if (ev.content) handlers.onChunk(String(ev.content));
+  if (ev.content) handlers.onChunk(String(ev.content), seq);
   if (ev.done) {
     handlers.onDone?.();
     return true;
@@ -163,7 +168,9 @@ async function consumeStageStream(
           continue; // 忽略半包
         }
         cursor += 1;
-        if (dispatch(ev, handlers)) {
+        // 实时回传进度：即便流中途断开、被 abort 或组件卸载，上层也已缓存到最新序号
+        opts.onCursor?.(cursor);
+        if (dispatch(ev, handlers, cursor)) {
           return { terminal: true, cursor };
         }
       }
@@ -263,7 +270,10 @@ export async function connectStageRun(opts: ConnectStageRunOptions): Promise<voi
       // 启动运行时若后端已在跑 → 改为订阅续看（同一需求同一阶段不可并发）
       if (res.status === 409 && !subscribeOnly) {
         subscribeOnly = true;
-        cursor = 0;
+        // 不强制归零：调用方若已按 (阶段,系统) 缓存了续看进度（opts.cursor），
+        // 从 0 重放缓冲会把已显示的正文再 append 一遍（正文翻倍）。
+        // 未传 cursor 时仍为 0，保持「启动撞上已在跑 → 完整补发」的既有行为。
+        cursor = opts.cursor ?? 0;
         continue;
       }
       if (res.status === 404 && subscribeOnly) {

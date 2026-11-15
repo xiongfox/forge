@@ -23,7 +23,10 @@ from ..stage_constants import (
     _PENDING_DECISION_RE,
     _CONFIRMED_HEADING_RE,
 )
-from ..stage_ledger import parse_interaction_table as _parse_interaction_table_impl
+from ..stage_ledger import (
+    ledger_entry_id_in_text,
+    parse_interaction_table as _parse_interaction_table_impl,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -326,7 +329,42 @@ class PendingExtractMixin:
         if content:
             items.extend([it for it in self.extract_pending_items(content)
                           if it["text"] not in scope_texts])
-        return items
+        return await self._filter_stale_ledger_items(requirement_id, items)
+
+    async def _filter_stale_ledger_items(self, requirement_id: str,
+                                         items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """剔除指向**已不存在**台账条目的待确认项（契约被删 / 台账被清空后自然失效）。
+
+        下游文档可能残留 `- [ ] 契约修订：[C-5] …` 而 C-5 已被判为错误契约删除。
+        这类项已无处置对象：留着会让阶段「台账门禁已放行、却永远确认不掉」，
+        点确认也只能得到「台账中不存在条目」。在此动态过滤，与台账保持一致。
+        """
+        if not items or not self.ledger_enabled():
+            return items
+        try:
+            refs = {ledger_entry_id_in_text(it.get("text") or "") for it in items}
+            refs.discard("")
+        except Exception:
+            return items
+        if not refs:
+            return items
+        try:
+            entries = await self.get_ledger_entries(requirement_id)
+        except Exception:
+            return items
+        alive = {(e.get("id") or "").upper() for e in entries}
+        out: List[Dict[str, Any]] = []
+        for it in items:
+            try:
+                ref = ledger_entry_id_in_text(it.get("text") or "")
+            except Exception:
+                ref = ""
+            if ref and ref.upper() not in alive:
+                logger.info(f"[ledger] 待确认项指向的条目 {ref} 已不存在，动态从清单剔除"
+                            f"（req={requirement_id}）")
+                continue
+            out.append(it)
+        return out
 
     async def get_own_confirmed_items(self, requirement_id: str, stage_id: str,
                                       codebase_id: str = None) -> List[Dict[str, Any]]:
@@ -350,29 +388,36 @@ class PendingExtractMixin:
         目的：上游已拍板的决策，下游 / 后续阶段不得再次列为「待确认事项」
         （满足「已确认的事项不能在下一阶段或后面的阶段再次确认」）。
 
-        沿 `input_doc_types` 做传递闭包（research→plan→design→build→review/test 全链路），
+        结构定制生效时直接采用 `effective_pipeline` 按编排顺序推导出的前置阶段全集；
+        未定制时沿 sdlc.yaml 的 `input_doc_types` 做传递闭包
+        （research→plan→design→build→review/test 全链路）。
         从各上游阶段的 `confirmed_content` 抽取 `## 已确认事项` 条目，按文案去重。
 
         返回 [{stage, stageName, text, decision, impact}, ...]。
         """
-        stage = self.get_stage(stage_id)
+        # 用有效阶段定义：依赖已按编排顺序推导；无需求上下文时回落 catalog 定义。
+        stage = await self.effective_stage(requirement_id, stage_id)
         if not stage:
             return []
-        # 传递闭包：从直接上游出发递归收集其上游，覆盖全链路（如 test 经 review/build/design/plan 触达 research）
-        seen: set = set()
-        queue = list(stage.get("input_doc_types", []))
         all_up: List[str] = []
-        while queue:
-            up = queue.pop(0)
-            if up in seen:
-                continue
-            seen.add(up)
-            all_up.append(up)
-            ups = self.get_stage(up)
-            if ups:
-                for x in ups.get("input_doc_types", []):
-                    if x not in seen:
-                        queue.append(x)
+        if stage.get("pipeline_derived"):
+            # 推导结果本身就是「全部前置生效阶段」，无需再闭包；再沿 catalog 定义走
+            # 反而会把已停用阶段重新拉回上游清单。
+            all_up = list(stage.get("input_doc_types") or [])
+        else:
+            seen: set = set()
+            queue = list(stage.get("input_doc_types", []))
+            while queue:
+                up = queue.pop(0)
+                if up in seen:
+                    continue
+                seen.add(up)
+                all_up.append(up)
+                ups = self.get_stage(up)
+                if ups:
+                    for x in ups.get("input_doc_types", []):
+                        if x not in seen:
+                            queue.append(x)
         result: List[Dict[str, Any]] = []
         seen_text: set = set()
         for up in all_up:

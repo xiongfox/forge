@@ -153,8 +153,11 @@ export function useLedger(deps: LedgerDeps) {
 
   // 台账表格行内「裁决」：填写统一后的契约 → 版本 +1 → 对端系统 plan 起 stale + 评审范围失效；
   // iface 非空表示同时改写「接口/事件」名称
-  const handleResolveLedgerEntry = async (entryId: string, resolution: string, iface?: string | null) => {
-    if (!selectedId) return;
+  // 返回是否成功：行内编辑器据此决定「成功后才清空用户输入」，失败保留长文本供重试。
+  const handleResolveLedgerEntry = async (
+    entryId: string, resolution: string, iface?: string | null,
+  ): Promise<boolean> => {
+    if (!selectedId) return false;
     setLedgerBusy(true);
     try {
       const r = await api.confirmInteractionEntry(selectedId, entryId, resolution, currentCodebaseId, iface);
@@ -166,16 +169,54 @@ export function useLedger(deps: LedgerDeps) {
           : `已确认契约 ${entryId}`,
         "ok",
       );
+      return true;
     } catch (e) {
       push("裁决契约条目失败：" + (e as Error).message, "err");
+      return false;
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  // 台账行内「编辑」：只改内容（接口名 / 方向 / 契约要点），不顺带确认。
+  // 与上面 handleResolveLedgerEntry 的分工：那个是「改 + 拍板」一步到已确认，
+  // 这个纯粹修正写错的契约；后端会版本 +1、对端 stale，并清掉下游文档里的旧投影与
+  // 该条目的 [C-x] 引用 —— 所以这里必须连带刷新阶段列表，别让用户看着旧门禁状态。
+  const handleEditLedgerEntry = async (
+    entryId: string,
+    patch: { iface?: string | null; detail?: string | null; direction?: string | null },
+  ): Promise<boolean> => {
+    if (!selectedId) return false;
+    setLedgerBusy(true);
+    try {
+      const r = await api.editInteractionEntry(selectedId, entryId, patch, currentCodebaseId);
+      await refreshLedger(selectedId, currentCodebaseId);
+      await refreshStages(selectedId, currentCodebaseId);
+      if (!r.changed) {
+        push(`契约 ${entryId} 内容未变化，未做修改`, "ok");
+      } else {
+        const bits = [`已更新契约 ${entryId}（v${r.version}）`];
+        if (r.direction_changed) bits.push("调用方向已改");
+        if (r.stale_systems && r.stale_systems.length > 0) {
+          bits.push(`${r.stale_systems.length} 个系统自 plan 起待重跑`);
+        }
+        if (r.purged_docs) bits.push(`已清理 ${r.purged_docs} 份系统文档中的旧投影/引用`);
+        push(bits.join("；"), "ok");
+      }
+      return true;
+    } catch (e) {
+      push("编辑契约条目失败：" + (e as Error).message, "err");
+      return false;
     } finally {
       setLedgerBusy(false);
     }
   };
 
   // 台账「合并接口」：把 duplicateId 合并进 primaryId（保留主条目，删除重复条目）
-  const handleMergeLedgerEntry = async (primaryId: string, duplicateId: string) => {
-    if (!selectedId) return;
+  const handleMergeLedgerEntry = async (
+    primaryId: string, duplicateId: string,
+  ): Promise<boolean> => {
+    if (!selectedId) return false;
     setLedgerBusy(true);
     try {
       const r = await api.mergeInteractionEntries(selectedId, primaryId, duplicateId, currentCodebaseId);
@@ -187,8 +228,10 @@ export function useLedger(deps: LedgerDeps) {
           : `已将 ${r.merged} 合并进 ${r.into}（主条目保留，重复条目删除）`,
         "ok",
       );
+      return true;
     } catch (e) {
       push("合并契约条目失败：" + (e as Error).message, "err");
+      return false;
     } finally {
       setLedgerBusy(false);
     }
@@ -204,6 +247,7 @@ export function useLedger(deps: LedgerDeps) {
     handleRebuildLedger,
     handleClearLedger,
     handleDeleteLedgerEntry,
+    handleEditLedgerEntry,
     handleConfirmLedgerEntry,
     handleResolveLedgerEntry,
     handleMergeLedgerEntry,

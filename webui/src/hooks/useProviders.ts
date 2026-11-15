@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { api, type ProviderInfo, type RequirementSummary } from "../lib/api";
+import { api, type ExecutorInfo, type ProviderInfo, type RequirementSummary } from "../lib/api";
 
 /**
  * 过滤「可用模型名」：LLM 配置（providers.yaml）里各供应商的 models 清单本身就是裸模型名
@@ -14,10 +14,14 @@ export function filterUsableModels(models: string[] | undefined): string[] {
 /**
  * useProviders：从 App 上帝组件中抽出的「LLM 供应商 / 模型 / 需求侧栏摘要」hook（P1-4）。
  *
- * 负责：供应商与模型清单、全局默认供应商/模型、各供应商模型清单（modelsByProvider）、
- * 需求侧栏摘要（summaries），以及初始化拉取 refreshMeta 与切换供应商 onProviderChange。
+ * 负责：供应商清单、全局默认供应商/模型、各供应商模型清单（modelsByProvider）、
+ * 需求侧栏摘要（summaries），以及初始化拉取 refreshMeta。
  * provider 通过 ref 读取（避免把 provider 放进 effect 依赖导致反复重建）。
  * 抽出后 App 不再持有供应商/模型相关状态与刷新逻辑。
+ *
+ * 顶栏已无「全局默认供应商 / 模型」切换入口：全局默认值在 providers.yaml / LLM 配置里维护，
+ * 换模型走各阶段卡片的逐阶段覆盖。因此这里不再维护顶栏专用的 models 清单与 onProviderChange；
+ * modelsByProvider 仍供阶段卡片下拉使用，model 仍作为执行与卡片展示的全局回落值。
  */
 export interface ProvidersDeps {
   push: (m: string, k?: "ok" | "err" | "info") => void;
@@ -30,10 +34,13 @@ export function useProviders(deps: ProvidersDeps) {
   const [defaultProvider, setDefaultProvider] = useState("");
   const [provider, setProvider] = useState("");
   const [model, setModel] = useState("");
-  const [models, setModels] = useState<string[]>([]);
   // 各供应商模型清单（初始化时一次拉全，供每阶段下拉用）
   const [modelsByProvider, setModelsByProvider] = useState<Record<string, string[]>>({});
   const [summaries, setSummaries] = useState<RequirementSummary[]>([]);
+  // 外部 CLI 执行器清单（含本机安装探测）：执行方式 / 验收方式下拉的唯一数据源。
+  // 原来前端写死 `self / claude` 两项，每加一个执行器都要改前端，且无法提示「未安装」。
+  const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
+  const [selfLabel, setSelfLabel] = useState("自研（内置模型）");
 
   // provider 通过 ref 读取，避免把 provider 放进依赖导致 effect 反复重建
   // （依赖链: setState → render → 重建 → 再请求）
@@ -50,6 +57,14 @@ export function useProviders(deps: ProvidersDeps) {
     } catch (e) {
       push("加载需求摘要失败：" + (e as Error).message, "err");
     }
+    // 执行器清单：失败不影响主流程（下拉会退化成只有「自研」+ 当前值）
+    try {
+      const ex = await api.listExecutors();
+      setExecutors(ex.executors);
+      setSelfLabel(ex.selfLabel);
+    } catch {
+      setExecutors([]);
+    }
     // 供应商 + 各供应商模型清单：listProviders 失败时模型清单无来源，一并提示
     try {
       const prov = await api.listProviders();
@@ -59,7 +74,7 @@ export function useProviders(deps: ProvidersDeps) {
       // （list_providers 已按供应商返回其 models 字段），作为下拉的唯一事实来源。
       // 不再调用 api.listModels：它会去查 LiteLLM 全局 /v1/models，把其它供应商的别名
       // 一并捞进来，导致每个下拉都变成「全目录」，厂商筛选形同虚设（执行器下拉混进
-      // ollama/*、lan_gateway/* 正是此因）。配置本身就是 per-provider 的权威关系。
+      // ollama/* 等其它供应商别名被一并捞进下拉正是此因）。配置本身就是 per-provider 的权威关系。
       const msMap: Record<string, string[]> = {};
       for (const p of prov.providers) {
         msMap[p.name] = filterUsableModels(p.models?.length ? p.models : [p.default_model]);
@@ -68,7 +83,7 @@ export function useProviders(deps: ProvidersDeps) {
       if (!providerRef.current) {
         setProvider(prov.default_provider);
         const p = prov.providers.find((x) => x.name === prov.default_provider);
-        if (p) { setModel(p.default_model); setModels(p.models || [p.default_model]); }
+        if (p) setModel(p.default_model);
       }
       return msMap;
     } catch (e) {
@@ -77,27 +92,14 @@ export function useProviders(deps: ProvidersDeps) {
     }
   }, [push]);
 
-  // 切换供应商 → 模型清单取自本供应商在 LLM 配置中的 models（modelsByProvider 已是配置驱动）。
-  // 状态尚未刷新时退化为直接读 providers 配置，保证下拉永远对齐「供应商 → 模型清单」关系。
-  const onProviderChange = (name: string) => {
-    setProvider(name);
-    const ms =
-      modelsByProvider[name] ??
-      filterUsableModels((providers.find((x) => x.name === name)?.models) || []);
-    setModels(ms);
-    const p = providers.find((x) => x.name === name);
-    setModel(p?.default_model || ms[0] || "");
-  };
-
   return {
     providers, setProviders,
+    executors, setExecutors, selfLabel,
     defaultProvider, setDefaultProvider,
     provider, setProvider,
     model, setModel,
-    models, setModels,
     modelsByProvider, setModelsByProvider,
     summaries, setSummaries,
     refreshMeta,
-    onProviderChange,
   };
 }

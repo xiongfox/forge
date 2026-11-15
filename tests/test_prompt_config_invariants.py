@@ -25,11 +25,14 @@ from forge.stage_constants import (
     _PENDING_SUGGEST_RE, _PENDING_IMPACT_RE, _PENDING_INPUT_RE,
     _PENDING_UNCHECKED_RE, _PENDING_CHECKED_RE,
 )
+from forge.stage_config import resolve_sdlc_config
 
 ROOT = Path(__file__).resolve().parent.parent
-SDLC = yaml.safe_load((ROOT / "config" / "sdlc.yaml").read_text(encoding="utf-8"))
 PROVIDERS = yaml.safe_load((ROOT / "config" / "providers.yaml").read_text(encoding="utf-8"))
-STAGES = SDLC["sdlc"]["stages"]
+# 走加载器解析而非读原始 YAML：sdlc.yaml 已改为 stage_catalog + default_workflow，
+# 提示词正文外置到 config/stage_content/*.md，只有 resolve_sdlc_config 会把正文注入
+# stage.prompt / stage.phases[].prompt——本文件校验的正是「运行期真正下发给模型」的模板。
+STAGES = list(resolve_sdlc_config(ROOT / "config" / "sdlc.yaml")["stages"].values())
 
 # 收口「待确认事项」的子提示词（其余子阶段刻意不含：如 static_reviewer 明确「不列待确认事项」）
 GUIDE_PROMPT_KEYS = [

@@ -26,6 +26,11 @@ from .common import (
     ExecutorCancelled,
     request_executor_cancel,
 )
+from .cli_parsers import (
+    extract_final_text,
+    parse_stream_event,
+    try_parse_json_line,
+)
 from .runners_mixin import StageRunnersMixin
 
 __all__ = [
@@ -46,6 +51,9 @@ __all__ = [
     "_escalate_kill",
     "_parse_claude_result",
     "_parse_claude_stream_event",
+    "extract_final_text",
+    "parse_stream_event",
+    "try_parse_json_line",
     "_phase_scratch_dir",
     "request_executor_cancel",
 ]

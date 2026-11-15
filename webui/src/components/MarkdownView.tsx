@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, FileText, Link2 } from "lucide-react";
@@ -8,10 +8,14 @@ import { PendingItemCard } from "./PendingItemCard";
 import { Mermaid } from "./Mermaid";
 import type { RequirementReference, PendingItem } from "../lib/api";
 
+// react-markdown v9 的 MarkdownHooks 把 remarkPlugins 放进 useEffect 依赖；每次渲染传
+// 新数组会让整篇文档重新 parse。SSE 每个 chunk 触发一次父级重渲染 → O(chunks × doc)。
+const REMARK_PLUGINS = [remarkGfm];
+
 // Markdown 渲染样式：prose + 代码块深色 + 表格描边。
 // 支持引用芯片：正文中的 [文字](ref:<id>) 渲染为可点击芯片——外部链接新标签页打开，
 // 本地文件点击复制路径（浏览器无法直开本地文件）。references 提供 id → 地址 的映射。
-export function MarkdownView({
+export const MarkdownView = memo(function MarkdownView({
   content,
   className,
   references,
@@ -32,18 +36,25 @@ export function MarkdownView({
   confirmedItems?: PendingItem[];
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+  }, []);
 
   const copyPath = async (id: string, path: string) => {
     try {
       await navigator.clipboard.writeText(path);
       setCopiedId(id);
-      setTimeout(() => setCopiedId((c) => (c === id ? null : c)), 1500);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(
+        () => setCopiedId((c) => (c === id ? null : c)), 1500);
     } catch {
       /* 剪贴板不可用时静默 */
     }
   };
 
-  const mdComponents = {
+  // components 对象同样不能每次渲染新建：只在引用列表 / 复制态变化时重建
+  const mdComponents = useMemo(() => ({
     pre({ children }: any) {
       return <>{children}</>;
     },
@@ -128,9 +139,9 @@ export function MarkdownView({
     td({ children }: any) {
       return <td className="border-b border-border px-3 py-2 align-top">{children}</td>;
     },
-  };
+  }), [references, copiedId]);
 
-  const segments = segmentPending(content);
+  const segments = useMemo(() => segmentPending(content), [content]);
   // 「待确认 / 已确认」两种模式各自只渲染一次：用后端权威列表（pendingItems / confirmedItems）
   // 渲染首个命中的同名章节，其余同名章节（模型重复写标题 / 重跑回填导致）直接丢弃，杜绝双处重复。
   // 若某模式在文档中完全没有章节、但后端列表非空（如评审范围 4 要素等独立事实源），再补一个
@@ -140,7 +151,7 @@ export function MarkdownView({
   segments.forEach((seg, idx) => {
     if (typeof seg === "string") {
       rendered.push(
-        <ReactMarkdown key={idx} remarkPlugins={[remarkGfm]} components={mdComponents}>
+        <ReactMarkdown key={idx} remarkPlugins={REMARK_PLUGINS} components={mdComponents}>
           {seg}
         </ReactMarkdown>,
       );
@@ -176,7 +187,7 @@ export function MarkdownView({
       {rendered}
     </div>
   );
-}
+});
 
 // 「待确认事项 / 已确认事项」章节：标题 + 分组 + 每条渲染为完整交互卡片
 // （直接复用 PendingItemCard：同时支持「采纳建议」与「自主决策填写意见」两种确认方式，
@@ -225,17 +236,17 @@ function PendingSectionView({
   }
   return (
     <div className="my-3">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponentsPlain}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
         {seg?.heading || `## ${title}`}
       </ReactMarkdown>
       {seg && seg.preamble.length > 0 && (
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponentsPlain}>
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
           {seg.preamble.join("\n")}
         </ReactMarkdown>
       )}
       {groups.map((g, gi) => (
         <div key={gi} className="mt-2">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={mdComponentsPlain}>
+          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
             {`**${g.label}**`}
           </ReactMarkdown>
           <div className="space-y-2">

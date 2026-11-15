@@ -83,7 +83,12 @@ export function useStages(deps: StageViewDeps): StageViewState {
   const editingStateRef = useRef({ stage: false, dirty: false });
   editingStateRef.current = { stage: editingStage, dirty: editingDirty };
 
-  // 选择需求 → 加载阶段 + 各阶段产出；重置到当前环节
+  // 切换需求的请求序号：快速连点卡片时只让最后一次生效，旧响应不得覆写新上下文。
+  const reqSeqRef = useRef(0);
+
+  // 选择需求 → **事务性**切换上下文（关联代码库 + 选中态 + 查看态）。
+  // 阶段总览 / 产出 / 评审范围 / 台账统一交给 App 的 (selectedId, currentCodebaseId)
+  // effect 加载：旧实现两边都 setStages/setContent，最后完成的赢，快速切需求会串数据。
   const loadRequirement = useCallback(async (id: string) => {
     // 防丢失守卫：编辑态有未保存改动时，切换需求会静默丢弃草稿，先提示确认。
     // A5：守卫必须排在**任何状态写入之前**——用户取消时不能先改 selectedId /
@@ -92,36 +97,29 @@ export function useStages(deps: StageViewDeps): StageViewState {
     if (editingStateRef.current.stage && editingStateRef.current.dirty) {
       if (!window.confirm("当前阶段有未保存的编辑，切换需求将丢失这些修改。确定离开吗？")) return;
     }
-    setSelectedId(id);
-    setViewingStage(null);
-    setEditingStage(false);
-    setEditingDirty(false);
-    // 切换需求：重置「当前系统」上下文（不同需求的代码库集合不同，避免选中串号）
-    setCurrentCodebaseId(null);
-    setLoading(true);
+    const seq = ++reqSeqRef.current;
     try {
       const cbs = await api.listCodebases(id);
+      // 已被后续切换取代：本次响应作废，不写任何状态
+      if (seq !== reqSeqRef.current) return;
+      // 一次性提交（React 18 自动批处理）：App effect 只跑一轮；不再「先置 null 再置
+      // initialCb」，那会额外触发一次「全部系统」视角的无效请求。
       setCodebases(cbs);
-      // 去掉「全部」后，始终需要一个明确的系统作用域：默认选中第一个代码库；无库时回落 null（条上只留「管理」入口）
-      const initialCb = cbs[0]?.id ?? null;
-      setCurrentCodebaseId(initialCb);
-      // 阶段总览按「聚焦系统」拉取：各系统产出独立，先定系统再取该系统的阶段状态
-      const { stages: sts, codebaseStatuses: cbStatuses } = await api.listStages(id, initialCb);
-      setStages(sts);
-      setCodebaseStatuses(cbStatuses);
-      const outs = await Promise.all(
-        sts.map((s) => api.getOutput(id, s.id, "draft", initialCb).then((o) => [s.id, o.content] as const))
-      );
-      const map: Record<string, string | null> = {};
-      outs.forEach(([sid, c]) => { map[sid] = c; });
-      setContent(map);
-      // 评审范围：从需求绑定的代码库自动解析（失败/无绑定按「未配置」处理，review 运行前会引导绑定）
-      try { setReviewScope(await api.getReviewScope(id, initialCb)); }
-      catch { setReviewScope(null); }
+      setCurrentCodebaseId(cbs[0]?.id ?? null);
+      setSelectedId(id);
+      setViewingStage(null);
+      setEditingStage(false);
+      setEditingDirty(false);
+      // 清空上一需求的阶段数据：新数据到达前不闪现旧产出，更不能被误确认
+      setStages([]);
+      setContent({});
+      setCodebaseStatuses({});
+      setReviewScope(null);
     } catch (e) {
-      push("加载阶段失败：" + (e as Error).message, "err");
-    } finally {
-      setLoading(false);
+      if (seq !== reqSeqRef.current) return;
+      // 事务性提交：失败时**零状态写入**，selectedId 仍指向原需求。从根本上杜绝
+      // 「新 id + 旧 stages/content」被拿去确认/运行（旧实现的 catch 只弹 3 秒 Toast）。
+      push("加载需求失败：" + (e as Error).message + "，已保留当前需求", "err");
     }
   }, [push]);
 
@@ -142,12 +140,14 @@ export function useStages(deps: StageViewDeps): StageViewState {
   }, [currentCodebaseId]);
 
   // 运行 / 确认门禁引导：把上游未确认的待确认事项按阶段汇总，提示并跳转到首个未确认阶段。
-  const gateGuide = (groups: { id: string; name: string; count: number }[]) => {
+  // 必须 useCallback：它经 buildRunHandlers → followStage 逐层进入 App 运行态探测 effect 的
+  // 依赖；内联函数每次渲染换引用，SSE 流式期间每个 chunk 会多发一次 getStageRunStatus。
+  const gateGuide = useCallback((groups: { id: string; name: string; count: number }[]) => {
     if (groups.length === 0) return;
     const detail = groups.map((g) => `「${g.name}」${g.count} 项`).join("、");
     push(`待确认事项未完成：${detail}。已定位到「${groups[0].name}」阶段，请先逐项确认`, "info");
     setViewingStage(groups[0].id);
-  };
+  }, [push]);
 
   // 右侧 step / 流程进度条：任意节点切换 → 中间只看该环节（点击即联动，无查看/编辑按钮）。
   // 防丢失守卫：编辑态有未保存改动时，切换环节会静默丢弃草稿，先提示确认；用户取消则不切。

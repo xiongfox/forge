@@ -118,7 +118,7 @@ export function PendingItemCard({
                     ? "留空则按建议值确认；也可填写自定义值覆盖…"
                     : "输入你的决策意见 / 补充说明（可选，留空则仅勾选确认）…"
             }
-            className="mt-2 w-full resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-[12.5px] leading-6 outline-none focus:border-brand focus:ring-2 focus:ring-brand/20"
+            className="mt-2 w-full resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-[12.5px] leading-6 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring"
           />
           <div className="mt-1.5 flex items-center justify-end gap-2">
             {required && !trimmed && (

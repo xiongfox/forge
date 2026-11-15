@@ -180,7 +180,7 @@ class StageReviewMixin:
         raw = ""
         try:
             async for ev in self.llm.run_agent_stream(
-                "static_reviewer", prompt, provider="lan_gateway",
+                "static_reviewer", prompt, provider="ollama",
                 system_prompt_override=(
                     "你是结构化 JSON 提取器。严格只输出 JSON 数组，不要任何解释或代码块围栏。"
                 ),

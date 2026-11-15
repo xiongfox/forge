@@ -305,6 +305,16 @@ class StageStateStore:
         """
         return await self.backend.delete_stage_states(requirement_id, except_stage_ids)
 
+    async def delete_stage_state_for_stage(self, requirement_id: str,
+                                           stage_id: str) -> int:
+        """级联清理某自定义阶段的全部 (阶段, 系统) 产出状态，返回删除数。
+
+        删除自定义阶段定义后，其 stage_states 不再被 /api/stages 展示，却仍会被
+        list_states / mark_all_stages_stale 扫到并标脏；而悬空清理只按「需求已删除」
+        判定，需求仍存活时永远回收不了 —— 故在删定义时按阶段精确清理。
+        """
+        return await self.backend.delete_stage_state_for_stage(requirement_id, stage_id)
+
     async def get_confirmed_input(self, requirement_id: str, stage_id: str,
                                  codebase_id: str = None) -> str:
         """取某上游阶段的「已确认」产出内容（按系统维度），供下游作为输入。"""
@@ -407,6 +417,7 @@ class StageStateStore:
         "stage_states",
         "requirement_codebases",
         "requirement_stage_overrides",
+        "requirement_custom_stages",   # 需求级自定义阶段定义（管道定制）
         "review_configs",
         "review_findings",
         "review_scope_states",

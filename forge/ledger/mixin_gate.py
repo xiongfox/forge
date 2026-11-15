@@ -110,7 +110,7 @@ class LedgerGateMixin:
         """消费阶段的台账门禁：本系统涉及的 draft / conflict 条目未闭环则拦截。
 
         三道开关（任一不满足即放行）：
-          1) 全局 `sdlc.interaction_ledger.enabled` / `.gate`；
+          1) 全局 `sdlc.policies.interaction_ledger.enabled` / `.gate`；
           2) 阶段级 `require_ledger_confirmed`（sdlc.yaml 各 stage 字段）；
           3) 需求确实绑定了 ≥2 个系统（单库需求零感知）。
         research 阶段不检查（台账由 research 沉淀，鸡生蛋问题）。
@@ -118,7 +118,10 @@ class LedgerGateMixin:
         empty = {"ok": True, "items": [], "entries": [], "cleared": False}
         if not self.ledger_enabled() or not self.ledger_gate_enabled():
             return empty
-        if not self.ledger_require_confirmed(stage_id):
+        # 传入有效定义：自定义阶段不在 catalog 里，只读 catalog 会让台账门禁
+        # 对其静默绕过，且无法通过任何 API 补回。
+        eff_stage = await self.effective_stage(requirement_id, stage_id)
+        if not self.ledger_require_confirmed(stage_id, stage=eff_stage):
             return empty
         if not await self.is_multi_codebase(requirement_id):
             return empty

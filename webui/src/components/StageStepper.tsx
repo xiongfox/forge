@@ -1,26 +1,28 @@
 import { useState } from "react";
 import { Check, Flag, AlertTriangle, ChevronRight, ChevronDown, ListChecks, FileText, Download } from "lucide-react";
-import { cn, STATUS_META, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
+import { cn, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
+import { stageLabel } from "../lib/stageView";
+import { deriveStageState, stageProgress, stageStateTooltip, type StageState } from "../lib/stageState";
 import { Badge } from "./ui";
 import type { StageInfo } from "../lib/api";
 
-// 状态徽标短标签（节省横向篇幅）
-const SHORT_LABEL: Record<string, string> = {
-  pending: "待运行",
-  draft: "草稿",
-  confirmed: "已确认",
-  rejected: "驳回",
-};
+// 当前环节（导航语义）的蓝色高亮：只叠加在「待运行 / 待确认 / 待上游」上。
+// 需重跑 / 已驳回 / 已停用 / 运行中 / 已确认 一律保持各自状态色，避免导航态把状态色盖掉
+// （旧实现里 stale 虽显示「需重跑」，节点却仍按 isConfirmed 画绿、连接线也画绿）。
+const CURRENT_NODE = "bg-brand text-brand-foreground border-brand current-node-ring animate-[breathe_2s_ease-in-out_infinite]";
 
 // 看板右侧「流程进度」：紧凑纵向步骤条；专注模式下由 App 直接隐藏（不渲染）。
 // 结构自上而下：进度头 → 当前环节验收标准（可折叠）→ 阶段节点列表（状态卡片）。
 // 每个阶段卡片下方、两节点之间直接内嵌该阶段的「文档」链接（点击全屏查看）。
+//
+// 状态口径：全部走 lib/stageState.ts 的 8 态派生，不在本组件内自行组合
+// status / stale / runnable / running；SHORT_LABEL 与 STATUS_META 已移除。
 export function StageStepper({
   stages, currentId, viewingId, activeStage, onSwitch, onViewDoc,
-  outputs = {}, requirementName, codebaseName,
+  outputs = {}, requirementName, codebaseName, runningStageId = null,
 }: {
   stages: StageInfo[];
-  currentId: string | null;     // 流程当前所处环节（第一个未确认阶段）
+  currentId: string | null;     // 流程当前所处环节（第一个未完成阶段）
   viewingId: string | null;     // 中间看板正在展示的环节
   activeStage: StageInfo | null; // 当前查看的阶段（其验收标准展示在节点列表上方）
   onSwitch: (id: string) => void;
@@ -28,25 +30,24 @@ export function StageStepper({
   outputs?: Record<string, string | null>;  // 各阶段产出（doc_type 内容），用于流程进度中罗列
   requirementName?: string;     // 需求标题，作为阶段文档下载文件名前缀
   codebaseName?: string | null; // 当前选中的代码库名称（胶囊系统条），作为文件名最前缀
+  runningStageId?: string | null; // SSE 正在运行的阶段：步骤条同步显示「运行中」
 }) {
   // 验收标准默认折叠为一行，避免占用节点列表空间
   const [showAcceptance, setShowAcceptance] = useState(false);
 
-  const total = stages.length || 1;
-  const confirmed = stages.filter((s) => s.status === "confirmed").length;
-  const staleCount = stages.filter((s) => s.stale).length;
-  const pct = Math.round((confirmed / total) * 100);
+  const ctx = { runningStageId };
+  const stateOf = (s: StageInfo): StageState => deriveStageState(s, ctx);
+  // 阶段级聚合：只有「已确认」计入 n/total，需重跑 / 驳回 / 待确认都不算完成
+  const { confirmed, pct } = stageProgress(stages, ctx);
+  const staleCount = stages.filter((s) => stateOf(s).key === "stale").length;
+  const activeState = activeStage ? stateOf(activeStage) : null;
 
-  const nodeCls = (s: StageInfo, isViewing: boolean, isCurrent: boolean, isConfirmed: boolean) =>
+  const nodeCls = (state: StageState, isViewing: boolean, isCurrent: boolean) =>
     cn(
       "absolute left-0 top-0 w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold border-2 transition",
-      isConfirmed && !s.stale
-        ? "bg-ok text-white border-ok"
-        : isCurrent
-        ? "bg-brand text-brand-foreground border-brand shadow-[0_0_0_3px_rgba(59,130,246,0.18)]"
-        : s.stale
-        ? "bg-warn-soft border-warn text-warn"
-        : "bg-card border-border text-muted-foreground",
+      isCurrent && ["pending_run", "pending_confirm", "blocked_upstream"].includes(state.key)
+        ? CURRENT_NODE
+        : state.nodeCls,
       isViewing && "ring-2 ring-brand/40"
     );
 
@@ -69,8 +70,9 @@ export function StageStepper({
       </div>
 
       {/* 当前环节验收标准（位于节点列表上方）：从主区卡片移到这里，让看板主区只聚焦产出。
-          默认折叠为一行，展开后列出条目 + 门禁 / stale 提示（限高可滚动） */}
-      {activeStage && (
+          默认折叠为一行，展开后列出条目 + 门禁 / stale 提示（限高可滚动）。
+          这些提示属于「修饰信息层」，只解释主状态为何成立，不改写状态名。 */}
+      {activeStage && activeState && (
         <div className="border-b border-border shrink-0 bg-muted/40">
           <button
             onClick={() => setShowAcceptance((v) => !v)}
@@ -84,25 +86,25 @@ export function StageStepper({
           {showAcceptance && (
             <div className="px-3 pb-2.5 max-h-[38vh] overflow-y-auto thin-scroll">
               <div className="text-[10.5px] font-bold text-foreground mb-1 truncate">
-                {activeStage.name}
+                {stageLabel(activeStage)}
               </div>
               <ul className="list-disc pl-4 space-y-1 text-[11px] leading-snug text-foreground/90">
                 {activeStage.acceptance.map((a, i) => <li key={i}>{a}</li>)}
               </ul>
-              {!activeStage.runnable && activeStage.status === "pending" && (
+              {activeState.key === "blocked_upstream" && (
                 <div className="mt-2 text-[10.5px] text-warn bg-warn-soft rounded-lg px-2 py-1">
                   ⛔ 需先确认上游：{activeStage.gate_missing.join("、")}
                 </div>
               )}
-              {activeStage.stale && (
+              {activeState.key === "stale" && (
                 <div className="mt-1.5 text-[10.5px] text-warn bg-warn-soft rounded-lg px-2 py-1">
                   ⚠️ {activeStage.stale_reason
                     ? activeStage.stale_reason.replace(/。.*/, "")
                     : `上游（${activeStage.stale_from}）已变更`}
                 </div>
               )}
-              {activeStage.confirmed_at && !activeStage.stale && (
-                <div className="mt-1.5 text-[10px] text-muted-foreground">
+              {activeState.key === "confirmed" && activeStage.confirmed_at && (
+                <div className="mt-1.5 text-[12px] text-fg-3">
                   确认于 {fmtDate(activeStage.confirmed_at)}
                 </div>
               )}
@@ -114,39 +116,40 @@ export function StageStepper({
       <div className="flex-1 overflow-y-auto thin-scroll p-2.5">
         <ol className="relative">
           {stages.map((s, i) => {
-            const meta = STATUS_META[s.status];
+            const state = stateOf(s);
             const isCurrent = s.id === currentId;
             const isViewing = s.id === viewingId;
             const isLast = i === stages.length - 1;
-            const isConfirmed = s.status === "confirmed";
-            // 阶段名取中文短名（"Design · 设计" → "设计"），节省横向空间
-            const shortName = s.name.includes(" · ") ? s.name.split(" · ")[1] : s.name;
+            // 阶段名取中文短名（统一口径，节省横向空间）
+            const shortName = stageLabel(s);
             // 该阶段文档：紧贴卡片下方、位于两阶段节点之间
             const out = outputs?.[s.id] || "";
             const hasDoc = out.trim().length > 0;
             const docLen = out.replace(/\s+/g, "").length;
             const docLabel = docLen >= 1000 ? `${(docLen / 1000).toFixed(1)}k字` : `${docLen}字`;
             // 文档名：与下载文件名保持一致（<阶段中文名><版本>，如「需求调研V1.0」）
-            const docName = `${s.label || shortName}${`V1.${s.minor_version ?? 0}`}`;
+            const docName = `${shortName}${`V1.${s.minor_version ?? 0}`}`;
             return (
               <li
                 key={s.id}
                 className="relative pl-8 pb-1.5 cursor-pointer group"
                 onClick={() => onSwitch(s.id)}
-                title={`${s.name} · ${meta.label} — 点击在中间看板查看`}
+                title={`${stageLabel(s)} · ${stageStateTooltip(s, state)} — 点击在中间看板查看`}
               >
-                {/* 连接线：贯穿到下一节点（文档行位于其间） */}
+                {/* 连接线：只有「已确认」画绿；stale / 驳回 / 待确认不再沿用已确认的绿线 */}
                 {!isLast && (
                   <span
                     className={cn(
                       "absolute left-[11px] top-6 bottom-0 w-0.5",
-                      isConfirmed ? "bg-ok/40" : "bg-border"
+                      state.lineDone ? "bg-ok/40" : "bg-border"
                     )}
                   />
                 )}
                 {/* 节点圆（与卡片同属 li 的点击区） */}
-                <span className={nodeCls(s, isViewing, isCurrent, isConfirmed)}>
-                  {isConfirmed && !s.stale ? <Check className="h-3 w-3" /> : s.stale ? "!" : s.order}
+                <span className={nodeCls(state, isViewing, isCurrent)}>
+                  {state.key === "confirmed"
+                    ? <Check className="h-3 w-3" />
+                    : ["stale", "rejected"].includes(state.key) ? "!" : s.order}
                 </span>
 
                 {/* 节点内容：阶段名 + 状态 + 定制模型徽标 */}
@@ -164,8 +167,8 @@ export function StageStepper({
                       （那里横向空间充足可完整显示），此处不再展示，避免窄面板下的截断与换行。 */}
                   <div className="flex items-center gap-1 min-w-0">
                     <span className="text-[12px] font-bold leading-tight truncate min-w-0">{shortName}</span>
-                    <Badge className={cn(meta.cls, "ml-auto shrink-0 text-[10px] px-1.5 py-0")}>
-                      {s.stale ? "需重跑" : SHORT_LABEL[s.status] ?? meta.label}
+                    <Badge className={cn(state.badgeCls, "ml-auto shrink-0 text-[10px] px-1.5 py-0")}>
+                      {state.shortLabel}
                     </Badge>
                   </div>
                 </div>
@@ -179,7 +182,7 @@ export function StageStepper({
                       className="flex-1 min-w-0 flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left transition group hover:bg-brand/5 hover:ring-1 hover:ring-brand/30"
                       title={`查看 ${docName} 文档`}
                     >
-                      <FileText className={cn("h-3.5 w-3.5 shrink-0", isConfirmed ? "text-ok" : "text-brand")} />
+                      <FileText className={cn("h-3.5 w-3.5 shrink-0", state.key === "confirmed" ? "text-ok" : "text-brand")} />
                       <span className="text-[11px] font-semibold text-foreground/90 truncate flex-1">{docName}</span>
                       <span className="text-[10px] text-muted-foreground shrink-0 group-hover:text-brand">{docLabel}</span>
                       <ChevronRight className="h-3 w-3 text-muted-foreground/50 shrink-0 group-hover:text-brand" />
@@ -187,7 +190,7 @@ export function StageStepper({
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
-                        downloadMarkdown(out, buildStageDocName(requirementName, s.label || s.name, `V1.${s.minor_version ?? 0}`, codebaseName));
+                        downloadMarkdown(out, buildStageDocName(requirementName, stageLabel(s), `V1.${s.minor_version ?? 0}`, codebaseName));
                       }}
                       className="shrink-0 rounded-md p-1.5 text-muted-foreground transition hover:bg-brand/5 hover:text-brand"
                       title={`下载 ${docName} 文档（Markdown）`}

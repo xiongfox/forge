@@ -80,7 +80,8 @@ class LedgerSyncMixin:
         prev_entries = self.entries_with_status(state)
         prev_status = {e.get("id"): e.get("status") for e in prev_entries}
         entries, changes, next_serial = merge_entries(
-            prev_entries, prev_status, parsed, int(state.get("next_serial") or 1))
+            prev_entries, prev_status, parsed, int(state.get("next_serial") or 1),
+            removed=state.get("removed_history") or [])
         revision = int(state.get("revision") or 0) + 1
         req = None
         try:
@@ -113,6 +114,9 @@ class LedgerSyncMixin:
             state.pop(k, None)
         await self._save_ledger_state(requirement_id, state)
 
+        if changes.get("suppressed"):
+            logger.info(f"[ledger] 本次入账跳过 {len(changes['suppressed'])} 条曾被人工删除的契约"
+                        f"（req={requirement_id}, codebase={codebase_id}）")
         touched = changes["revised"] + changes["conflict"]
         if touched:
             await self._propagate_ledger_changes(requirement_id, entries, touched,
@@ -122,7 +126,10 @@ class LedgerSyncMixin:
                     f"冲突 {len(changes['conflict'])}，共 {len(entries)} 条")
         return {"enabled": True, "revision": revision, "total": len(entries),
                 "added": len(changes["added"]), "revised": len(changes["revised"]),
-                "conflict": len(changes["conflict"]), "content": doc}
+                "conflict": len(changes["conflict"]),
+                # 曾被人工删除且内容未变的条目：本次入账主动跳过（墓碑）
+                "suppressed": len(changes.get("suppressed") or []),
+                "content": doc}
 
     async def ingest_interaction_ledger(self, requirement_id: str,
                                         force: bool = False) -> Dict[str, Any]:
@@ -135,7 +142,7 @@ class LedgerSyncMixin:
         bindings = await self.ledger_bindings(requirement_id)
         if len(bindings) < max(2, self.ledger_min_systems()):
             return {"enabled": True, "skipped": "single_system", "systems": len(bindings)}
-        total = {"added": 0, "revised": 0, "conflict": 0}
+        total = {"added": 0, "revised": 0, "conflict": 0, "suppressed": 0}
         systems = 0
         content = ""
         revision = 0

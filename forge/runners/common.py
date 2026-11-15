@@ -29,6 +29,35 @@ TEST_VERIFY_TIMEOUT = int(os.environ.get("FORGE_TEST_VERIFY_TIMEOUT", "300"))
 
 KILL_GRACE_SECONDS = float(os.environ.get("FORGE_EXECUTOR_KILL_GRACE", "5"))
 
+# 执行器 CLI 的「固有上下文开销」：与阶段内容无关、只要起一次 CLI 就要付的固定部分。
+# 实测基线（Claude Code 2.1.303 / 本机 2026-11-15，抓取一次真实 /v1/messages 请求体）：
+#   总 64,105 字符，其中 20 个工具的 JSON schema 占 48,330、system 三块 5,769、
+#   末尾注入的 environment 块 8,410 —— 折算约 17,000 tokens。
+# ⚠️ 该值随 Claude Code 版本漂移（工具增删、system 措辞调整都会变），升级后应重新实测；
+# 也允许经 FORGE_CLI_FIXED_OVERHEAD 覆盖，便于在不同机器上快速校准。
+CLI_FIXED_OVERHEAD_TOKENS = int(os.environ.get("FORGE_CLI_FIXED_OVERHEAD", "17000"))
+
+# 执行器 CLI 请求的输出上限（即 Anthropic 请求体的 max_tokens）。
+# Claude Code 默认声明 32000：在 32768 窗口的本地模型上，这等于只给提示词留 768 tokens，
+# 任务描述（在消息末尾）会被 Ollama 整段截断丢弃，模型于是只看得到 system、反问用户
+# 「想让我做什么」，且该反问会被当作 result 正文落库——必须压到「窗口 - 提示词 - 固有开销」
+# 的合理区间。经 CLAUDE_CODE_MAX_OUTPUT_TOKENS 注入 CLI 子进程。
+DEFAULT_CLI_MAX_OUTPUT_TOKENS = int(os.environ.get("FORGE_CLI_MAX_OUTPUT", "6000"))
+
+
+def estimate_tokens(text: str) -> int:
+    """粗估文本的 token 数：CJK / 全角 ≈ 1 token/字，ASCII ≈ 4 字符/token。
+
+    与 llm_client 自研路径的上下文预检同一口径（刻意留有余量，宁可高估）。
+    仅用于「是否必然溢出」的拦截判断，不追求分词器级精度。
+    """
+    if not text:
+        return 0
+    n = 0.0
+    for ch in text:
+        n += 1 if ord(ch) > 0x2E80 else 0.25
+    return int(n)
+
 CLI_ALLOWED_ENV = (
     "PATH", "HOME", "USER", "LOGNAME", "SHELL",
     "LANG", "LC_ALL", "LC_CTYPE", "LANGUAGE",
@@ -68,31 +97,55 @@ def _phase_scratch_dir(stage_id: str, role: str, codebase_id: str = None) -> str
     prefix = f"forge_shell_{safe_stage}_{safe_role}_{safe_cb}_"
     return tempfile.mkdtemp(prefix=prefix)
 
-def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str) -> Dict[str, str]:
-    """构造传给执行器 CLI 的环境变量（B2 · env 白名单 + 显式注入）。
+def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
+                  norm_model: str = None, max_output: int = None) -> Dict[str, str]:
+    """构造传给执行器 CLI 的环境变量（B2 · env 白名单 + 按执行器类型注入）。
 
-    仅从父进程继承 CLI_ALLOWED_ENV 白名单内的基础环境（不再全量透传），再叠加我们显式
-    设置的 ANTHROPIC_* 等变量，使 CLI 经 LiteLLM 代理路由。返回全新 dict，不改动 os.environ。
+    仅从父进程继承 CLI_ALLOWED_ENV 白名单内的基础环境（不再全量透传），再按执行器的
+    `env_kind` 决定是否叠加代理变量：
+
+    - `anthropic`（claude）：注入 ANTHROPIC_* 使 CLI 经 LiteLLM 代理路由，做到
+      「所有 LLM 调用统一走 LiteLLM」。
+    - `native`（workbuddy / qoder / trae / dsh）：**不注入**任何代理变量。这些 CLI
+      自带账号体系与模型配置，凭空覆盖它们的后端地址只会把「已登录」变成鉴权失败；
+      模型选择通过 --model（模型 ID）表达。
+
+    ⚠️ 模型名双轨制（关键，Claude Code 2.x 客户端校验）：
+    - ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL 必须是对 CLI 合法的「档位名」
+      （sonnet / opus / haiku / claude-* 全名）——由 norm_model 传入；否则 Claude Code
+      会在发请求前以 unrecognized_model 致命拦截（即便 LiteLLM 代理本可接受该本地别名）。
+    - 真正的 LiteLLM 别名（如 ollama/qwen3:14b）只放在 ANTHROPIC_DEFAULT_SONNET_MODEL
+      等 *_DEFAULT_* 变量里，由 CLI 在发请求时按档位映射回该别名，再经代理路由到本地模型。
     """
     env: Dict[str, str] = {k: os.environ[k] for k in CLI_ALLOWED_ENV if k in os.environ}
-    if cli == "claude":
-        # Claude Code 会在 ANTHROPIC_BASE_URL 之后拼接 /v1/messages；
-        # 因此 base_url 末尾【不要】带 /v1（否则变成 /v1/v1/messages 双拼 404）。
-        env["ANTHROPIC_BASE_URL"] = base
-        # LiteLLM 代理要的鉴权头（值可为任意串，须与 LiteLLM master_key 一致）；
-        # 同时给 api_key / auth_token 两个变量，兼容 Claude Code 不同版本的取用习惯。
-        env["ANTHROPIC_API_KEY"] = api_key
-        env["ANTHROPIC_AUTH_TOKEN"] = api_key
-        # 强制 Claude Code 用本地模型别名（LiteLLM model_name），否则它会请求
-        # claude-sonnet-4-... 等云端档位名，被 LiteLLM 拒绝。
-        env["ANTHROPIC_MODEL"] = model
-        env["ANTHROPIC_SMALL_FAST_MODEL"] = small
-        env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
-        env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
-        env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
-        env["DISABLE_TELEMETRY"] = "1"
-        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    # 局部导入：本模块被 cli_executors 间接复用时不产生导入环
+    from ..cli_executors import get_executor
+    ex = get_executor(cli)
+    if ex.env_kind != "anthropic" or not base:
+        return env
+    # Claude Code 会在 ANTHROPIC_BASE_URL 之后拼接 /v1/messages；
+    # 因此 base_url 末尾【不要】带 /v1（否则变成 /v1/v1/messages 双拼 404）。
+    env["ANTHROPIC_BASE_URL"] = base
+    # 本地代理开放模式运行（无自身授权，无 master_key），此 ANTHROPIC_API_KEY 仅作
+    # Claude Code 必需的占位值，代理不会校验它；同时给 auth_token 兼容不同版本取用习惯。
+    env["ANTHROPIC_API_KEY"] = api_key
+    env["ANTHROPIC_AUTH_TOKEN"] = api_key
+    # 主模型用 CLI 合法档位名（norm_model），实际请求名靠下方 DEFAULT_*_MODEL 映射——
+    # 否则 Claude Code 2.x 客户端会校验裸 LiteLLM 别名而 unrecognized_model 致命退出。
+    env["ANTHROPIC_MODEL"] = norm_model or model
+    env["ANTHROPIC_SMALL_FAST_MODEL"] = norm_model or small
+    env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
+    env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
+    env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
+    # 输出上限：Claude Code 默认要 32000 输出 token，在 32k 窗口的本地模型上会把
+    # 提示词挤到只剩几百 token（详见 DEFAULT_CLI_MAX_OUTPUT_TOKENS 的说明）。
+    # 这里显式压到可配置值，把窗口让给真正需要送达的任务描述。
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(
+        max_output or DEFAULT_CLI_MAX_OUTPUT_TOKENS)
+    env["DISABLE_TELEMETRY"] = "1"
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     return env
+
 
 def _parse_claude_stream_event(p: dict, doc_mode: bool) -> List[Any]:
     """把一行已 json.loads 的 Claude Code stream-json 事件转成 forge 内部事件列表。

@@ -1,116 +1,133 @@
 import { useState } from "react";
 import {
-  Cpu, ChevronDown, Settings2, MessageSquareCode, Sun, Moon, Users, LogOut,
+  ChevronDown, Settings2, Sun, Moon, Users, LogOut, Search, MessageSquareCode,
 } from "lucide-react";
 import { Button } from "./ui";
 import { avatarColor } from "../lib/avatar";
-import type { ProviderInfo, User } from "../lib/api";
+import type { User } from "../lib/api";
 
-// 顶栏：品牌标识 + 全局模型单一入口 + 提示词 / 主题 / 用户菜单。
+// 顶栏：品牌标识 + 搜索 / LLM 配置 / 主题 / 用户菜单。
 //
-// 设计约束：顶栏只保留**一个**模型入口。供应商 / 模型切换与「服务地址与密钥」维护收进同一个
-// 浮层，避免顶栏常驻两个下拉 + 齿轮按钮（与阶段卡片上的逐阶段模型选择形成重复视觉噪音）。
-// 逐阶段的模型覆盖仍在阶段卡片上直接选。
+// 设计约束：**顶栏不再提供「全局默认供应商 / 模型」切换入口**。全局默认值由 providers.yaml
+// 决定、在「LLM 配置」弹窗里维护；真正需要换模型时在各阶段卡片的「定制」里按阶段覆盖
+// （需求覆盖 > 阶段静态默认 > 全局默认）。顶栏再放一个全局下拉只会与阶段卡片形成两套口径。
 //
-// 本组件自持两个纯展示态（模型浮层 / 用户菜单）——它们只服务于顶栏，放在 App 里会平白增加
-// 容器组件的状态与重渲染范围。
+// 「LLM 配置」是系统级设置，用一个 ico-only 齿轮一步直达：它是修服务地址与密钥的入口，
+// 不能依赖供应商数据是否加载成功，也不能藏在任何下拉里。⌘K 里有同名命令作为第二条路径。
+//
+// 「阶段模板管理」提升为一级入口：此前只藏在用户菜单 / ⌘K 里，而它决定所有新需求的
+// 默认提示词 / 验收标准 / 关联技能，是最该被看见的治理能力。顶栏常驻按钮仅管理员可见，
+// 文案与 title 都写明「仅影响新需求」，与阶段卡片「定制」（本需求 × 本阶段）区分作用域；
+// 首页「默认阶段管道」区块另有同功能入口。用户菜单里的重复项已移除，⌘K 命令保留为
+// 键盘路径、阶段定制弹窗的「改默认模板」保留为上下文跳转。
+//
+// 注意：「全局提示词」本身仍不在顶栏常驻（并列常驻会被当成同一个功能），
+// 顶栏保留「搜索 ⌘K」作为可见发现点。
+//
+// 本组件只自持用户菜单这一个纯展示态——放在 App 里会平白增加容器组件的重渲染范围。
+
+/** 未选中需求时的副标题：把静态口号换成环境摘要，让顶栏也有信息量 */
+function summaryLine(reqCount?: number, inProgress?: number, pending?: number): string {
+  if (reqCount === undefined) return "流程可按需求编排";
+  if (reqCount === 0) return "还没有需求，从一个需求开始";
+  const parts = [`${reqCount} 个需求`];
+  if (inProgress) parts.push(`${inProgress} 进行中`);
+  if (pending) parts.push(`${pending} 项待确认`);
+  return parts.join(" · ");
+}
 export function AppHeader({
-  providers,
-  provider,
-  model,
-  models,
-  onProviderChange,
-  onModelChange,
   onOpenProviderConfig,
-  onOpenPrompts,
   dark,
   onToggleDark,
   authUser,
   onOpenUserManagement,
+  onOpenStageTemplates,
   onLogout,
+  pipelineLabel,
+  pipelineCustomized,
+  onOpenPalette,
+  reqCount,
+  inProgressCount,
+  pendingCount,
 }: {
-  providers: ProviderInfo[];
-  provider: string;
-  model: string;
-  models: string[];
-  onProviderChange: (name: string) => void;
-  onModelChange: (model: string) => void;
   onOpenProviderConfig: () => void;
-  onOpenPrompts: () => void;
   dark: boolean;
   onToggleDark: () => void;
   authUser: User;
   onOpenUserManagement: () => void;
+  /** 管理员一级入口回调；未传（非管理员 / 测试桩）时不渲染按钮 */
+  onOpenStageTemplates?: () => void;
   onLogout: () => void | Promise<void>;
+  // 选中需求的有效管道链（如 "规划 → 设计 → 合规审查 → 评审 → 测试"）；无选中时为 null。
+  pipelineLabel?: string | null;
+  // 该需求是否做过结构定制（自定义阶段 / 移除阶段 / 改序），用于展示「已定制」徽标。
+  pipelineCustomized?: boolean;
+  // 打开命令面板（Cmd/Ctrl+K）：顶栏留一个可见入口，否则快捷键只能靠口口相传
+  onOpenPalette?: () => void;
+  // 未选中需求时的环境摘要（替代静态口号）：需求总数 / 进行中 / 全站待确认事项
+  reqCount?: number;
+  inProgressCount?: number;
+  pendingCount?: number;
 }) {
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-  // 执行器后端（claude_cli）不参与"全局模型"选择：它由各阶段「定制 → 执行模式（CLI）」决定。
-  const chatProviders = providers.filter((p) => p.type !== "claude_cli");
 
   return (
     <header className="flex items-center gap-3 px-4 py-2.5 border-b border-border bg-card shrink-0">
-      <div className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-bold shrink-0">F</div>
-      <div className="min-w-0">
-        <h1 className="text-[15px] font-bold leading-tight truncate">forge · 产研一体智能工作台</h1>
-        <p className="text-[11px] text-muted-foreground leading-tight truncate">AI Native SDLC — Research → Plan → Design → Build → Review → Test</p>
+      <div className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-medium shrink-0">F</div>
+      <div className="min-w-0 flex items-center gap-2">
+        <div className="min-w-0">
+          <h1 className="text-[15px] font-medium leading-tight truncate">forge · 产研一体智能工作台</h1>
+          <p className="text-[11px] text-muted-foreground leading-tight truncate">
+            AI Native SDLC · {pipelineLabel ?? summaryLine(reqCount, inProgressCount, pendingCount)}
+          </p>
+        </div>
+        {pipelineCustomized && (
+          <span className="shrink-0 rounded border border-brand/40 px-1.5 py-0.5 text-[11px] font-medium text-brand"
+            title="该需求已自定义管道（新增阶段 / 移除阶段 / 调整顺序）">
+            已定制
+          </span>
+        )}
       </div>
 
       <div className="ml-auto flex items-center gap-2 shrink-0">
-        {chatProviders.length > 0 && (
-          <div className="relative">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setModelMenuOpen((o) => !o)}
-              title={`全局默认：${providers.find((p) => p.name === provider)?.label || provider || "—"} / ${model || "—"}（点击切换或维护配置）`}
-            >
-              <Cpu className="h-4 w-4" />
-              <span className="max-w-[110px] truncate">{model || provider || "模型"}</span>
-              <ChevronDown className="h-3 w-3 opacity-60" />
-            </Button>
-
-            {modelMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setModelMenuOpen(false)} />
-                <div className="absolute right-0 top-full mt-2 z-50 w-64 rounded-xl border border-border bg-card shadow-xl p-3 space-y-2.5 animate-[fadeIn_.12s_ease]">
-                  <div className="text-[11px] text-muted-foreground leading-snug">
-                    全局默认 · 各阶段可在阶段卡片上单独覆盖
-                  </div>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-semibold text-foreground">供应商</span>
-                    <select
-                      value={provider}
-                      onChange={(e) => onProviderChange(e.target.value)}
-                      className="w-full h-8 rounded-md border border-border bg-background px-2 text-[12px] outline-none"
-                    >
-                      {chatProviders.map((p) => <option key={p.name} value={p.name}>{p.label}</option>)}
-                    </select>
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-semibold text-foreground">模型</span>
-                    <select
-                      value={model}
-                      onChange={(e) => onModelChange(e.target.value)}
-                      className="w-full h-8 rounded-md border border-border bg-background px-2 text-[12px] outline-none"
-                    >
-                      {models.map((m) => <option key={m} value={m}>{m}</option>)}
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => { setModelMenuOpen(false); onOpenProviderConfig(); }}
-                    className="flex items-center gap-1.5 w-full pt-2 border-t border-border text-[12px] text-muted-foreground hover:text-foreground"
-                  >
-                    <Settings2 className="h-3.5 w-3.5" /> 维护服务地址与密钥
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
+        {onOpenPalette && (
+          <button
+            type="button"
+            onClick={onOpenPalette}
+            title="搜索需求 / 执行命令（⌘K 或 Ctrl+K）"
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-border bg-background px-2 text-[12px] text-muted-foreground transition hover:border-brand/40 hover:text-foreground"
+          >
+            <Search className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">搜索</span>
+            <kbd className="hidden h-4 items-center rounded border border-border bg-muted/60 px-1 text-[11px] font-medium md:inline-flex">
+              ⌘K
+            </kbd>
+          </button>
         )}
-        <Button size="sm" variant="ghost" onClick={onOpenPrompts} title="维护各阶段提示词（自定义后运行即生效）">
-          <MessageSquareCode className="h-4 w-4" /> 提示词
+        {/* 一级入口：阶段模板决定所有新需求的默认提示词 / 验收 / 技能，不能藏在下拉里。
+            仅管理员可见；窄屏收为图标，aria-label 保证读屏与键盘都能识别。 */}
+        {authUser.role === "admin" && onOpenStageTemplates && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={onOpenStageTemplates}
+            aria-label="阶段模板管理"
+            title="阶段模板管理 · 定义新需求的默认阶段提示词 / 验收标准 / 关联技能（仅管理员，不影响已有需求）"
+          >
+            <MessageSquareCode className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">阶段模板</span>
+          </Button>
+        )}
+        {/* LLM 配置直达：ico-only ghost 按钮，不依赖供应商数据，也不占用任何下拉层级 */}
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={onOpenProviderConfig}
+          aria-label="LLM 配置"
+          title="LLM 配置 · 服务地址与密钥 / 供应商清单"
+          className="px-2"
+        >
+          <Settings2 className="h-4 w-4" />
         </Button>
         <Button size="sm" variant="ghost" onClick={onToggleDark} title="主题">
           {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -124,16 +141,16 @@ export function AppHeader({
             title={authUser.display_name}
           >
             <span
-              className="flex items-center justify-center h-7 w-7 rounded-full text-[12px] font-bold text-white shrink-0"
+              className="flex items-center justify-center h-7 w-7 rounded-full text-[12px] font-medium text-white shrink-0"
               style={{ background: avatarColor(authUser.username || authUser.display_name) }}
             >
               {(authUser.display_name || authUser.username || "?").trim().charAt(0).toUpperCase()}
             </span>
             <span className="flex flex-col items-start leading-tight min-w-0">
-              <span className="text-[12px] font-semibold text-foreground truncate max-w-[96px]">
+              <span className="text-[12px] font-medium text-foreground truncate max-w-[96px]">
                 {authUser.display_name}
               </span>
-              <span className="text-[10px] text-muted-foreground">
+              <span className="text-[11px] text-muted-foreground">
                 {authUser.role === "admin" ? "管理员" : "成员"}
               </span>
             </span>
@@ -145,7 +162,7 @@ export function AppHeader({
               <div className="fixed inset-0 z-40" onClick={() => setUserMenuOpen(false)} />
               <div className="absolute right-0 top-full mt-2 z-50 w-48 rounded-xl border border-border bg-card shadow-xl py-1.5 animate-[fadeIn_.12s_ease]">
                 <div className="px-3 py-2 border-b border-border">
-                  <div className="text-[13px] font-semibold text-foreground truncate">{authUser.display_name}</div>
+                  <div className="text-[13px] font-medium text-foreground truncate">{authUser.display_name}</div>
                   <div className="text-[11px] text-muted-foreground truncate">@{authUser.username}</div>
                 </div>
                 {authUser.role === "admin" && (
@@ -157,6 +174,7 @@ export function AppHeader({
                     <Users className="h-4 w-4 text-muted-foreground" /> 用户管理
                   </button>
                 )}
+                {/* 阶段模板已升为顶栏一级入口，用户菜单不再重复放同一功能 */}
                 <button
                   type="button"
                   onClick={async () => { setUserMenuOpen(false); await onLogout(); }}

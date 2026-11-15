@@ -228,6 +228,16 @@ async def delete_user(user_id: str, request: Request):
         if len(admins) <= 1:
             raise HTTPException(status_code=400, detail="至少需保留一名可用的管理员")
     await db.delete_user(user_id)
+    # 级联清理需求里的协作人引用：旧实现只删账号与会话（sessions 由 db 层清理），
+    # 需求中的悬空 id 会让侧栏继续显示这个协作者、而协作人多选框又没有对应按钮，
+    # 表现为「无法删除协作人员」。db 替身无该方法时跳过，不影响既有测试。
+    cleanup = getattr(db, "remove_collaborator_everywhere", None)
+    if callable(cleanup):
+        try:
+            await cleanup(str(user_id))
+        except Exception as e:
+            logging.getLogger(__name__).warning(
+                "清理协作人引用失败（%s）：%s", user_id, e)
     # 一并清理该用户的会话
     return {"success": True}
 

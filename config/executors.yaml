@@ -1,0 +1,35 @@
+# 外部 CLI 执行器的机器级覆盖配置（可选）
+#
+# forge 内置 5 种执行器，默认按可执行名在 PATH 里探测：
+#   claude     → claude
+#   workbuddy  → workbuddy / codebuddy（WorkBuddy 桌面版内置的 CLI 就是 codebuddy 二进制）
+#   qoder      → qoder / qodercn / qoderclicn（国际版 / 国内版）
+#   trae       → traecli / trae
+#   dsh        → dsh（DeepSeek Harness）
+#
+# 装在非 PATH 位置（尤其 macOS 的应用内置 CLI）、或某版本参数有差异时，写在这里。
+# 改完重启后端生效（run_forge.py 是 reload=False）。
+#
+# 字段：
+#   bin          可执行文件路径。优先级：环境变量 > 本文件 > PATH 探测
+#   extra_args   追加到命令行的参数（插在提示词之前，版本差异兜底，不必改代码）
+#   model        该 CLI 使用的模型 ID（仅 native 执行器生效）。留空 = 用 CLI 自身默认模型。
+#                ⚠️ 不要填 forge 里的 LiteLLM 别名（chat / qwen3:14b）——那会被 CLI 当未知模型拒绝。
+#
+# 也可用环境变量临时指定（优先级最高，适合 CI / 测试替身）：
+#   FORGE_CLI_CLAUDE_BIN、FORGE_CLI_WORKBUDDY_BIN、FORGE_CLI_QODER_BIN、
+#   FORGE_CLI_TRAE_BIN、FORGE_CLI_DSH_BIN
+#
+# 注意：除 claude 外，其余 CLI 自带账号体系与模型配置，forge 不注入 ANTHROPIC_* 代理变量；
+# 它们需要先在各自终端完成登录（headless 模式无法弹出登录界面）。
+overrides: {}
+
+# 示例：
+# overrides:
+#   workbuddy:
+#     bin: /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy
+#   qoder:
+#     bin: /opt/homebrew/bin/qodercn
+#   trae:
+#     bin: /Users/me/.local/bin/traecli
+#     extra_args: ["--skip-git-repo-check"]

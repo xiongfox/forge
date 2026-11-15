@@ -177,7 +177,7 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
                   <select
                     value={editForm.owner}
                     onChange={(e) => setEditForm({ ...editForm, owner: e.target.value })}
-                    className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none min-w-[120px]"
+                    className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
                     title="系统负责人"
                   >
                     <option value="">负责人（选填）</option>
@@ -271,7 +271,7 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
           <select
             value={owner}
             onChange={(e) => setOwner(e.target.value)}
-            className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none min-w-[120px]"
+            className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
             title="系统负责人（选填，团队协作场景指定该代码库的负责人）"
           >
             <option value="">负责人（选填）</option>

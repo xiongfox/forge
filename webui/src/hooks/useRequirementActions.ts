@@ -53,14 +53,24 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
   // 重置需求的目标需求：由左侧需求卡片上的重置按钮触发，可能与当前选中需求不同
   const [resetTargetId, setResetTargetId] = useState<string | null>(null);
 
-  // 左侧需求列表「编辑」快速入口：直接打开编辑弹窗（内容来自启动已拉取的 requirements 全量列表），
-  // 一步直达编辑界面，与「是否选中需求 / 是否专注模式」无关；同时 fire-and-forget 加载该需求的阶段，
-  // 使弹窗背后的看板与之同步（不 await，避免加载失败拖累弹窗）。
-  const handleEditRequirement = (id: string) => {
-    setEditDialogId(id);
+  // 左侧需求列表「编辑」快速入口：直接打开编辑弹窗（与是否选中需求 / 专注模式无关）。
+  // 关键：列表接口为了省负载不返回 content / references（P2-1），若直接拿列表记录当
+  // 弹窗数据源，正文会是空的，「保存修改」会把需求原文清空并把所有阶段标 stale ——
+  // 于是「只想删个协作人」也会变成破坏性操作。故打开前先按 id 拉全量回填，
+  // 失败仍用列表兜底、不阻断编辑。看板加载保持 fire-and-forget，不拖慢弹窗。
+  const handleEditRequirement = async (id: string) => {
     if (id !== selectedId) {
       loadRequirement(id);
     }
+    try {
+      const full = await api.getRequirement(id);
+      setRequirements((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, ...full } : m)),
+      );
+    } catch {
+      /* 拉取失败仍打开弹窗（列表记录兜底），不因网络问题卡住编辑 */
+    }
+    setEditDialogId(id);
   };
 
   // 编辑并保存「需求原文」（含引用 / 协作人员）：回写后端，并就地刷新本地列表状态（按 id 保存，供弹窗/面板共用）
@@ -123,7 +133,13 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
   const handleUploadDoc = async (file: File) => {
     if (!selectedId) return;
     const md = await fileToMarkdown(file);
-    const res = await api.uploadRequirementDoc(selectedId, new Blob([md], { type: "text/markdown" }), file.name);
+    // 后端只收「已转换好的 Markdown」：文件名必须是 .md，原始 docx/pdf 名字会被
+    // 二进制扩展名白名单拒绝（见 api/requirements.py::_read_requirement_markdown）。
+    const res = await api.uploadRequirementDoc(
+      selectedId,
+      new Blob([md], { type: "text/markdown" }),
+      `${file.name.replace(/\.[^.]+$/, "")}.md`,
+    );
     await applyDocUpload(selectedId, res);
     push("需求文档已上传并转换为 Markdown，相关阶段已标记需重新运行", "ok");
   };

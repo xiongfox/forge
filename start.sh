@@ -135,7 +135,7 @@ fi
 # 3) 启动 forge 后端（后台运行，日志写入 forge.log）
 # 关键：必须让本地 SurrealDB（ws://127.0.0.1:8001）直连、不走 HTTP 代理，
 # 否则 websockets 库会经 ${HTTP_PROXY} 连接 127.0.0.1 被拒（503）。
-# 同时保留代理供外网 LLM 调用（lan_gateway 等远程地址仍走代理）。
+# 同时保留代理供外网 / 上游 LLM 调用（deepseek 等远程地址仍走代理）。
 echo "==> 启动 forge 后端（默认 :8011，本地 DB 直连）"
 cd "${ROOT}"
 no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost" \

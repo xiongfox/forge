@@ -7,11 +7,11 @@ litellm 直接启动即报 "No usable temporary directory found"。
 解法：在 import litellm 之前预设 tempfile.tempdir（gettempdir() 命中已设值时
 不做创建+删除探测），并同步 TMPDIR 供子进程使用。
 
-密钥治理（F3 解耦）：本地代理 master_key 从 FORGE_PROXY_MASTER_KEY（缺省回落
-FORGE_LLM_KEY）读取；上游网关密钥一律从 providers.yaml 的 upstream_api_key /
-api_key（${FORGE_LLM_KEY} 等）解析，仅落在生成的 model_list.litellm_params.api_key
-（服务端、按模型路由），与 master_key 解耦。**任何文件都不写密钥字面量**——运行时
-配置由 litellm_config_builder 从 providers.yaml 投影生成到 .tmp/（已被 .gitignore 排除）。
+密钥治理（F3 解耦）：本地代理**不做自身授权（无 master_key）**，以开放模式运行；
+上游网关密钥一律从 providers.yaml 的 upstream_api_key / api_key（${FORGE_LLM_KEY} 等）
+解析，仅落在生成的 model_list.litellm_params.api_key（服务端、按模型路由），与本地代理鉴权解耦。
+**任何文件都不写密钥字面量**——运行时配置由 litellm_config_builder 从 providers.yaml
+投影生成到 .tmp/（已被 .gitignore 排除）。
 """
 import os
 import sys
@@ -36,11 +36,12 @@ if os.environ.get("FORGE_LITELLM_CLEAR_LOCAL_PROXY") == "1":
 
 # 上游 LAN 网关密钥：由 providers.yaml 的 upstream_api_key / api_key（${FORGE_LLM_KEY}）解析，
 # 仅落在生成的 model_list.litellm_params.api_key 里（服务端、按模型路由），与本地代理
-# master_key 解耦（F3）。此处仅做「缺密钥」软提示——不影响代理启动（本地 Ollama 无需密钥）。
-if not (os.environ.get("FORGE_LLM_KEY") or os.environ.get("FORGE_PROXY_MASTER_KEY")):
+# 与本地代理鉴权解耦（F3，本地代理不做自身授权）。此处仅做「缺密钥」软提示——
+# 不影响代理启动（本地 Ollama 无需密钥）。
+if not os.environ.get("FORGE_LLM_KEY"):
     sys.stderr.write(
         "[run_litellm][warn] 未设置 FORGE_LLM_KEY：依赖上游网关密钥的供应商"
-        "（lan_gateway 等）将因上游鉴权失败返回 401。请确认 .env 已配置 FORGE_LLM_KEY。\n"
+        "（deepseek 等）将因上游鉴权失败返回 401。请确认 .env 已配置 FORGE_LLM_KEY。\n"
     )
 
 TMP = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tmp")
@@ -115,25 +116,9 @@ from forge.litellm_config_builder import write_runtime_config  # noqa: E402
 if __name__ == "__main__":
     if sys.argv[0].endswith(".exe"):
         sys.argv[0] = sys.argv[0][:-4]
-    # 本地代理 master_key：与上游网关密钥解耦（F3）。优先 FORGE_PROXY_MASTER_KEY，
-    # 缺省回落 FORGE_LLM_KEY（向后兼容当前「同一密钥」用法）。
-    # 注意：上游密钥不再由本脚本注入，而是落在生成的 model_list.litellm_params.api_key
-    # 里（从 providers.yaml 的 upstream_api_key / api_key 解析），由代理服务端按模型路由。
-    MASTER_KEY = os.environ.get("FORGE_PROXY_MASTER_KEY") or os.environ.get("FORGE_LLM_KEY") or ""
-    if not MASTER_KEY:
-        sys.stderr.write(
-            "[run_litellm] 未设置代理 master_key（FORGE_PROXY_MASTER_KEY 或 FORGE_LLM_KEY）。\n"
-            "  解决：在 forge 根目录 .env 中配置其中一个环境变量（start.sh 会自动加载），\n"
-            "  或 export 后重试。\n"
-        )
-        sys.exit(1)
-    # 旧环境变量兼容：LITELLM_MASTER_KEY 沿用本地 master_key（仅管本地鉴权）。
-    os.environ["LITELLM_MASTER_KEY"] = MASTER_KEY
-    os.environ["LAN_GATEWAY_API_KEY"] = (
-        os.environ.get("FORGE_LLM_KEY") or MASTER_KEY
-    )
-
     # 生成运行时配置（model_list 自动投影 + general_settings），写 .tmp 后交给代理。
+    # 本地代理不做自身授权（无 master_key），无需从 LLM 配置保存处读取 master_key；
+    # 上游网关密钥由 providers.yaml 解析后落在 model_list，与本地代理鉴权解耦。
     # 解析 --port / -p（缺省 4000）；忽略历史遗留的 --config（model_list 不再手工维护）。
     extra = sys.argv[1:]
     runtime_cfg = os.path.join(TMP, "litellm_config.generated.yaml")
@@ -141,15 +126,19 @@ if __name__ == "__main__":
         # allow_client_side_credentials=False（F2 整改）：关闭请求级动态路由，从根本消除
         # 「代理被当开放转发器」的 SSRF / 密钥转发面。所有路由已全量生成到 model_list，
         # 关闭不影响任何既有路由；如需临时恢复直连 / override 供应商再置 True。
-        res = write_runtime_config(runtime_cfg, master_key=MASTER_KEY, allow_client_side=False)
+        res = write_runtime_config(runtime_cfg, allow_client_side=False)
     except Exception as e:
         sys.stderr.write(f"[run_litellm] 生成代理配置失败: {e}\n")
         sys.exit(1)
+    # 本地代理不做自身授权（无 master_key），故不注入 LITELLM_MASTER_KEY；
+    # 代理以开放模式启动，所有本地请求免鉴权。上游网关密钥仍由 providers.yaml 的
+    # ${FORGE_LLM_KEY} 解析，仅落在 model_list（服务端），与本地代理鉴权解耦。
+    os.environ["LAN_GATEWAY_API_KEY"] = os.environ.get("FORGE_LLM_KEY", "")
     for w in res.get("_warnings", []):
         sys.stderr.write(f"[run_litellm][warn] {w}\n")
     sys.stderr.write(
         f"[run_litellm] 已从 providers.yaml 生成 {len(res['model_list'])} 条路由，"
-        f"master_key 与上游密钥已解耦。\n"
+        f"本地代理开放模式运行（无 master_key），上游密钥已解耦。\n"
     )
 
     final = ["--config", runtime_cfg]

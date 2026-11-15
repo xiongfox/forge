@@ -7,10 +7,12 @@ from typing import (
     AsyncIterator,
 )
 
+from .common import estimate_tokens
 from .guidance import (
     _DOC_OUTPUT_RULES,
     _PENDING_FORMAT_GUIDE,
 )
+from .phase_graph import run_phase_graph
 
 logger = logging.getLogger(__name__)
 
@@ -21,9 +23,11 @@ class RunnersDocMixin:
     async def _run_doc(self, stage: dict, requirement_id: str, provider: str = None, model: str = None,
                        code_changes: str = "", codebase_id: str = None, fix_feedback: str = ""):
         requirement_content = await self._requirement_content(requirement_id)
+        # 注入预算随模型窗口缩放（否则大仓库素材会独吞窗口、挤掉任务描述 → 见 stage_repo 注释）
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
-            filter_ids=[codebase_id] if codebase_id else None)
+            filter_ids=[codebase_id] if codebase_id else None,
+            repo_budget_chars=self._repo_budget(provider))
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
         prompt_tpl, prompt_src = await self._prompt_tpl(stage, "main", requirement_id)
         # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
@@ -73,6 +77,15 @@ class RunnersDocMixin:
         # F1 闭环：修复性重跑时注入上一轮未达标项 + 上一轮产出（在既有稿上修订而非重写）
         if fix_feedback:
             prompt += "\n\n" + fix_feedback
+        # 可观测性：提示词体量分段（与执行器路径同口径）。超窗预检只报总数，
+        # 看不出是哪一块撑爆的；这里把模板 / 需求 / 代码库 / 技能逐项记进日志。
+        logger.info(
+            "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
+            "代码库 %d / 技能 %d / 输出规范 %d / 上游输入 %d",
+            stage["id"], len(prompt), estimate_tokens(prompt),
+            len(prompt_tpl), len(requirement_content or ""), len(codebase or ""),
+            len(skills_ctx), len(_DOC_OUTPUT_RULES),
+            sum(len(v or "") for v in inputs.values()))
         async for ev in self.llm.run_agent_stream(
                 stage["roles"][0], prompt, provider=provider, model=model,
                 temperature=stage.get("temperature")):
@@ -87,110 +100,98 @@ class RunnersDocMixin:
             （review 的两个子阶段——静态审查 / 业务逻辑审查——共享同一份被评审对象）。
         codebase_id: 前端选中单一「系统」运行时传入，使本阶段聚焦该代码库。
         """
+        phases = list(stage.get("phases") or [])
+        if not phases:
+            # 与执行器 multi_doc 分支同构：空 phases 会让循环零次、静默产出空草稿，
+            # 必须显式报错（自定义阶段创建时已由 validate_custom_stage 拦住，这里是旧数据兜底）。
+            raise RuntimeError(
+                f"阶段 `{stage['id']}`（multi_doc）未配置 phases，无法按子阶段执行。"
+                "内置阶段请检查 config/sdlc.yaml 的 phases 声明与 config/stage_content 文件；"
+                "自定义阶段请在流程编排面板补齐子阶段（每个子阶段需有 role 与提示词）。"
+            )
         requirement_content = await self._requirement_content(requirement_id)
+        # 注入预算随模型窗口缩放（理由同 _run_doc）
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
-            filter_ids=[codebase_id] if codebase_id else None)
+            filter_ids=[codebase_id] if codebase_id else None,
+            repo_budget_chars=self._repo_budget(provider))
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
         acceptance = await self._effective_acceptance(stage, requirement_id)
-        phase_outputs: Dict[str, str] = {}
-        # 是否有子阶段产出偏薄（<30 字）。偏薄不致命：仍生成草稿供人工审阅，
-        # 但需明确标注，避免误把残缺产出当成「已完成」。
-        incomplete = False
+        # 以下注入项与子阶段 role 无关：提到调度之前只算一次。
+        # 并行后每个分支都会走 execute，若仍放在循环里，realized（会扫代码库）、台账投影
+        # （要读库）会被重复计算 N 次——纯属浪费，且并发读同一份投影没有意义。
+        skills_ctx = await self._stage_skills_context(stage, requirement_id)
+        realized = await self._realized_implementation(requirement_id, codebase_id=codebase_id)
+        ledger_proj = await self.render_interaction_ledger(
+            requirement_id, codebase_id=codebase_id, stage_id=stage.get("id") or "")
+        prior_confirmed = await self.get_own_confirmed_items(requirement_id, stage["id"], codebase_id)
+        up_confirmed = await self.get_upstream_confirmed_items(requirement_id, stage["id"], codebase_id)
+        accept_block = (
+            "\n\n# 验收标准（产出须满足，供人工确认）\n"
+            + "\n".join(f"- {c}" for c in acceptance)
+            + "\n\n" + _DOC_OUTPUT_RULES
+        )
 
-        for ph in stage.get("phases", []):
-            role = ph["role"]
-            # 展示名优先用 phase.label（如「静态审查 / 业务逻辑审查」），缺省回落角色名
-            label = ph.get("label") or role
+        async def execute(node: dict, ctx: Dict[str, str], emit) -> str:
+            """单个子阶段的执行体：组装提示词 → 调用 LLM → 正文经 emit 回传调度器。
+
+            `ctx` 是依赖子阶段已完成的正文（供 `{phase.<role>}` 渲染），由调度器按
+            needs 图提供；默认依赖全部前置子阶段，与改造前的串行累积语义一致。
+            """
+            role = node["role"]
+            label = node["label"]
             prompt_tpl, prompt_src = await self._prompt_tpl(stage, role, requirement_id)
             # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
             prompt_tpl = self._patch_missing_placeholders(stage, role, prompt_tpl)
             # 提示词生效来源属运行框架信息：用 notice 仅前端展示，不计入草稿正文（避免污染交付文档）。
-            yield {"type": "notice", "text":
-                   f"\n📝 子阶段「{label}」提示词生效来源：{self._prompt_source_label(prompt_src)}\n"
-                   + self._prompt_health_notice(stage, role)}
+            emit({"type": "notice", "text":
+                  f"\n📝 子阶段「{label}」提示词生效来源：{self._prompt_source_label(prompt_src)}\n"
+                  + self._prompt_health_notice(stage, role)})
             prompt = self._render(
                 prompt_tpl,
                 requirement_content=requirement_content,
                 codebase=codebase,
                 inputs=inputs,
                 code_changes=code_changes,
-                phase=phase_outputs,
-                realized=await self._realized_implementation(requirement_id, codebase_id=codebase_id),
+                phase=ctx,
+                realized=realized,
                 # 跨系统交互契约台账投影（Design 子阶段据此对齐接口契约 / 数据模型）
-                interaction_ledger=await self.render_interaction_ledger(
-                    requirement_id, codebase_id=codebase_id,
-                    stage_id=stage.get("id") or ""),
+                interaction_ledger=ledger_proj,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # 注入本阶段引用的技能方法论（SKILL.md 正文）
-            skills_ctx = await self._stage_skills_context(stage, requirement_id)
             if skills_ctx:
                 prompt += "\n\n" + skills_ctx
             # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，
             # 模型据此直接采用、不再重新列为待确认。
-            prior_confirmed = await self.get_own_confirmed_items(requirement_id, stage["id"], codebase_id)
             if prior_confirmed:
                 prompt += self._format_confirmed_reference(prior_confirmed)
             # 注入「上游阶段已确认决策」：下游 / 后续阶段直接采用、严禁再次列为待确认
-            up_confirmed = await self.get_upstream_confirmed_items(requirement_id, stage["id"], codebase_id)
             if up_confirmed:
                 prompt += self._format_upstream_confirmed_reference(up_confirmed)
             # 注入「本阶段引用的文档」与需求级「参考资料」（需求点 1 / 2）
             prompt = await self._append_references(prompt, requirement_id, stage)
-            prompt += (
-                f"\n\n# 验收标准（产出须满足，供人工确认）\n"
-                + "\n".join(f"- {c}" for c in acceptance)
-                + "\n\n" + _DOC_OUTPUT_RULES
-            )
+            prompt += accept_block
             # F1 闭环：修复性重跑时注入上一轮未达标项 + 上一轮产出（在每个子阶段提示词中生效）
             if fix_feedback:
                 prompt += "\n\n" + fix_feedback
-            # 子阶段分隔：以干净的章节标题写入产出草稿（不暴露内部角色名 /「子阶段：」框架标记），
-            # 便于审阅时区分各子阶段交付物，且不污染正文。
-            yield {"type": "content", "text": f"\n## {label}\n"}
-            phase_text = ""
-            try:
-                async for ev in self.llm.run_agent_stream(
-                        role, prompt, provider=provider, model=model,
-                        temperature=stage.get("temperature")):
-                    if ev["type"] == "content":
-                        phase_text += ev["text"]
-                        yield ev
-            except Exception as e:
-                # 单个子阶段调用失败（网络/超时/网关错误等）不应连累整阶段：
-                # 标注该子阶段失败、继续后续子阶段，并最终仍产出一份可审阅草稿。
-                logger.error(f"子阶段 {role} 调用失败: {e}", exc_info=True)
-                incomplete = True
-                # 转换待确认 / 已确认章节为「已确认决策」块再作为后续子阶段上下文，
-                # 避免下游子阶段重复确认
-                phase_outputs[role] = self.strip_pending_section(phase_text)
-                # 子阶段失败：仅前端展示（notice），不计入草稿正文（草稿只保留各子阶段交付物）。
-                yield {"type": "notice", "text": f"\n⚠️ 子阶段 `{label}` 调用失败：{e}（该子阶段未完成，继续后续子阶段）\n"}
-                continue
-            # 收集本子阶段正文，供后续子阶段作为 phase 上下文（即便偏薄也保留，避免后续拿不到任何上下文）。
-            # 注意：作为「喂给下游子阶段的上下文」时把待确认 / 已确认章节转为「已确认决策」块，
-            # 避免下游子阶段把它们当新决策重复列出，同时保留用户填入的确认结论；
-            # 这里只影响 phase_outputs 上下文，不影响最终保存进 full 草稿的原文（full 由 yield 的 content 事件累积）。
-            phase_outputs[role] = self.strip_pending_section(phase_text)
-            if len(phase_text.strip()) < 30:
-                # 子阶段产出偏薄：标注为「未完成」但【不中止整阶段】，
-                # 仍继续后续子阶段并最终产出可审阅草稿（而非整阶段无文档）。
-                incomplete = True
-                # 子阶段产出偏薄：仅前端展示（notice），不计入草稿正文。
-                yield {"type": "notice", "text": f"\n⚠️ 子阶段 `{label}` 产出偏薄（{len(phase_text.strip())} 字），视为未完成，请重点审阅并可重跑该子阶段。\n"}
-            else:
-                # 完成标记：让控制台与产出都明确看到「该子阶段已完成」（含字数，便于核对）
-                # 子阶段完成：仅前端展示（notice），不计入草稿正文。
-                yield {"type": "notice", "text": f"\n✅ 子阶段 `{label}` 完成（{len(phase_text.strip())} 字）\n"}
+            text = ""
+            async for ev in self.llm.run_agent_stream(
+                    role, prompt, provider=provider, model=model,
+                    temperature=stage.get("temperature")):
+                if ev.get("type") == "content":
+                    text += ev["text"]
+                emit(ev)
+            return text
 
-        # 阶段级收口标记：仅前端展示（notice），不计入草稿正文（草稿只保留交付物）。
-        if incomplete:
-            yield {"type": "notice", "text":
-                  f"\n⚠️ 阶段 `{stage['id']}` 存在产出偏薄的子阶段（见上方 ⚠️ 标记），已生成草稿供审阅；"
-                  "请确认内容后点击「确认」，或重跑偏薄子阶段以获得更完整产出。\n"}
-        else:
-            yield {"type": "notice", "text": f"\n✅ 阶段 `{stage['id']}` 全部子阶段完成。\n"}
+        # 依赖图调度：默认串行（与改造前一致），声明 needs: [] 的子阶段才会并发。
+        # 正文按声明顺序落稿、过程事件即时交错，由 run_phase_graph 保证。
+        async for ev in run_phase_graph(
+                stage, phases, execute,
+                # 喂给下游子阶段的上下文用「已确认决策」块，避免重复确认；
+                # 只影响 ctx，不影响已写入草稿的原文。
+                postprocess=self.strip_pending_section):
+            yield ev
 
     async def _run_build_self(self, stage: dict, requirement_id: str,
                               provider: str = None, model: str = None,

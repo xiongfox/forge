@@ -1,11 +1,9 @@
 // 需求文档上传转换：把 docx / pdf / md / txt / csv / json 统一转换为 Markdown 字符串。
 // 转换在浏览器侧完成（复用 mammoth / pdfjs-dist），后端只负责把得到的 Markdown 落盘为
 // 「<需求名称>.md」。这样无需在服务端安装重量级文档解析依赖。
-import * as mammoth from "mammoth";
-import * as pdfjsLib from "pdfjs-dist";
+// mammoth / pdfjs 合计约 420KB，只在真正上传 docx/pdf 时动态加载，不进首屏 modulepreload。
+// worker 只需 URL（轻量），运行时由 pdfToText 设置 GlobalWorkerOptions.workerSrc。
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
-
-pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
 export function getExt(name: string): string {
   const m = name.toLowerCase().match(/\.([a-z0-9]+)(?:\?.*)?$/);
@@ -76,12 +74,15 @@ function htmlToMarkdown(html: string): string {
 }
 
 async function docxToMarkdown(ab: ArrayBuffer): Promise<string> {
+  const mammoth = await import("mammoth");
   const res = await mammoth.convertToHtml({ arrayBuffer: ab });
   return htmlToMarkdown(res.value || "");
 }
 
 // ---- pdf: 逐页抽取文本 ----
 async function pdfToText(ab: ArrayBuffer): Promise<string> {
+  const pdfjsLib = await import("pdfjs-dist");
+  pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
   const doc = await pdfjsLib.getDocument({ data: ab }).promise;
   let text = "";
   for (let i = 1; i <= doc.numPages; i++) {

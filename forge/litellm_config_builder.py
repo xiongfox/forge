@@ -5,12 +5,12 @@
     在代理启动时自动投影生成，消除「自研路径(请求级动态路由) vs 执行器路径(静态别名)」
     两套规则漂移（F1）。
   - 上游密钥只在 model_list 的 litellm_params.api_key 里（服务端、按模型路由），
-    不再随请求体下发（F5）；本地代理 master_key 与上游密钥解耦（F3）。
+    不再随请求体下发（F5）；本地代理不做自身授权（无 master_key），与上游密钥解耦（F3）。
   - 云厂商（category=cloud）若未配置密钥则跳过其路由条目，避免永不生效的占位配置（F6）。
   - 统一 ${ENV} 插值（仅本处 + llm_client._expand_env 两套逻辑一致，F10）。
 
 别名方案（同时服务两条路径）：
-  - 自研(self) 路径：请求模型名 = "<provider>/<model>"（如 lan_gateway/chat），由 forge
+  - 自研(self) 路径：请求模型名 = "<provider>/<model>"（如 ollama/chat），由 forge
     侧路由时使用；代理按此别名查 model_list → 转发上游。
   - 执行器(shell, claude) 路径：Claude Code 向 /v1/messages 发的模型名是「裸别名」
     （如 chat / qwen2.5-72b-instruct），故 claude_cli 供应商的模型条目用裸别名登记；
@@ -27,8 +27,10 @@ import yaml
 # providers.yaml 相对本文件 (forge/) 的路径
 DEFAULT_PROVIDERS_PATH = Path(__file__).parent.parent / "config" / "providers.yaml"
 
-# 代理可执行文件（run_litellm.py）注入的环境变量名：代理本地 master_key（仅管本地鉴权）。
-PROXY_MASTER_KEY_ENV = "FORGE_PROXY_MASTER_KEY"
+# LLM 代理配置文件：本机 LLM 配置的「保存处」（看板「LLM 配置页」/ api/litellm-config
+# 直接读写此文件）。通用设置（如 dangerously_permit_weak_or_unset_master_key）统一从此处读取，
+# 不再经独立环境变量特判（F3 收口）；本地代理不做自身授权（无 master_key）。
+LITELLM_CONFIG_PATH = Path(__file__).parent.parent / "config" / "litellm_config.yaml"
 
 
 def _expand_env(val: str) -> str:
@@ -46,8 +48,12 @@ def _expand_env(val: str) -> str:
     return re.sub(r"\$\{([^}]+)\}", repl, val)
 
 
-def _load_providers(providers_path: Path) -> Dict[str, dict]:
-    """读取并归一化 providers.yaml（与 llm_client._normalize_provider 字段对齐）。"""
+def _load_providers(providers_path: Path):
+    """读取并归一化 providers.yaml（与 llm_client._normalize_provider 字段对齐）。
+
+    返回 (providers, default_provider)：default_provider 决定同名模型/别名被多家供应商声明时
+    谁的声明优先（见 _build_backend_registry）。
+    """
     if not providers_path.exists():
         raise FileNotFoundError(f"供应商注册表不存在: {providers_path}")
     with open(providers_path, "r", encoding="utf-8") as f:
@@ -57,7 +63,7 @@ def _load_providers(providers_path: Path) -> Dict[str, dict]:
         providers[name] = _normalize(name, p)
     if not providers:
         raise FileNotFoundError(f"供应商注册表为空: {providers_path}")
-    return providers
+    return providers, (cfg.get("default_provider") or None)
 
 
 def _normalize(name: str, p: dict) -> dict:
@@ -82,18 +88,44 @@ def _normalize(name: str, p: dict) -> dict:
     }
 
 
-def _build_backend_registry(providers: Dict[str, dict]) -> Dict[str, dict]:
+def _provider_model_names(p: dict) -> List[str]:
+    """该供应商对外可路由的逻辑模型名：显式 models 在前，model_aliases 的别名追加在后（去重保序）。
+
+    model_aliases 是「本供应商能路由哪些别名 → 真实模型」的声明，别名本身也是可调用名：
+    自研路径要发 <provider>/<别名>，执行器路径的裸别名（chat 等）也要靠它反查真实后端。
+    只把别名当成 models 的下标（旧行为）会让别名在两条路径上双双不可见——表现为
+    `ollama/chat` 路由缺失、裸别名 chat 被抢到别的供应商（如不可达的 vllm）上。
+    """
+    names = list(p.get("models") or [])
+    for a in (p.get("model_aliases") or {}):
+        if a not in names:
+            names.append(a)
+    return names
+
+
+def _build_backend_registry(providers: Dict[str, dict],
+                            default_provider: Optional[str] = None) -> Dict[str, dict]:
     """全局「模型名 → 真实后端」索引。
 
-    只收录「有 provider_url（真实后端地址）」的供应商（lan_gateway / ollama 等）。
+    只收录「有 provider_url（真实后端地址）」的供应商（ollama / deepseek 等）。
     每条：{litellm_provider, real_model, api_base, api_key}。
     执行器(claude_cli)供应商的模型在 providers.yaml 里是裸别名，路由时据此反查真实后端。
+
+    同名模型被多家供应商声明时（如 chat 同时属于 ollama 的别名与 vllm 的模型），
+    以 default_provider 的声明优先，其余按文件顺序先到先得：默认供应商才是「本机该走哪」的
+    事实来源；namespaced 路由（vllm/chat）不受影响，仍可直接指定别家。
     """
     reg: Dict[str, dict] = {}
-    for p in providers.values():
+    ordered = sorted(
+        providers.values(),
+        key=lambda p: 0 if default_provider and p.get("name") == default_provider else 1,
+    )
+    for p in ordered:
         if not p.get("provider_url"):
             continue
-        for m in p.get("models", []):
+        for m in _provider_model_names(p):
+            if m in reg:
+                continue
             real = (p.get("model_aliases") or {}).get(m, m)
             reg[m] = {
                 "litellm_provider": p["litellm_provider"],
@@ -110,15 +142,17 @@ def _alias(provider: str, model: str) -> str:
 
 
 def build_model_list(providers: Dict[str, dict],
-                     warnings: Optional[List[str]] = None) -> List[dict]:
+                     warnings: Optional[List[str]] = None,
+                     default_provider: Optional[str] = None) -> List[dict]:
     """从 providers 生成 model_list 条目列表。"""
     if warnings is None:
         warnings = []
-    reg = _build_backend_registry(providers)
+    reg = _build_backend_registry(providers, default_provider)
     model_list: List[dict] = []
 
     for name, p in providers.items():
-        models = p.get("models", []) or []
+        # 显式 models + model_aliases 声明的别名：两者都是可调用名。
+        models = _provider_model_names(p)
         if p["type"] == "claude_cli":
             # 执行器路径：模型名是裸别名（Claude Code 直接发），逐个解析真实后端。
             primary = p.get("default_model") or (models[0] if models else "")
@@ -176,6 +210,36 @@ def build_model_list(providers: Dict[str, dict],
     return model_list
 
 
+# 开源脱敏 / 未配置时残留的占位地址特征：<UPSTREAM_GATEWAY_HOST>、xxxxx 等。
+_PLACEHOLDER_API_BASE_RE = re.compile(r"<[^>]+>|^\s*x{3,}\s*$", re.IGNORECASE)
+
+
+def validate_api_bases(model_list: List[dict],
+                       warnings: Optional[List[str]] = None) -> List[str]:
+    """检查生成的每条路由是否指向可用上游地址，占位地址给出可操作告警。
+
+    开源脱敏会把真实网关地址替换成 <UPSTREAM_GATEWAY_HOST> 之类占位符。若不拦截，
+    代理照常登记路由，直到执行器真正调用时才抛 DNS 500 —— 自研路径与 Claude CLI
+    路径共用这张 model_list，于是两条执行器同时失败且报错里看不出根因。
+    """
+    if warnings is None:
+        warnings = []
+    grouped: Dict[str, List[str]] = {}
+    for item in model_list:
+        base = str((item.get("litellm_params") or {}).get("api_base") or "")
+        if not base or _PLACEHOLDER_API_BASE_RE.search(base):
+            grouped.setdefault(base or "(未配置)", []).append(str(item.get("model_name", "?")))
+    for base, names in grouped.items():
+        preview = "、".join(names[:5]) + (f" 等 {len(names)} 条" if len(names) > 5 else "")
+        warnings.append(
+            f"上游地址 {base!r} 仍是占位符或未配置，受影响路由：{preview}。"
+            "请在 config/providers.yaml 填真实上游地址（开源基线用 .env 的 "
+            "FORGE_LAN_GATEWAY_URL 注入）或在「供应商维护」中修改，并重启代理；"
+            "否则落到该地址的路由都会返回 500 Connection error。"
+        )
+    return warnings
+
+
 def _first_backend(reg: Dict[str, dict]) -> Optional[dict]:
     return next(iter(reg.values()), None)
 
@@ -188,29 +252,24 @@ def _first_lan_chat(reg: Dict[str, dict]) -> Optional[dict]:
 
 
 def build_config(providers_path: Path = None,
-                 master_key: str = "",
                  allow_client_side: bool = True) -> dict:
     """生成完整 LiteLLM 代理配置 dict（model_list + general_settings）。
 
-    master_key：本地代理 master_key（仅管本地鉴权，与上游密钥解耦，F3）。
-    若为空则回落到环境变量 FORGE_PROXY_MASTER_KEY / FORGE_LLM_KEY。
+    本地代理不做自身授权（无 master_key）：general_settings 仅含代理通用设置，
+    不生成 master_key，代理以开放模式（open）运行，与上游网关密钥解耦（F3）。
     allow_client_side：是否保留请求级动态路由（allow_client_side_credentials）。
     默认 True 以保持「直连/override 供应商」兼容；部署到不可信网络时置 False。
     """
     providers_path = Path(providers_path or DEFAULT_PROVIDERS_PATH)
-    providers = _load_providers(providers_path)
+    providers, default_provider = _load_providers(providers_path)
     warnings: List[str] = []
-    model_list = build_model_list(providers, warnings)
-
-    mk = master_key or os.environ.get(PROXY_MASTER_KEY_ENV) or os.environ.get("FORGE_LLM_KEY", "")
-    if not mk:
-        raise RuntimeError(
-            "未配置代理 master_key：请设置 FORGE_PROXY_MASTER_KEY 或 FORGE_LLM_KEY 环境变量。"
-        )
+    model_list = build_model_list(providers, warnings, default_provider)
+    validate_api_bases(model_list, warnings)
 
     general_settings = {
-        # 本地代理 master_key：仅管本地鉴权，与上游密钥（model_list 内）解耦（F3）。
-        "master_key": mk,
+        # 设计决策：本地代理不做自身授权（无 master_key），代理以开放模式运行。
+        # dangerously_permit_weak_or_unset_master_key 作为保险，允许 LiteLLM 在「无 master_key」
+        # 时正常启动（本机 / 内网可信部署）。真实后端密钥另走 model_list（F3）。
         "dangerously_permit_weak_or_unset_master_key": True,
         "allow_requests_on_base_url": True,
         # 请求级动态路由：保留以兼容直连/override 供应商；不可信网络请置 False。
@@ -224,12 +283,15 @@ def build_config(providers_path: Path = None,
 
 
 def write_runtime_config(out_path: Path, providers_path: Path = None,
-                        master_key: str = "", allow_client_side: bool = True) -> dict:
-    """生成运行时配置并落盘（.tmp 下，已被 .gitignore 排除）。返回生成结果（含 warnings）。"""
+                        allow_client_side: bool = True) -> dict:
+    """生成运行时配置并落盘（.tmp 下，已被 .gitignore 排除）。返回生成结果（含 warnings）。
+
+    本地代理不做自身授权（无 master_key）；general_settings 由本模块统一构造，调用方无需传入密钥。
+    """
     # 调用方（run_litellm.py）可能传入 str 路径；统一收敛为 Path，
     # 否则下方 out_path.parent.mkdir() 会抛 'str' object has no attribute 'parent'。
     out_path = Path(out_path)
-    cfg = build_config(providers_path, master_key=master_key, allow_client_side=allow_client_side)
+    cfg = build_config(providers_path, allow_client_side=allow_client_side)
     header = (
         "# 本文件由 litellm_config_builder 自动生成（源：config/providers.yaml）。\n"
         "# 不要手工编辑 —— 改供应商/模型请改 providers.yaml 后重启代理。\n"

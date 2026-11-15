@@ -23,6 +23,7 @@ from ..stage_ledger import (
     ledger_entry_id_in_text,
     parse_ledger_rows,
     parse_ledger_status,
+    purge_ledger_entry_refs,
     resync_ledger_table,
 )
 
@@ -183,6 +184,30 @@ class PendingConfirmMixin:
                 lines.append(f"- （{it['stageName']}）{it['text']}（已确认）")
         return "\n".join(lines) + "\n"
 
+    async def _drop_ledger_refs_from_stage(self, requirement_id: str, stage: str,
+                                           entry_ids: List[str],
+                                           codebase_id: str = None) -> bool:
+        """从某阶段文档里摘除指向指定台账条目的引用项（主项 + 其缩进子行）。
+
+        用于「契约已被删除，但下游文档里还留着对它的提议」——这类项已无处置对象，
+        留着只会让阶段确认报「未找到」或把作废契约勾成已确认。
+        返回文档是否真的发生变化。
+        """
+        state = await self.state.get_state(requirement_id, stage, codebase_id) or {}
+        changed = False
+        for field in ("draft_content", "confirmed_content"):
+            content = state.get(field) or ""
+            if not content:
+                continue
+            purged = purge_ledger_entry_refs(content, entry_ids)
+            if purged != content:
+                state[field] = purged
+                changed = True
+        if changed:
+            state["updated_at"] = datetime.now().isoformat()
+            await self.state._persist(requirement_id, stage, state, codebase_id)
+        return changed
+
     async def confirm_pending_item(self, requirement_id: str, stage: str, item_text: str,
                                    confirmation_input: Optional[str] = None,
                                    codebase_id: str = None) -> Dict[str, Any]:
@@ -222,6 +247,26 @@ class PendingConfirmMixin:
                         resolution=confirmation_input, codebase_id=codebase_id)
                     logger.info(f"契约修订项已路由到台账条目 {routed_entry}"
                                 f"（req={requirement_id}, codebase={codebase_id or '-'}）")
+                except ValueError as e:
+                    msg = str(e)
+                    if "不存在条目" in msg or "台账为空" in msg:
+                        # 该契约已被判为错误并删除（或台账已清空）→ 提议项失去指向。
+                        # **不能**退化成「按普通待确认项勾除」：那会把一条作废契约
+                        # 确认进「已确认事项」，下游照此施工。直接从本阶段文档摘除该引用。
+                        dropped = await self._drop_ledger_refs_from_stage(
+                            requirement_id, stage, [routed_entry], codebase_id)
+                        logger.info(f"[ledger] 契约修订项指向的条目 {routed_entry} 已不存在，"
+                                    f"已从阶段 {stage} 文档摘除（req={requirement_id}, "
+                                    f"changed={dropped}）")
+                        return {"stage": stage, "item": item_text,
+                                "reconfirmed": False, "confirmed_content": None,
+                                "confirmation_input": confirmation_input,
+                                "ledger_entry": routed_entry,
+                                "dropped_stale_entry": routed_entry,
+                                "dropped": dropped,
+                                "codebase_id": codebase_id or ""}
+                    logger.warning(f"台账条目 {routed_entry} 裁决失败（按普通待确认项继续）: {e}")
+                    routed_entry = ""
                 except Exception as e:
                     logger.warning(f"台账条目 {routed_entry} 裁决失败（按普通待确认项继续）: {e}")
                     routed_entry = ""

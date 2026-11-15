@@ -3,13 +3,13 @@ forge · 多供应商 LLM 调用器（OpenAI 兼容，httpx，免装 openai 库�
 
 单网关 + 别名路由模型（所有访问统一经 LiteLLM 代理）：
   forge 不逐供应商配置「代理地址」——代理地址是全局固定网关，默认即本地 LiteLLM 代理
-  http://127.0.0.1:4000/v1（其鉴权由 general_settings.master_key 维护）。
+  http://127.0.0.1:4000/v1（代理开放模式运行，不做自身授权，无 master_key）。
   路由事实只有一份：config/providers.yaml（供应商 + 模型 + 真实后端 + 密钥引用），
   由 litellm_config_builder 在代理启动时自动投影成 model_list（单一事实来源，F1）。
   发起请求时，forge 按「供应商 + 模型名」拼出代理别名 "<provider>/<model>"
-  （如 lan_gateway/chat），请求体中不再携带 api_base / api_key（F5）；代理按 model_list
-  查出真实后端与上游密钥并转发。上游密钥仅存在于代理侧 model_list，与本地 master_key
-  解耦（F3）。直连 / 外部供应商（provider_url 为空）仍走动态路由作为兼容回落。
+  （如 ollama/chat），请求体中不再携带 api_base / api_key（F5）；代理按 model_list
+  查出真实后端与上游密钥并转发。上游密钥仅存在于代理侧 model_list，本地代理不做自身授权
+  （无 master_key），两者解耦（F3）。直连 / 外部供应商（provider_url 为空）仍走动态路由作为兼容回落。
 
 多供应商支持：
   providers.yaml 里每个供应商用 provider_url / api_key / default_model /
@@ -42,7 +42,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_PROXY_URL = os.environ.get("FORGE_PROXY_URL", "http://127.0.0.1:4000/v1")
 
 # LiteLLM 代理配置文件：所有大模型访问的统一网关路由表（model_list 把模型别名翻译到
-# 真实后端 vLLM / Ollama / 云厂商；general_settings 含 master_key）。看板「LLM 配置页」
+# 真实后端 vLLM / Ollama / 云厂商；general_settings 为代理通用设置，本地代理不做自身授权（无 master_key））。看板「LLM 配置页」
 # 的「LiteLLM 代理」Tab 动态读写本文件。
 LITELLM_CONFIG_PATH = Path(__file__).parent.parent / "config" / "litellm_config.yaml"
 
@@ -194,9 +194,11 @@ class LLMClient:
             #   max_tokens     单次生成上限（默认 16384）
             #   timeout        读超时秒数（默认 180；本地大模型建议 600）
             #   context_limit  模型上下文窗口（配置后启用提示词体量预检，超限直接报错）
+            #   max_output_tokens  执行器（Claude Code）请求的输出上限；自研路径用 max_tokens
             "max_tokens": p.get("max_tokens"),
             "timeout": p.get("timeout"),
             "context_limit": p.get("context_limit"),
+            "max_output_tokens": p.get("max_output_tokens"),
         }
 
     # ============ 供应商查询（供前端/API）============
@@ -238,8 +240,9 @@ class LLMClient:
         # 动态发现：仅「经代理」模式有意义（LiteLLM /v1/models 返回 {"data":[...]} 别名）；
         # 直连供应商时不打 /models，直接返回静态清单。
         base = (p.get("base_url") or "").rstrip("/")
-        # 代理路由用代理 master_key 鉴权（与上游密钥解耦，F3）；直连供应商用自身密钥。
-        proxy_auth = os.environ.get("FORGE_PROXY_MASTER_KEY") or os.environ.get("FORGE_LLM_KEY") or ""
+        # 本地代理开放模式运行（无自身授权，无 master_key）；proxy_auth 恒为空，
+        # 请求体不发送 Authorization 头即可被代理免鉴权接受。直连供应商用自身密钥。
+        proxy_auth = ""
         key = proxy_auth if p.get("route") == "proxy" else (p.get("api_key") or "")
         if p.get("route") == "proxy" and base:
             try:
@@ -497,8 +500,8 @@ class LLMClient:
         flat_models = []
         try:
             from .litellm_config_builder import build_config
-            mk = os.environ.get("FORGE_PROXY_MASTER_KEY") or os.environ.get("FORGE_LLM_KEY") or "probe"
-            cfg = build_config(master_key=mk)
+            # 本地代理不做自身授权（无 master_key），此处无需任何代理鉴权参数。
+            cfg = build_config()
             for m in cfg.get("model_list", []):
                 if not isinstance(m, dict):
                     continue
@@ -556,6 +559,9 @@ class LLMClient:
             return "****"
         return key[:4] + "****" + key[-4:]
 
+    # 本地代理开放模式运行（无自身授权，无 master_key）；代理路由鉴权头已移除，
+    # 不再需要 get_proxy_master_key。
+
     # ============ system prompt ============
     def _system_prompt(self, agent_type: str, override: str = None) -> str:
         if override:
@@ -589,16 +595,16 @@ class LLMClient:
         # 避免把 None 序列化进 JSON 导致网关报错。
         if temperature is None:
             temperature = 0.3
-        # 模型别名（如局域网网关 chat → chat-nothink，避免 thinking 空正文）
         aliases = p.get("model_aliases") or {}
-        if m in aliases:
-            m = aliases[m]
+        provider_url = (p.get("provider_url") or "").rstrip("/")
+        is_proxy_routed = bool(provider_url)
+        provider_prefix = p.get("litellm_provider") or "openai"
         base_url = (p.get("base_url") or "").rstrip("/")
         if not base_url:
             yield "\n❌ 供应商未配置地址（代理地址 / 供应商地址均缺失），无法发起请求。\n"
             return
-        # 代理 master_key（仅管本地代理鉴权），与上游密钥解耦（F3）。
-        proxy_auth = os.environ.get("FORGE_PROXY_MASTER_KEY") or os.environ.get("FORGE_LLM_KEY") or ""
+        # 本地代理开放模式运行（无自身授权，无 master_key）。
+        proxy_auth = ""
         # 上游供应商密钥：仅直连 / 动态路由场景使用；代理路由场景密钥在代理侧 model_list，不下发（F5）。
         upstream_api_key = p.get("api_key") or ""
 
@@ -609,33 +615,32 @@ class LLMClient:
 
         # ---- 路由方式（F1 / F3 / F5）----
         # provider_url 存在 ⇒ 该供应商有真实后端，走「代理别名路由」：模型名用
-        #   "<provider>/<model>"（如 lan_gateway/chat），代理按 model_list 查表转发；
+        #   "<provider>/<model>"（如 ollama/chat），代理按 model_list 查表转发；
         #   上游 api_base / api_key 由代理侧持有，请求体绝不包含这些字段（密钥不落地到请求）。
-        # provider_url 为空 ⇒ 直连 / 动态路由（override 供应商、外部 base_url）：模型名带
-        #   协议前缀，api_base / api_key 随请求下发（保留向后兼容）。
-        provider_url = (p.get("provider_url") or "").rstrip("/")
-        provider_prefix = p.get("litellm_provider") or "openai"
-        is_proxy_routed = bool(provider_url)
+        #   别名不在此处预解析：代理的 model_list 已登记逻辑名（ollama/chat）→ 真实模型，
+        #   若 forge 侧先解析成 ollama/qwen3:14b 反而会拼出代理未注册的名字导致 400。
+        # provider_url 为空 ⇒ 直连 / 动态路由（override 供应商、外部 base_url）：无代理可解析别名，
+        #   必须在 forge 侧解析成真实模型名再随请求下发（保留向后兼容）。
         if is_proxy_routed:
-            req_model = f"{provider}/{m}"        # 别名路由（自研 self 路径）
+            req_model = f"{provider}/{m}"        # 别名路由（自研 self 路径）：发送逻辑名，代理解析别名
         else:
-            req_model = f"{provider_prefix}/{m}"
+            m_resolved = aliases.get(m, m)
+            req_model = f"{provider_prefix}/{m_resolved}"
 
         url = base_url + "/chat/completions"
         # 鉴权头：
-        #  - 代理路由（provider_url 存在）：用代理 master_key（与上游密钥解耦，F3）；
+        #  - 代理路由（provider_url 存在）：代理开放模式免鉴权（无 master_key，与上游密钥解耦 F3）；
         #  - 直连 / 动态路由：用上游供应商密钥。
         # 空串会拼成 "Bearer "（尾部空格），httpx 会直接抛 "Illegal header value" 崩溃，
         # 故仅在密钥非空时发送；免鉴权本地服务（如 Ollama）不发送该头即可正常请求。
         headers = {"Content-Type": "application/json"}
         if is_proxy_routed:
+            # 本地代理开放模式运行（无自身授权，无 master_key），请求免本地鉴权即可被接受，
+            # 不发送 Authorization 头。proxy_auth 恒为空。
             if proxy_auth:
                 headers["Authorization"] = f"Bearer {proxy_auth}"
             else:
-                logger.warning(
-                    f"未配置代理 master_key（FORGE_PROXY_MASTER_KEY / FORGE_LLM_KEY），"
-                    f"代理路由请求将被拒绝，请检查环境变量。"
-                )
+                logger.debug("本地代理开放模式（无 master_key），请求免鉴权。")
         else:
             if upstream_api_key:
                 headers["Authorization"] = f"Bearer {upstream_api_key}"
@@ -670,7 +675,7 @@ class LLMClient:
                     f"   估算提示词 ≈ {est:,} tokens，超过 {p.get('label', provider)}"
                     f"（{m}）的上下文上限 {int(ctx_limit):,}。\n"
                     f"   可选处理：\n"
-                    f"   ① 换用大上下文的云 / 网关模型跑本阶段（如 lan_gateway 的 chat、"
+                    f"   ① 换用大上下文的云 / 网关模型跑本阶段（如 ollama 的 chat、"
                     f"deepseek 的 deepseek-chat、qwen 的 qwen-plus）；\n"
                     f"   ② 精简需求原文（当前 {est:,} tokens 里绝大部分是需求正文）后再用本地模型跑；\n"
                     f"   ③ 如确需强行运行（服务端会截断提示词、产出质量无保证），"
@@ -750,6 +755,22 @@ class LLMClient:
                                 yield {"type": "error", "text": (
                                     f"\n❌ LLM 网关 {p.get('label', provider)} 返回 "
                                     f"{resp.status_code}（已达最小 max_tokens 仍被拒）: {text[:300]}\n")}
+                                return
+                            # LiteLLM 代理把「上游不可达」映射成 500 + 一大段 JSON/堆栈，
+                            # 界面上只看到 Connection error，看不出真正根因。翻译成可操作提示。
+                            if resp.status_code >= 500 and (
+                                "connection error" in tl or "gaierror" in tl
+                                or "nodename nor servname" in tl
+                                or "name or service not known" in tl
+                            ):
+                                yield {"type": "error", "text": (
+                                    f"\n❌ LLM 代理 {p.get('label', provider)} 已连通，但上游模型服务不可达"
+                                    f"（{resp.status_code} / Connection error）。\n"
+                                    "   常见原因：providers.yaml 的上游地址仍是开源占位符 "
+                                    "<UPSTREAM_GATEWAY_HOST>，或网关已下线 / 主机名无法解析。\n"
+                                    "   解决：在 config/providers.yaml 把对应供应商（如 ollama / deepseek）的 provider_url 改成真实地址"
+                                    "（开源基线用 .env 的上游网关地址注入），然后重启 LiteLLM 代理。\n"
+                                    f"   原始响应：{text[:200]}\n")}
                                 return
                             yield {"type": "error", "text": (
                                 f"\n❌ LLM 网关 {p.get('label', provider)} 返回 "

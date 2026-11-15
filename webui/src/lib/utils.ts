@@ -14,6 +14,28 @@ export function fmtDate(s?: string): string {
   });
 }
 
+/**
+ * 侧栏卡片用的紧凑时间：省横向空间，去掉年份与冗余的前导零。
+ *  今天 → 「今天 13:42」/ 昨天 → 「昨天 13:42」/ 同年 → 「11-12 13:42」/ 跨年 → 「2025/11/12」。
+ * 完整时间（fmtDate）仍用于放大预览 / 详情等需要精确日期的地方，两处口径不同是有意的。
+ * 无 title 时会丢信息，调用方需把 fmtDate 的完整值放进 title/aria-label（见 Sidebar）。
+ */
+export function fmtShortDate(s?: string): string {
+  if (!s) return "";
+  const d = new Date(s);
+  if (isNaN(d.getTime())) return s;
+  const now = new Date();
+  const p2 = (n: number) => String(n).padStart(2, "0");
+  const hm = `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const dayKey = (x: Date) => `${x.getFullYear()}-${x.getMonth()}-${x.getDate()}`;
+  if (dayKey(d) === dayKey(now)) return `今天 ${hm}`;
+  const y = new Date(now);
+  y.setDate(y.getDate() - 1);
+  if (dayKey(d) === dayKey(y)) return `昨天 ${hm}`;
+  if (d.getFullYear() === now.getFullYear()) return `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${hm}`;
+  return `${d.getFullYear()}/${p2(d.getMonth() + 1)}/${p2(d.getDate())}`;
+}
+
 export function fmtSize(n: number): string {
   if (n < 1024) return n + " B";
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
@@ -67,9 +89,6 @@ export function buildStageDocName(
   return `${base}.md`;
 }
 
-export const STATUS_META: Record<StageStatus, { label: string; cls: string }> = {
-  pending: { label: "待运行", cls: "bg-pending-soft text-pending" },
-  draft: { label: "草稿待确认", cls: "bg-warn-soft text-warn" },
-  confirmed: { label: "已确认", cls: "bg-ok-soft text-ok" },
-  rejected: { label: "已驳回", cls: "bg-bad-soft text-bad" },
-};
+// 阶段状态文案 / 色档已统一迁移到 lib/stageState.ts 的 8 态派生。
+// 这里只保留 StageStatus 类型（api.ts 的 StageInfo.status 依赖它），
+// 不再保留第二套 STATUS_META，避免侧栏 / 步骤条 / 阶段卡各取一份口径。

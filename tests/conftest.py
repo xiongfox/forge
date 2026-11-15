@@ -92,6 +92,13 @@ class MemoryStore:
         rec["codebase_id"] = codebase_id or ""
         self.records[(stage_id, codebase_id or "")] = rec
 
+    async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
+        """对齐真实 StageStateStore：删除自定义阶段时级联清理其全部系统产出。"""
+        keys = [k for k in self.records if k[0] == stage_id]
+        for k in keys:
+            self.records.pop(k, None)
+        return len(keys)
+
     async def save_draft(self, requirement_id, stage_id: str, content: str,
                          codebase_id: str = None, section_fill_applied=None,
                          fix_mode=None, iteration=None, minor_version=None,
@@ -147,11 +154,45 @@ class MemoryStore:
 
 
 class MemoryForgeDB:
-    """ForgeDB 的内存替身：绑定 / 需求 / 评审范围确认状态。"""
+    """ForgeDB 的内存替身：绑定 / 需求 / 评审范围确认状态 / 阶段覆盖。
+
+    覆盖层只为「显式声明依赖（needs）」提供最小实现：依赖没有默认值，凡是需要
+    串行语义的用例都得自己声明（`await db.save_stage_override(REQ, "plan",
+    {"needs": ["research"]})`），所以基类也要能存。
+    """
 
     def __init__(self, bindings=None):
         self.bindings = copy.deepcopy(bindings or BINDINGS)
         self.scope_states = {}
+        self.overrides = {}     # (req, stage) -> dict
+
+    async def list_stage_overrides(self, requirement_id):
+        return {sid: copy.deepcopy(ov)
+                for (rid, sid), ov in self.overrides.items() if rid == requirement_id}
+
+    async def get_stage_override(self, requirement_id, stage_id):
+        # 生产 ForgeDB 用记录 id 直查；内存替身按 (需求, 阶段) 键取，语义等价。
+        ov = self.overrides.get((requirement_id, stage_id))
+        return copy.deepcopy(ov) if ov else None
+
+    async def save_stage_override(self, requirement_id, stage_id, patch):
+        key = (requirement_id, stage_id)
+        merged = dict(self.overrides.get(key) or {})
+        for k, v in patch.items():
+            if v is None:
+                merged.pop(k, None)
+            else:
+                merged[k] = v
+        merged["requirement_id"] = requirement_id
+        merged["stage_id"] = stage_id
+        if len(merged) <= 2:
+            self.overrides.pop(key, None)
+        else:
+            self.overrides[key] = merged
+        return dict(merged)
+
+    async def delete_stage_override(self, requirement_id, stage_id):
+        self.overrides.pop((requirement_id, stage_id), None)
 
     async def list_codebase_bindings(self, requirement_id):
         return copy.deepcopy(self.bindings)

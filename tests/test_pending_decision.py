@@ -212,7 +212,10 @@ def test_reconcile_backfills_decision_instead_of_suggestion():
 # ---------------------------------------------------------------------------
 def test_reconcile_upstream_auto_resolves_repeated_decision():
     """上游(research)已确认 SELF_POS 命名，下游(plan)又把同一决策列为 `- [ ]` 时，
-    落库前自动勾除并归并到「已确认事项」标注继承，用户无需再次确认。"""
+    落库前自动勾除并归并到「已确认事项」标注继承，用户无需再次确认。
+
+    依赖没有默认值：先显式声明 plan → research，才有「上游已确认决策」可继承。
+    """
     orch = make_orchestrator()
     research_doc = (
         "# 调研（支付系统）\n\n## 一、结论\n\n略。\n\n"
@@ -229,6 +232,7 @@ def test_reconcile_upstream_auto_resolves_repeated_decision():
     )
 
     async def _run():
+        await orch.forge_db.save_stage_override(REQ, "plan", {"needs": ["research"]})
         return await orch.reconcile_upstream_confirmed(plan_doc, REQ, "plan", CB_PAY)
 
     merged = asyncio.run(_run())
@@ -241,13 +245,15 @@ def test_reconcile_upstream_auto_resolves_repeated_decision():
 
 
 def test_get_upstream_confirmed_items_is_transitive():
-    """design 的 input_doc_types=[plan]，应沿链触达 research 的已确认决策（传递闭包）。"""
+    """design 的上游显式包含 research，应触达其已确认决策（推导 / 传递闭包两条路径皆可）。"""
     orch = make_orchestrator()
     orch.state.put("research", CB_PAY,
                    "# 调研\n\n## 已确认事项\n\n"
                    "- [x] 自助POS设备类型命名\n  - 决策意见：SELF_POS\n",
                    status="confirmed")
     async def _run():
+        # 依赖只在显式声明里存在（初始都是独立节点）
+        await orch.forge_db.save_stage_override(REQ, "design", {"needs": ["research"]})
         return await orch.get_upstream_confirmed_items(REQ, "design", CB_PAY)
     items = asyncio.run(_run())
     texts = [it["text"] for it in items]
@@ -269,6 +275,7 @@ def test_reconcile_upstream_does_not_touch_unrelated_pending():
         "  - 建议：待定\n"
     )
     async def _run():
+        await orch.forge_db.save_stage_override(REQ, "plan", {"needs": ["research"]})
         return await orch.reconcile_upstream_confirmed(plan_doc, REQ, "plan", CB_PAY)
     merged = asyncio.run(_run())
     assert "- [ ] 全新的、与上游无关的决策项" in merged

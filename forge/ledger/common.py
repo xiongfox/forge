@@ -1,5 +1,6 @@
 """台账公共常量与基础工具（由 stage_ledger.py 拆分）。"""
 
+import hashlib
 import logging
 import re
 
@@ -88,6 +89,8 @@ __all__ = [
     "_similar",
     "_contract_core",
     "contract_body_without_direction",
+    "strip_direction_clause",
+    "entry_fingerprint",
     "_match_binding_name",
 ]
 
@@ -353,6 +356,20 @@ def _contract_core(text: str) -> str:
     s = re.sub(r"[（(]\s*[)）]", "", s)
     return re.sub(r"[；;]{2,}", "；", s).strip(" ；;，,、")
 
+def strip_direction_clause(text: str) -> str:
+    """剥离「方向 / 调用方 / 被调方」子句，保留正文原文（不做归一化）。
+
+    与 `contract_body_without_direction` 的区别：那个要用于等价比较，额外做了归一化；
+    这里要用于**回写**（编辑契约时替换方向子句），因此必须保留原有排版与用词。
+    """
+    t = _DIRECTION_SEG_RE.sub("", text or "")
+    t = _CALLER_LABEL_RE.sub("", t)
+    t = _CALLEE_LABEL_RE.sub("", t)
+    t = re.sub(r"^[；;。\s]+|[；;。\s]+$", "", t)
+    t = re.sub(r"[；;]{2,}", "；", t)
+    return t.strip()
+
+
 def contract_body_without_direction(text: str) -> str:
     """剥离「方向 / 调用方 / 被调方」子句后的契约正文（归一化，用于等价比较）。
 
@@ -365,12 +382,18 @@ def contract_body_without_direction(text: str) -> str:
     并用 normalize_decision_text 抹平全半角与空白差异。仅做结构净化，
     不参与任何持久化。
     """
-    t = _DIRECTION_SEG_RE.sub("", text or "")
-    t = _CALLER_LABEL_RE.sub("", t)
-    t = _CALLEE_LABEL_RE.sub("", t)
-    t = re.sub(r"^[；;。\s]+|[；;。\s]+$", "", t)
-    t = re.sub(r"[；;]{2,}", "；", t)
-    return normalize_decision_text(t.strip())
+    return normalize_decision_text(strip_direction_clause(text))
+
+
+def entry_fingerprint(entry: Dict[str, Any]) -> str:
+    """条目内容指纹：判定「刚删掉的这条契约是不是又原样回来了」。
+
+    只覆盖契约实质——接口名 + 剥离方向子句后的正文。方向单独修订不应改变指纹，
+    否则给历史条目补一次调用方向，墓碑就失效了。
+    """
+    iface = normalize_decision_text(str((entry or {}).get("iface") or ""))
+    body = contract_body_without_direction(str((entry or {}).get("detail") or ""))
+    return hashlib.sha1(f"{iface}|{body}".encode("utf-8")).hexdigest()[:16]
 
 
 def _match_binding_name(name: str, bindings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

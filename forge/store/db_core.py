@@ -104,11 +104,16 @@ class ForgeDBCore:
             await db.query("DEFINE TABLE IF NOT EXISTS stage_states SCHEMALESS;")
             # 需求 ↔ 代码库绑定（git 地址 / 分支 / 本地路径），一个需求可绑多个代码库
             await db.query("DEFINE TABLE IF NOT EXISTS requirement_codebases SCHEMALESS;")
-            # 阶段提示词自定义覆盖（看板中维护；record id: stage_prompts:<stage>_<key>）
-            await db.query("DEFINE TABLE IF NOT EXISTS stage_prompts SCHEMALESS;")
+            # 管理员阶段模板（仅内置阶段的内容字段：prompt/验收/skill/role；
+            # 仅作为「新需求模板」，创建需求时播种到覆盖层，不影响已存在需求；
+            # record id: stage_templates:<stage>）
+            await db.query("DEFINE TABLE IF NOT EXISTS stage_templates SCHEMALESS;")
             # 每需求 × 每阶段的覆盖层（模型 / 验收标准 / 提示词），record id:
             # requirement_stage_overrides:<mid>_<stage>
             await db.query("DEFINE TABLE IF NOT EXISTS requirement_stage_overrides SCHEMALESS;")
+            # 需求级自定义阶段定义（管道定制），record id:
+            # requirement_custom_stages:<mid>_<stage_id>；字段即完整阶段定义
+            await db.query("DEFINE TABLE IF NOT EXISTS requirement_custom_stages SCHEMALESS;")
             # 评审配置（review 阶段：本地代码地址 / 分支 / 时间范围），record id: review_configs:<mid>
             await db.query("DEFINE TABLE IF NOT EXISTS review_configs SCHEMALESS;")
             # 评审范围确认状态（build 结束后，4 个评审范围要素需用户确认后方可运行评审），
@@ -127,7 +132,7 @@ class ForgeDBCore:
             # 会话量增长后线性退化。加普通索引（token 由 32 字节随机生成，冲突概率
             # 可忽略，无需 UNIQUE——UNIQUE 还会给登录写入增加额外检查开销）。
             await db.query("DEFINE INDEX IF NOT EXISTS idx_session_token ON sessions FIELDS token;")
-            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_prompts / requirement_stage_overrides / review_configs / users / sessions 表就绪")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions 表就绪")
             self._schema_ready = True
         except Exception as e:
             logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")

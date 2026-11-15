@@ -122,7 +122,7 @@ async def ingest_interaction_ledger(requirement_id: str,
     await _require_requirement_access(request, requirement_id)
     if not orchestrator.ledger_enabled():
         raise HTTPException(status_code=400,
-                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     try:
         summary = await orchestrator.ingest_interaction_ledger(requirement_id, force=force)
     except Exception as e:
@@ -146,7 +146,7 @@ async def rebuild_interaction_ledger(requirement_id: str, request: Request = Non
     await _require_requirement_access(request, requirement_id)
     if not orchestrator.ledger_enabled():
         raise HTTPException(status_code=400,
-                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     try:
         summary = await orchestrator.rebuild_interaction_ledger(requirement_id)
     except Exception as e:
@@ -183,7 +183,7 @@ async def reset_interaction_ledger_api(requirement_id: str,
     await _require_requirement_access(request, requirement_id)
     if not orchestrator.ledger_enabled():
         raise HTTPException(status_code=400,
-                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     if not (body and body.confirm):
         raise HTTPException(status_code=400,
                             detail="清空台账会丢弃全部契约条目（含已确认）：请二次确认后带 confirm=true 重试")
@@ -246,7 +246,7 @@ async def delete_ledger_entry(requirement_id: str, entry_id: str,
     await _require_requirement_access(request, requirement_id)
     if not orchestrator.ledger_enabled():
         raise HTTPException(status_code=400,
-                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     try:
         res = await orchestrator.remove_interaction_entry(
             requirement_id, entry_id, codebase_id=codebase_id,
@@ -284,7 +284,7 @@ async def confirm_interaction_entry(requirement_id: str, entry_id: str,
     if not orchestrator.ledger_enabled():
         raise HTTPException(
             status_code=400,
-            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     try:
         res = await orchestrator.confirm_interaction_entry(
             requirement_id, entry_id,
@@ -295,6 +295,49 @@ async def confirm_interaction_entry(requirement_id: str, entry_id: str,
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"success": True, **{k: v for k, v in res.items() if k != "content"}}
+
+
+class LedgerEntryEditReq(BaseModel):
+    iface: Optional[str] = None      # 改写「接口/事件」名称（留空 = 不改）
+    detail: Optional[str] = None     # 改写契约要点（留空 = 不改）
+    direction: Optional[str] = None  # `调用方 → 被调方`（留空 = 不改）
+    codebase_id: Optional[str] = None  # 操作方系统：自己不被自己的编辑标 stale
+
+
+@router.patch("/api/requirements/{requirement_id}/interaction/entries/{entry_id}")
+async def edit_interaction_entry(requirement_id: str, entry_id: str,
+                                 body: LedgerEntryEditReq = None,
+                                 request: Request = None):
+    """编辑单条契约的内容（接口名 / 契约要点 / 调用方向），**不**顺带确认。
+
+    与「补正 / 裁决」（POST /interaction/{id}/confirm 带 resolution）的区别：
+      - 补正 / 裁决 = 改内容 + 拍板，一步到已确认（补方向、补证据、裁争议）；
+      - 编辑 = 只改内容，状态回落待确认——契约是下游施工依据，内容变了必须重确认。
+
+    服务端会做三件联动（避免改完后阶段确认环节读到过期信息）：
+      1. 版本 +1；原本已确认 → 对端系统（含被换掉的旧对端）自 plan 起 stale；
+      2. 下游文档里该条目的 `[C-x]` 引用项与旧投影块一并摘除；
+      3. 台账文档重渲染，表格与待确认 / 已确认清单随即对齐。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    if body is None:
+        raise HTTPException(status_code=400, detail="缺少请求体")
+    try:
+        res = await orchestrator.update_interaction_entry(
+            requirement_id, entry_id,
+            iface=body.iface, detail=body.detail, direction=body.direction,
+            codebase_id=body.codebase_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"编辑条目失败：{e}")
+    st = await orchestrator.get_ledger_state(requirement_id) or {}
+    return {"success": True, **res, "status": st.get("status") or "pending"}
 
 
 class LedgerEntryMergeReq(BaseModel):
@@ -315,7 +358,7 @@ async def merge_interaction_entries(requirement_id: str, body: LedgerEntryMergeR
     if not orchestrator.ledger_enabled():
         raise HTTPException(
             status_code=400,
-            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）")
+            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
     try:
         res = await orchestrator.merge_interaction_entries(
             requirement_id, body.primary_id, body.duplicate_id,

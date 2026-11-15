@@ -18,6 +18,7 @@ export type LedgerActions = Pick<
   ComponentProps<typeof InteractionLedgerPanel>,
   | "onConfirm" | "onReingest" | "onRebuild" | "onClear"
   | "onDeleteEntry" | "onConfirmEntry" | "onResolveEntry" | "onMergeEntry"
+  | "onEditEntry"
 >;
 
 export function InteractionLedgerDialog({
@@ -51,6 +52,7 @@ export function InteractionLedgerDialog({
           onConfirmEntry={actions.onConfirmEntry}
           onResolveEntry={actions.onResolveEntry}
           onMergeEntry={actions.onMergeEntry}
+          onEditEntry={actions.onEditEntry}
         />
       ) : (
         <p className="text-[12.5px] text-muted-foreground">加载中…</p>

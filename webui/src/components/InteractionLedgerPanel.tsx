@@ -17,8 +17,12 @@ import type { InteractionLedger, LedgerEntry, LedgerEntryStatus, StageInfo } fro
 //   2. 行内「确认契约」（主按钮）：契约已完整（方向 + 证据齐全）→ 点一下直接采纳（不涨版本、不打扰对端）；
 //      契约不完整 → 点击就地展开「补正」表单，补齐方向/证据后确认（版本 +1、对端标 stale）；
 //   3. 行内「修订」（次级幽灵按钮，仅契约已完整时出现）：改契约要点 → 版本 +1 → 对端 plan 起标 stale；
-//   4. 行内「删除」/ 整体「清空」：脏数据清理（编号不复用；清空不自动回填，需重跑 research 后归并）；
-//   5. 手动重新归并 / 重建台账（research 重新确认后强制重算）。
+//   4. 行内「编辑」（铅笔，**所有状态**可用）：只改内容、不顺带确认 → 版本 +1、对端 stale，
+//      并把下游文档里的旧投影与该条目的 [C-x] 引用一并摘除——契约改完不能让阶段确认环节
+//      还读到过期内容（已确认条目也走这条路径，改完按「方向 + 证据是否齐全」重判状态）；
+//   5. 行内「删除」/ 整体「清空」：脏数据清理（编号不复用；清空不自动回填，需重跑 research 后归并；
+//      删除会落墓碑，同内容条目在「重新归并」时不再原样回归）；
+//   6. 手动重新归并 / 重建台账（research 重新确认后强制重算；重建会清墓碑，是需要恢复时的逃生口）。
 // 门禁：仍有待确认 / 争议条目时，开了 require_ledger_confirmed 的阶段（plan / design）被拦截；
 //       台账被清空且未重建时同样拦（否则「清空」会变成绕过门禁的捷径）。
 const STATUS_META: Record<LedgerEntryStatus, { label: string; cls: string }> = {
@@ -43,6 +47,9 @@ function stripDirectionClause(text: string): string {
     .replace(/被调方\s*[:：][^；;。|\n]*/g, "")
     .trim();
   t = t.replace(/^[；;。\s]+/, "").replace(/[；;。\s]+$/g, "");
+  // 剥离子句后会留下「字段：x；；证据：y」这种连写分隔符（前后两部分本来是
+  // 「；方向：…；证据：…」被挖空），压成单个分号，避免回填正文时越改越脏。
+  t = t.replace(/[；;]{2,}/g, "；").replace(/。\s*；/g, "。");
   return t;
 }
 
@@ -73,7 +80,7 @@ function dedupeIfaceInDetail(detail: string, iface: string): string {
 
 export function InteractionLedgerPanel({
   data, busy, onConfirm, onReingest, onRebuild, onClear, onDeleteEntry,
-  onConfirmEntry, onResolveEntry, onMergeEntry, stages,
+  onConfirmEntry, onResolveEntry, onMergeEntry, onEditEntry, stages,
 }: {
   data: InteractionLedger;
   busy?: boolean;
@@ -86,9 +93,15 @@ export function InteractionLedgerPanel({
   /** 删除单条条目（已确认条目须二次确认：等于单方面废弃一条已对齐的契约） */
   onDeleteEntry: (entryId: string, wasConfirmed: boolean) => void;
   onConfirmEntry: (entryId: string) => void;
-  onResolveEntry: (entryId: string, resolution: string, iface?: string | null) => void;
-  /** 合并两条「其实是同一个接口」的契约：保留 primaryId，删除 duplicateId */
-  onMergeEntry: (primaryId: string, duplicateId: string) => void;
+  /** 返回是否成功：失败时调用方保留已填的裁决正文，不先清编辑器 */
+  onResolveEntry: (entryId: string, resolution: string, iface?: string | null) => Promise<boolean> | boolean;
+  /** 合并两条「其实是同一个接口」的契约：保留 primaryId，删除 duplicateId；返回是否成功 */
+  onMergeEntry: (primaryId: string, duplicateId: string) => Promise<boolean> | boolean;
+  /** 编辑条目内容（接口名 / 方向 / 契约要点），**不顺带确认**；返回是否成功 */
+  onEditEntry: (
+    entryId: string,
+    patch: { iface?: string | null; detail?: string | null; direction?: string | null },
+  ) => Promise<boolean> | boolean;
   /** 各阶段生效验收标准（含需求级覆盖）；用于展示「多库阶段按哪些条款验收」 */
   stages?: StageInfo[];
 }) {
@@ -98,7 +111,8 @@ export function InteractionLedgerPanel({
   // 契约补正 / 修订编辑器：entryId + 当前输入 + 模式（fix=补正缺方向/证据，revise=修订已完整契约）
   const [resolveFor, setResolveFor] = useState<string | null>(null);
   const [resolution, setResolution] = useState("");
-  const [editorMode, setEditorMode] = useState<"fix" | "resolve">("fix");
+  // fix=补正缺方向/证据、resolve=裁决争议、edit=纯编辑内容（不顺带确认）
+  const [editorMode, setEditorMode] = useState<"fix" | "resolve" | "edit">("fix");
   // 接口/事件名称可改写（如去掉「（待定）」标注），随修订一并提交
   const [ifaceInput, setIfaceInput] = useState("");
   // 编辑器展开后自动滚动定位（已确认区的「修订契约」按钮在表格下方，展开后编辑器在表格下方——
@@ -138,7 +152,7 @@ export function InteractionLedgerPanel({
   if (!data.enabled) {
     return (
       <p className="text-[12.5px] text-muted-foreground">
-        未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.interaction_ledger.enabled）。
+        未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）。
       </p>
     );
   }
@@ -444,6 +458,23 @@ export function InteractionLedgerPanel({
                           size="sm"
                           variant="ghost"
                           disabled={busy}
+                          onClick={() => {
+                            setResolveFor(e.id);
+                            setDirCaller(cleanSysName(e.caller) || "");
+                            setDirCallee(cleanSysName(e.callee) || "");
+                            setResolution(stripDirectionClause(e.detail || ""));
+                            setIfaceInput(e.iface || "");
+                            setEditorMode("edit");
+                          }}
+                          className="text-muted-foreground hover:bg-slate-100 hover:text-slate-700"
+                          title="编辑契约内容（接口名 / 方向 / 契约要点）：只改内容、不顺带确认；保存后版本 +1，对端系统自 plan 起待重跑，下游文档里的旧投影与该条目的引用会一并摘除"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
                           onClick={() => onDeleteEntry(e.id, e.status === "confirmed")}
                           className="text-muted-foreground hover:bg-rose-50 hover:text-rose-600"
                           title={
@@ -499,6 +530,7 @@ export function InteractionLedgerPanel({
           .filter(Boolean)
           .join("；");
         const isFix = editorMode === "fix";
+        const isEdit = editorMode === "edit";
         const dirMissing = !(cName && dName);
         // 后端证据门禁校验的是「即将提交的裁决文本」final_detail，故预警也以 composed
         // 为准：用户在下方补了 `证据：…` 应立即消掉警告，不能只看原条目。
@@ -517,7 +549,11 @@ export function InteractionLedgerPanel({
           <div ref={editorRef} className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 space-y-2">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
               <Scale className="h-3.5 w-3.5" />
-              {isFix ? "补正契约条目" : "修订契约条目（可改接口/事件名称 / 方向 / 对端）"} {e.id}
+              {isFix
+                ? "补正契约条目"
+                : isEdit
+                  ? "编辑契约条目（接口/事件名称 / 方向 / 契约要点）"
+                  : "修订契约条目（可改接口/事件名称 / 方向 / 对端）"} {e.id}
               {e.iface ? <span className="font-mono text-[11px] text-amber-700">· {e.iface}</span> : null}
             </div>
             {sides.length > 0 ? (
@@ -590,8 +626,10 @@ export function InteractionLedgerPanel({
               </div>
             )}
             <p className="text-[11.5px] text-amber-900">
-              以<strong>事实代码</strong>为准：仅改措辞可不重复粘贴证据（自动沿用原出处）；
-              改动后会版本 +1 并对端 plan 起标待重跑、评审范围签名失效。
+              以<strong>事实代码</strong>为准：仅改措辞可不重复粘贴证据（自动沿用原出处）。
+              {isEdit
+                ? "保存后：版本 +1、对端系统自 plan 起待重跑，下游文档里该条目的旧投影与 [C-x] 引用会一并摘除；这是纯编辑，不会顺带确认。"
+                : "改动后会版本 +1 并对端 plan 起标待重跑、评审范围签名失效。"}
             </p>
             <textarea
               value={resolution}
@@ -604,8 +642,18 @@ export function InteractionLedgerPanel({
               <Button
                 size="sm"
                 disabled={busy || (!composed.trim() && !(ifaceInput.trim() && ifaceInput.trim() !== (e.iface || "")))}
-                onClick={() => {
-                  onResolveEntry(e.id, composed.trim(), ifaceInput.trim() || null);
+                onClick={async () => {
+                  // 服务端成功后才清空：失败保留手输的契约正文 / 接口名 / 方向供重试
+                  const ok = isEdit
+                    ? await onEditEntry(e.id, {
+                        detail: composed.trim() || null,
+                        iface: ifaceInput.trim() || null,
+                        // 方向单独传：后端据此重算 caller/callee/pair，并把正文里的方向子句
+                        // 统一替换为新值；没填就沿用条目既有方向。
+                        direction: dirClause ? `${cName} → ${dName}` : null,
+                      })
+                    : await onResolveEntry(e.id, composed.trim(), ifaceInput.trim() || null);
+                  if (!ok) return;
                   setResolveFor(null);
                   setResolution("");
                   setIfaceInput("");
@@ -613,7 +661,7 @@ export function InteractionLedgerPanel({
                   setDirCallee("");
                 }}
               >
-                {isFix ? "补正并确认" : "提交修订（版本 +1）"}
+                {isFix ? "补正并确认" : isEdit ? "保存修改（版本 +1）" : "提交修订（版本 +1）"}
               </Button>
               <Button size="sm" variant="ghost" onClick={() => { setResolveFor(null); setResolution(""); setIfaceInput(""); setDirCaller(""); setDirCallee(""); }}>
                 取消
@@ -657,7 +705,13 @@ export function InteractionLedgerPanel({
               <Button
                 size="sm"
                 disabled={busy || !mergeTarget}
-                onClick={() => { onMergeEntry(mergeTarget, mergeFor); setMergeFor(null); setMergeTarget(""); }}
+                onClick={async () => {
+                  // 失败保留已选的合并目标，用户可直接重试
+                  const ok = await onMergeEntry(mergeTarget, mergeFor);
+                  if (!ok) return;
+                  setMergeFor(null);
+                  setMergeTarget("");
+                }}
               >
                 确认合并
               </Button>

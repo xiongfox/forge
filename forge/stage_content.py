@@ -26,8 +26,72 @@ class StageContentMixin:
             return f"## 需求: {requirement.get('name', '')}\n\n{requirement.get('content', '')}"
         return f"未找到需求 {requirement_id}"
 
+    def _repo_budget(self, provider: str = None, cli: bool = False) -> Optional[int]:
+        """按当前运行路径所用模型的窗口反算「代码库现状」注入预算（字符）。
+
+        - cli=True（执行器 / Claude Code）：还要扣掉 CLI 固有开销（tools schema 等约 17k
+          tokens）与 max_output_tokens，可用空间极小 → 预算会被压到下限。
+        - cli=False（自研路径）：扣掉 max_tokens 的生成预留。
+        - 供应商未配置 context_limit（云模型窗口足够大）→ 返回 None，沿用历史注入量。
+
+        返回值一路透传到 ``_repo_summary(budget_chars=...)``，是「注入量随窗口缩放」的唯一入口。
+        """
+        try:
+            # get_provider(None) 内部会回落 default_provider，与 run_agent_stream 的解析一致
+            p = self.llm.get_provider(provider)
+        except Exception:
+            p = None
+        if not p:
+            return None
+        if cli:
+            from .runners.common import (
+                CLI_FIXED_OVERHEAD_TOKENS, DEFAULT_CLI_MAX_OUTPUT_TOKENS,
+            )
+            output = int(p.get("max_output_tokens") or DEFAULT_CLI_MAX_OUTPUT_TOKENS)
+            overhead = CLI_FIXED_OVERHEAD_TOKENS
+        else:
+            output = int(p.get("max_tokens") or 16384)
+            overhead = 0
+        return self._repo_context_budget(
+            p.get("context_limit"), output_tokens=output, fixed_overhead_tokens=overhead)
+
+    @staticmethod
+    def _scope_boundary_block(included: List[dict], excluded: List[dict]) -> str:
+        """「本次调研代码库范围」声明块（未注入系统禁止下结论）。
+
+        为什么需要显式声明：模型无法区分「这个系统里确实没有」和「这个系统的代码我根本没看到」。
+        按系统推进（filter_ids 只含一个系统）时，上下文里只有该系统的目录树与源码，而需求本身
+        天然横跨多个系统——于是模型会把「没看到」当成「不存在」，输出「对端缺字段 / 需新增接口」
+        这类会直接误导 Plan / Design 的缺口结论（实测：只扫支付系统，却判定订单系统的支付方式
+        映射缺失，而订单系统其实早已实现）。
+
+        excluded 为空（本次注入了全部绑定库）时返回空串，不产生任何副作用。
+        included 为空（filter_ids 指向了不存在的绑定）时同样返回空串，交由调用方
+        走「未绑定代码库」的兜底提示，避免凭空生成一个没有主体的范围声明。
+        """
+        if not excluded or not included:
+            return ""
+        inc = "、".join(f"「{b.get('name') or '未命名'}」" for b in included) or "（无）"
+        exc = "、".join(f"「{b.get('name') or '未命名'}」" for b in excluded)
+        return (
+            "## 本次调研的代码库范围（强约束，违反即视为产出不合格）\n"
+            f"- 本次**只注入并允许判定**以下代码库：{inc}。\n"
+            f"- 本需求还绑定了{exc}，但本次**未注入其代码**（没有目录结构、源码、README）。\n"
+            f"- 因此任何关于{exc}的「是否已实现 / 有无缺口 / 字段是否映射 / 接口是否存在」"
+            "结论都属于**无代码依据的推测**，只能标注为「⚠️ 未验证（本次未调研该系统的代码）」：\n"
+            "  · 不得写入「需求功能点 ↔ 现有实现对照表」的判定列（直接复用 / 需改造 / 缺口）；\n"
+            "  · 不得表述为「缺失 / 缺口 / 需新增 / 未实现」；\n"
+            "  · 不得据此把整体可行性结论降级——本系统主体已实现即判「已实现」，对端留待其单独调研。\n"
+            "- 跨代码库数据交互章节仍必须写（对端系统名称与交互关系照常列出），但契约要点中"
+            "对端侧的接口 / 字段须标注「待对端调研确认」，本系统侧须给真实"
+            "`证据：<相对路径>:<类名/方法>`。\n"
+            "- 若某个需求功能点必须依赖未调研系统才能回答，写入「待确认事项」，"
+            "说明需在对端系统中单独调研确认，而不是直接判为缺口。\n"
+        )
+
     async def _codebase_str(self, requirement_id: str, requirement_text: str = None,
-                           filter_ids: Optional[List[str]] = None) -> str:
+                           filter_ids: Optional[List[str]] = None,
+                           repo_budget_chars: Optional[int] = None) -> str:
         """构造注入给 LLM 的代码库上下文。
 
         来源：forge 绑定（requirement_codebases 表，可多个）——git 地址 / 分支 /
@@ -36,19 +100,34 @@ class StageContentMixin:
 
         filter_ids：可选，仅注入指定代码库（按绑定 id）。前端胶囊系统条选中某一「系统」
         后运行阶段时传入，使 research/plan/design 聚焦该代码库、而非跨库合一。缺省为全部。
+        repo_budget_chars：仓库现状段落的字符预算（见 ``_repo_budget``）。None = 不限制。
         """
         lines: List[str] = []
         tokens = self._requirement_tokens(requirement_text) if requirement_text else []
+        # 强特征词（分支名 / 绑定名派生）：只用于圈定特征包与「已存在实现」摘要。
+        # 与 tokens 分开的原因：需求正文会产出几十个泛词（pay / service / 订单…），
+        # 拿它们匹配路径会把半个仓库判成「与本需求相关」，摘要随即失去辨识力。
+        feature_tokens: List[str] = []
         # 特征词：除需求正文外，额外把「绑定名 / 分支名」拆成词素。
         # 典型如分支 yas-master_jpy → jpy，可让检索优先注入该特征包（已实现代码），
         # 避免被通用词命中的大文件挤占预算、导致「已实现」判定失真。
         try:
-            binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
+            all_binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
         except Exception:
-            binds = []
+            all_binds = []
+        binds = all_binds
         if filter_ids:
             _fset = set(filter_ids)
-            binds = [b for b in binds if b.get("id") in _fset]
+            binds = [b for b in all_binds if b.get("id") in _fset]
+        # 本次注入的系统 vs 本需求绑定但未注入的系统：后者在上下文里完全不存在，
+        # 模型对它们只能靠猜。必须显式告知边界，否则会给出「订单系统侧缺字段」这类
+        # 无代码依据的缺口结论（实测发生过：未扫描订单系统却判定其支付方式映射缺失）。
+        _inc_ids = {b.get("id") for b in binds}
+        skipped = [b for b in all_binds if b.get("id") not in _inc_ids] if filter_ids else []
+        scope_block = self._scope_boundary_block(binds, skipped)
+        if scope_block:
+            lines.append(scope_block)
+
         for cb in binds:
             # 仓库根目录名（如 jy-base-oms）自身片段（base/oms）过于通用，
             # 不能作为特征信号，否则会匹配全仓、淹没真正的特征包（如 jpy）。
@@ -59,9 +138,14 @@ class StageContentMixin:
                 for seg in re.split(r"[_\-/.\s]+", str(src)):
                     s = seg.lower()
                     if len(s) >= 3 and s not in _BRANCH_STOP and s not in _root_name:
-                        tokens.append(s)
+                        feature_tokens.append(s)
+        tokens = tokens + [t for t in feature_tokens if t not in tokens]
 
         got_code = False
+        # 预算是给整段 {codebase} 的，不是「每个代码库各一份」：多代码库需求必须均摊，
+        # 否则 2 个库就是 2 倍注入量，预算缩放形同虚设。
+        _n_dirs = max(1, sum(1 for cb in binds if Path(cb.get("local_path") or "").is_dir()))
+        _per_budget = int(repo_budget_chars / _n_dirs) if repo_budget_chars else None
         for cb in binds:
             lines.append(
                 f"- 名称: {cb.get('name') or '未命名'}\n"
@@ -71,7 +155,9 @@ class StageContentMixin:
             # 本地路径可达时，附上仓库现状素材（现状分析 / 已实现判定用）
             p = Path(cb.get("local_path") or "")
             if p.is_dir():
-                lines.append(self._repo_summary(p, tokens=tokens))
+                lines.append(self._repo_summary(p, tokens=tokens,
+                                                budget_chars=_per_budget,
+                                                feature_tokens=feature_tokens))
                 got_code = True
 
         if not lines:
@@ -120,7 +206,7 @@ class StageContentMixin:
                 "# 跨系统交互专项（本次调研聚焦单一系统，但本需求共绑定 "
                 + str(len(all_binds)) + " 个系统）\n"
                 f"本次只调研「{scoped_single.get('name') or '未命名'}」这一个系统的代码事实；"
-                f"但本需求还绑定了 {other_names}，系统之间必然存在数据交互——"
+                f"但本需求还绑定了{other_names}，系统之间必然存在数据交互——"
                 "这部分是本阶段**必须交付**的内容（后续会与对端系统的调研结果合并成"
                 "「跨系统交互契约台账」，供 Plan / Design 共用对齐）：\n\n"
                 "1. 请在报告中**单列一章**，标题使用「跨代码库数据交互」"
@@ -140,6 +226,10 @@ class StageContentMixin:
                 "6. 每条**必须给代码依据**：`证据：<相对路径>:<类名/方法>`，并覆盖接口定义侧与"
                 "调用方 DTO / 请求体；字段名 / 类型以代码定义或参数校验逻辑为准，"
                 "不得凭需求文档推测（代码里没有的字段放到「冲突识别」，不要写进契约表）。\n"
+                f"7. **{other_names}的代码本次完全没有注入**：关于它们「是否已实现 / 有无缺口 / "
+                "字段是否映射」的一切判断都属于无依据推测，只能标「⚠️ 未验证（本次未调研该系统）」，"
+                "**不得**写成「缺失 / 缺口 / 需新增」，也**不得**进入「需求功能点 ↔ 现有实现对照表」"
+                "的判定列。交互表格里对端侧的接口 / 字段标「待对端调研确认」，本系统侧照常给真实证据。\n"
             )
 
         return (

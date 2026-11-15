@@ -130,6 +130,17 @@ export function ProviderDialog({
   // 切换供应商（点击列表行）→ 拉详情并切到编辑模式
   useEffect(() => {
     let alive = true;
+    // 供应商清单为空（接口异常 / 尚未配置）时不要请求 /api/providers/，否则 404 报错会
+    // 盖住唯一可用的「新增供应商」路径。直接落到新增表单，等清单刷新后再回编辑态。
+    if (!sel) {
+      setLoading(false);
+      setDetail(null);
+      setMode("add");
+      setForm(blankForm());
+      setErr("");
+      setFormErr("");
+      return () => { alive = false; };
+    }
     setLoading(true);
     setErr("");
     setFormErr("");
@@ -299,14 +310,16 @@ export function ProviderDialog({
           <span className="text-[12.5px] font-bold text-foreground">已配置供应商（{supplierList.length}）</span>
           <span className="flex-1 h-px bg-border" />
           <span className="text-[10.5px] text-muted-foreground">点击行切换编辑</span>
-          <Button
-            size="sm"
-            variant={mode === "add" ? "primary" : "outline"}
-            onClick={() => (mode === "add" ? cancelAdd() : startAdd())}
-          >
-            {mode === "add" ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-            {mode === "add" ? "取消新增" : "新增供应商"}
-          </Button>
+          {(mode === "edit" || !!detail) && (
+            <Button
+              size="sm"
+              variant={mode === "add" ? "primary" : "outline"}
+              onClick={() => (mode === "add" ? cancelAdd() : startAdd())}
+            >
+              {mode === "add" ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+              {mode === "add" ? "取消新增" : "新增供应商"}
+            </Button>
+          )}
         </div>
         <div className="overflow-hidden rounded-lg border border-border">
           <table className="w-full text-[12px]">
@@ -494,7 +507,7 @@ export function ProviderDialog({
           {formErr && <p className="text-[11px] text-bad font-semibold">{formErr}</p>}
           <div className="flex items-center gap-2">
             <span className="flex-1 text-[10.5px] text-muted-foreground leading-tight">
-              新增后即可在全局模型下拉选择；请求统一经 LiteLLM 代理转发。
+              新增后即可在各阶段卡片的模型下拉中选择；请求统一经 LiteLLM 代理转发。
             </span>
             <Button size="sm" variant="primary" onClick={submit} disabled={busy}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}

@@ -39,6 +39,7 @@ from .stage_review import StageReviewMixin
 from .stage_runners import StageRunnersMixin
 from .stage_reflection import StageReflectionMixin
 from .stage_ledger import StageLedgerMixin
+from .stage_pipeline import StagePipelineMixin
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class StageOrchestrator(
     StageRunnersMixin,
     StageReflectionMixin,
     StageLedgerMixin,
+    StagePipelineMixin,
 ):
     """多阶段 SDLC 编排器（协调 / 门面）。
 
@@ -234,14 +236,24 @@ class StageOrchestrator(
         codebase_id: 前端选中的「系统」（代码库）id——多代码库下阶段产出按系统独立，
                      本次运行只针对该系统（代码扫描范围 + 产出落库主键）。
         """
+        # 有效管道：一次解析同时完成「自定义阶段缓存预热」「停用阶段拦截」「门禁口径复用」。
+        eff = await self.effective_pipeline(requirement_id)
+        if stage_id not in eff["stages"]:
+            yield {"type": "banner", "text":
+                   f"⛔ 阶段 `{stage_id}` 不在当前需求的有效管道中（已停用或不存在）。"
+                   "请到「流程定制」中启用该阶段。"}
+            return
         # 门禁按系统判定：只看同一系统上游是否已确认（多系统互不阻塞）
-        gate = await self.check_gate(requirement_id, stage_id, codebase_id=codebase_id)
+        gate = await self.check_gate(requirement_id, stage_id, codebase_id=codebase_id,
+                                     pipeline=eff)
         if not gate["ok"]:
             yield {"type": "banner", "text":
                    f"⛔ 确认门拦截：阶段 `{stage_id}` 依赖的未完成 / 未确认上游：{gate['missing']}。请先确认上游阶段。"}
             return
 
-        stage = self.get_stage(stage_id)
+        # 用有效定义：依赖（input_doc_types）已由 effective_pipeline 按编排顺序推导，
+        # 下游 runner 的上下文注入 / 待确认扫描 / 门禁都据此走同一口径。
+        stage = eff["stages"][stage_id]
         # F1 闭环：修复性重跑（fix_mode=reflection_fix）时，读取上一轮产出与反思，构造反馈块注入提示词。
         # 上一轮产出以 <PREVIOUS_OUTPUT> 包裹注入，让模型在既有稿上修订而非空白重写（见 _build_fix_feedback_block）。
         # 缺章自愈环（fix_mode=section_fill）时，把缺失的必备章节清单 + 上一轮产出注入，让模型**仅补写缺章**；
@@ -320,7 +332,7 @@ class StageOrchestrator(
         kind = stage.get("kind", "doc")
         # 跨系统交互契约台账门禁：消费阶段（默认 plan / design）在本系统存在未闭环
         # （待确认 / 争议）的契约条目时拒绝运行——否则下游会把还没拍板的跨系统接口
-        # 当作既成事实设计进去。开关见 sdlc.yaml → sdlc.interaction_ledger.gate。
+        # 当作既成事实设计进去。开关见 sdlc.yaml → sdlc.policies.interaction_ledger.gate。
         ledger_gate = await self.check_ledger_gate(requirement_id, stage_id, codebase_id)
         if not ledger_gate["ok"]:
             cleared = bool(ledger_gate.get("cleared"))
@@ -456,12 +468,23 @@ class StageOrchestrator(
         # 本次测试阶段结束后自动验证的「自动化测试是否通过」客观结果：
         # 仅在 test 阶段由 run_stage 统一触发填充；其余阶段保持 None。
         self._test_check_by_cb = getattr(self, "_test_check_by_cb", {})
+        # 逐轮清理本系统槽位：这三个字典挂在进程级单例上、按系统分槽（多系统可并行），
+        # 但**同一系统重跑**时必须从干净槽位开始——否则本轮未产生验证结果时（如构建
+        # 提前失败 / 走了自研路径），save_draft 与反思会读到上一轮的旧结论。
+        _cb_slot = codebase_id or ""
+        self._build_changes_by_cb.pop(_cb_slot, None)
+        self._build_check_by_cb.pop(_cb_slot, None)
+        self._test_check_by_cb.pop(_cb_slot, None)
                 # 本次运行的 token 消耗累计（multi_doc 会串行调用多次 LLM，需累加）
         usage_acc: Dict[str, Any] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0,
                                 "cache_read_tokens": 0, "cache_creation_tokens": 0}
         # 运行后「验收反思」结构化结论：产出草稿后、保存前依据验收标准评审生成，
         # 随草稿一并持久化（反思失败 / 无验收标准时为 None，不写该字段）。
         reflection: Dict[str, Any] = None
+        # 运行期错误文本（如提示词体量预检拦截 / 模型侧错误事件）。运行器把这类错误当正文
+        # 流给前端看，但上层 run_manager 只收到字符串、无法判定失败——故单独记录，
+        # 在收尾时补一条结构化终态事件（详见下方 run_failed）。
+        run_error: Optional[str] = None
         try:
             if stage_mode == "shell":
                 # 执行器：借用外部 CLI（claude）的执行能力执行本阶段
@@ -479,11 +502,14 @@ class StageOrchestrator(
                         if et == "usage":
                             _acc_usage(usage_acc, chunk)
                             continue
+                        if et == "error":
+                            run_error = chunk.get("text") or chunk.get("error") or "运行失败"
                         yield chunk
                     else:
                         buf.append(chunk)
                         yield chunk
                 full = self.strip_narration("".join(buf))
+                logger.warning(f"[diag] shell 分支 buf 项数={len(buf)} 拼接长度={len(''.join(buf))}")
             elif kind == "doc":
                 buf = []
                 async for ev in self._run_doc(stage, requirement_id, stage_provider, stage_model,
@@ -505,6 +531,8 @@ class StageOrchestrator(
                         # 把已确认阶段降级成草稿并误标下游 stale。
                         yield {"type": "banner", "text": ev.get("text", "")}
                     else:
+                        if et == "error":
+                            run_error = ev.get("text") or ev.get("error") or "运行失败"
                         yield self._render_run_chunk(ev)
                 full = self.strip_narration("".join(buf))
             elif kind == "multi_doc":
@@ -525,6 +553,8 @@ class StageOrchestrator(
                         # 过程性提示：只作状态播报、不进草稿、不计入实时产出（同 doc 分支）
                         yield {"type": "banner", "text": ev.get("text", "")}
                     else:
+                        if et == "error":
+                            run_error = ev.get("text") or ev.get("error") or "运行失败"
                         yield self._render_run_chunk(ev)
                 full = self.strip_narration("".join(buf))
             elif kind == "claude_code":
@@ -547,11 +577,27 @@ class StageOrchestrator(
                         # 过程性提示：只作状态播报、不进草稿、不计入实时产出
                         yield {"type": "banner", "text": ev.get("text", "")}
                     else:
+                        if et == "error":
+                            run_error = ev.get("text") or ev.get("error") or "运行失败"
                         yield self._render_run_chunk(ev)
                 full = self.strip_narration("".join(buf))
             else:
-                yield {"type": "banner", "text": f"⚠️ 未知阶段类型 {kind}"}
-                return
+                # 不允许静默空跑：未知 kind 若只发一条 banner 就 return，阶段会显示
+                # 「执行完成」却没有任何产出，用户无从察觉。直接抛出，由运行链路
+                # 统一转成可见的失败事件。
+                raise RuntimeError(
+                    f"未知阶段类型 {kind}：有效类型为 doc / multi_doc / claude_code。"
+                    "请检查阶段定义（自定义阶段 kind 已在创建时校验）。")
+            # ---- 运行失败要如实上报：运行器把错误文本当正文流给前端看（用户能看到原因），
+            #      但上层 run_manager 只接到字符串，会把「什么都没产出」误判成「完成」——
+            #      并行视图里表现为「某系统显示完成、实际没有产出」。这里在**没有可保存产出**时
+            #      补一条结构化终态事件：前端忽略未知类型，run_manager 据此把会话标为 error。
+            if run_error and not full:
+                first_line = (run_error.strip().splitlines() or ["运行失败"])[0]
+                # 字段名刻意用 reason 而不是 error：前端把带 error 键的事件当**终止**信号，
+                # 会把后续 done 事件吞掉（既不刷新阶段列表、又多弹一个重复 toast）。
+                # 这里只需让 run_manager 拿到「本轮失败」这一事实。
+                yield {"type": "run_failed", "reason": first_line[:300], "stage": stage_id}
             # research 阶段：系统依据代码事实预判定可行性档位；若模型偏离（如把已实现的主体功能
             # 误判为「有条件实现」/「可实现」），在草稿顶部强制覆盖为系统权威结论，
             # 保证「本地已实现 → 调研结论必为已实现」这一硬规则不依赖模型随机性。
@@ -626,10 +672,13 @@ class StageOrchestrator(
                             yield self._render_run_chunk(ev)
                         elif et == "usage":
                             _acc_usage(usage_acc, ev)
+                        elif et == "reflection_result":
+                            # 本轮反思结论随事件流返回（不再读单例属性）：同一阶段的多系统
+                            # 可并行运行，实例属性会被并发运行互相覆盖。
+                            reflection = ev.get("data")
                         else:
                             # notice 等过程事件：透传前端展示
                             yield ev
-                    reflection = getattr(self, "_last_reflection", None)
         except Exception as e:
             # 不可恢复的前置错误（缺 design / 缺代码库 / 缺 claude CLI 等）
             # 不应保存为可确认草稿，避免误导人工确认一个失败的阶段。
@@ -637,6 +686,7 @@ class StageOrchestrator(
             yield {"type": "banner", "text": f"❌ 阶段执行失败（未保存草稿）：{e}"}
             full = ""
         finally:
+            logger.warning(f"[diag] finally full 类型={type(full).__name__} 长度={len(full) if isinstance(full, str) else 'n/a'} 落库={'Y' if full else 'N'}")
             if full:
                 # 迭代版本号：首次运行（之前无任何产出）→ V1.0（minor=0）；
                 # 重跑（已有 draft/confirmed 产出）→ minor 递增（V1.1、V1.2…），
@@ -677,19 +727,32 @@ class StageOrchestrator(
                         }
                     full = merged
                     section_fill_applied = True
-                await self.state.save_draft(
-                    requirement_id, stage_id, full,
-                    minor_version=new_minor, changed_files=changed_files,
-                    build_check=build_check, test_check=test_check, reflection=reflection,
-                    # 反思闭环：迭代计数与产出来源标记（run_stage 计算后透传）
-                    iteration=new_iteration, fix_mode=(fix_mode or "run"),
-                    # 缺章自愈标记：已执行过一次自动补章（最多 1 次），禁止二次自愈
-                    section_fill_applied=section_fill_applied,
-                    # 记录本次产出所基于的代码库（系统），供前端按系统维度展示进度
-                    codebase_id=codebase_id)
+                try:
+                    await self.state.save_draft(
+                        requirement_id, stage_id, full,
+                        minor_version=new_minor, changed_files=changed_files,
+                        build_check=build_check, test_check=test_check, reflection=reflection,
+                        # 反思闭环：迭代计数与产出来源标记（run_stage 计算后透传）
+                        iteration=new_iteration, fix_mode=(fix_mode or "run"),
+                        # 缺章自愈标记：已执行过一次自动补章（最多 1 次），禁止二次自愈
+                        section_fill_applied=section_fill_applied,
+                        # 记录本次产出所基于的代码库（系统），供前端按系统维度展示进度
+                        codebase_id=codebase_id)
+                    logger.warning("[diag] save_draft 成功 落库长度=%d", len(full))
+                except Exception as _save_err:
+                    # D1: 兜底捕获落库异常——此前 save_draft 在 finally 中直接 await，
+                    # 一旦抛错会冒泡出 finally 而不留痕，导致「有产出却查不到草稿」难定位。
+                    logger.warning("[diag] save_draft 异常: %r", _save_err)
+                    yield {"type": "banner", "text": f"❌ 草稿落库失败：{_save_err}"}
                 # 记录本次运行的 token 消耗（累加到该阶段的累计值，供看板展示）
-                await self._record_token_usage(requirement_id, stage_id, usage_acc,
-                                               codebase_id=codebase_id)
+                # 单独兜底：统计写库失败绝不能污染「草稿已保存」这一既成事实——
+                # 此前它与 save_draft 同在 finally 且无保护，一旦抛错会冒泡出 finally，
+                # 草稿明明已入库、前端却只看得到断流，误判成「跑完没产出」。
+                try:
+                    await self._record_token_usage(requirement_id, stage_id, usage_acc,
+                                                   codebase_id=codebase_id)
+                except Exception as _usage_err:
+                    logger.warning("[diag] token 统计写入失败（不影响草稿）: %r", _usage_err)
                 # 注意：重跑到「草稿」阶段不再向下游传播 stale——下游输入取自上游的
                 # 「已确认」内容，上游仅草稿变更不影响下游输入；待上游「确认（定稿）」时
                 # 再由 confirm_stage 标记下游，避免每次草稿重跑误打扰。

@@ -7,7 +7,8 @@ forge · 数据存储层
   阶段跑完先把产出写入 draft_content；人工确认后把 draft 固化为 confirmed_content，
   并解锁下游阶段（下游只能读取 confirmed_content）
 - requirement_codebases：需求 ↔ 代码库绑定（git 地址 / 分支 / 本地路径，可多个）
-- stage_prompts：阶段提示词的自定义覆盖（看板中维护）
+- stage_templates：管理员维护的内置阶段内容模板（提示词 / 验收 / 技能），
+  仅作为新需求模板，创建需求时播种到覆盖层
 
 持久化优先用 SurrealDB，若不可达自动降级到本地 JSON 文件，便于无 DB 演示。
 
