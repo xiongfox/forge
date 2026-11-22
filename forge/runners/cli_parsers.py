@@ -1,8 +1,8 @@
 """stream-json 事件归一化（多 CLI 兼容）。
 
 Claude Code 的 `--output-format stream-json` 事件形状被不少 CLI 抄了，但**没有一个是
-逐字兼容的**：WorkBuddy / CodeBuddy 用 `type:"message"` + `content[].output_text`，
-另有 `function_call` / `function_call_result`；Qoder 参数面与 Claude 同源但事件细节未承诺；
+逐字兼容的**：CodeBuddy 用 `type:"message"` + `content[].output_text`，
+另有 `function_call` / `function_call_result`；
 Trae 的 `--json` 是自有 JSONL。因此不能沿用单一形状的解析器。
 
 本模块把「已知形状」统一折成 forge 内部事件（与 `_parse_claude_stream_event` 同构）：
@@ -15,6 +15,7 @@ Trae 的 `--json` 是自有 JSONL。因此不能沿用单一形状的解析器�
 
 import json
 import logging
+import re
 
 from typing import Any, Dict, List, Optional
 
@@ -32,11 +33,50 @@ _TOOL_BLOCK_TYPES = frozenset({
 })
 _RESULT_EVENT_TYPES = frozenset({"result", "final", "done", "complete", "completed"})
 
+# CLI 把文档写文件被权限拦下时，只回一句「已提交写入、等待权限确认」的元说明。
+# 这段说明不是报告正文，绝不能存成草稿；判据刻意收窄：短文本 + 权限确认措辞 + 无标题结构。
+_PERMISSION_DENIAL_MARKERS = (
+    "awaiting permission confirmation",
+    "write was submitted",
+    "请授予文件写入权限",
+    "授予文件写入权限确认",
+)
+_REPORT_HEADING_RE = re.compile(r"(^|\n)#{1,3}\s", re.MULTILINE)
+
+
+def is_tool_permission_denial(text: Any) -> bool:
+    """CLI 的最终文本是不是「写文件被拒」的元说明（而非文档正文）。
+
+    只在三者同时成立时判真：短文本、含权限确认措辞、没有 Markdown 标题。
+    正常报告里讨论「权限」不会命中——它长且有章节标题。
+    """
+    if not isinstance(text, str) or not text or len(text) > 2000:
+        return False
+    lower = text.lower()
+    if not any(m.lower() in lower for m in _PERMISSION_DENIAL_MARKERS):
+        return False
+    return not _REPORT_HEADING_RE.search(text)
+
 
 def _block_text(blk: Dict[str, Any]) -> str:
     """从内容块里取文本，兼容 text / content / value 等字段名。"""
     for k in ("text", "content", "value", "output"):
         v = blk.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
+def _thinking_text(p: Dict[str, Any]) -> str:
+    """从思考事件/块里取文本，兼容各家字段名。
+
+    - dsh `--json` 顶层：`{"type":"thinking","text":"..."}`（reasoning block 的 text）
+    - Claude 顶层：`{"type":"thinking","thinking":"..."}`
+    - OpenAI 系：`reasoning_content` / `reasoning`
+    - 嵌套 thinking block：`thinking` / `text`
+    """
+    for k in ("text", "thinking", "reasoning_content", "reasoning", "content"):
+        v = p.get(k)
         if isinstance(v, str) and v:
             return v
     return ""
@@ -121,6 +161,44 @@ def parse_stream_event(p: Dict[str, Any], doc_mode: bool) -> List[Any]:
             events.append(uv)
         return events
 
+    # ---- 1.4 Codex JSONL item 事件（traecli --json；codex-rs 系）----
+    # traecli 是 codex-rs fork，`--json` 输出标准 Codex JSONL：
+    #   {"type":"item.completed","item":{"type":"reasoning","text":"..."}}      → 思考
+    #   {"type":"item.completed","item":{"type":"agent_message","text":"..."}}  → 最终正文
+    #   {"type":"turn.completed","usage":{...}}                                 → token 用量
+    # 正文/思考都在 item 里而非顶层，_content_blocks 取不到，故单独识别。
+    if et in ("item.completed", "item.started", "item.updated"):
+        item = p.get("item")
+        if isinstance(item, dict):
+            itype = str(item.get("type") or "").strip()
+            if itype == "reasoning":
+                th = _thinking_text(item)
+                if th:
+                    events.append({"type": "thought", "text": th, "src": "thinking"})
+            elif itype == "agent_message" and et == "item.completed":
+                text = _thinking_text(item)  # item.text 是最终答复
+                if text:
+                    events.append(text if doc_mode else f"\n\n---\n## ✅ 执行完成\n\n{text}\n")
+            # command_execution / file_change / mcp_tool_call 等只作过程，不进正文
+        return events
+    if et in ("turn.completed", "turn.failed"):
+        uv = _usage_event(p)
+        if uv:
+            events.append(uv)
+        return events
+
+    # ---- 1.5 顶层思考事件（dsh --json / 部分 CLI 的 reasoning）----
+    # dsh 的 `--json` 把推理投影成顶层 {"type":"thinking","text":...}（见其
+    # json-stream 实现：assistant/message 里 type=reasoning 的 block 投影而来），
+    # 而不是嵌在 message.content 里——_content_blocks 取不到，曾导致思考过程全部丢失。
+    # src=thinking 让调用方区分「模型推理」与「assistant_text 兜底正文」：doc_mode 下
+    # 只有后者会被累加成草稿，thinking 永远只作过程展示，不污染产出。
+    if et in _THINKING_BLOCK_TYPES:
+        th = _thinking_text(p)
+        if th:
+            events.append({"type": "thought", "text": th, "src": "thinking"})
+        return events
+
     # ---- 2. 消息 / 内容块事件 ----
     blocks = _content_blocks(p)
     role = str(p.get("role") or (p.get("message") or {}).get("role") or "")
@@ -128,7 +206,7 @@ def parse_stream_event(p: Dict[str, Any], doc_mode: bool) -> List[Any]:
     for blk in blocks:
         btype = str(blk.get("type") or "").strip()
         if btype in _THINKING_BLOCK_TYPES:
-            th = _block_text(blk)
+            th = _thinking_text(blk)
             if th:
                 events.append({"type": "thought", "text": th, "src": "thinking"})
             continue

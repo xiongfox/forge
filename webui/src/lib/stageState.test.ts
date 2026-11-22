@@ -4,6 +4,7 @@ import {
   stageStateTooltip, deriveRequirementExec,
   type StageStateInput,
 } from "./stageState.ts";
+import { fmtDate } from "./utils.ts";
 
 function mk(over: Partial<StageStateInput> = {}): StageStateInput {
   return { id: "research", status: "pending", runnable: true, gate_missing: [], ...over };
@@ -112,8 +113,11 @@ describe("修饰信息层", () => {
       .toContain("需重跑 · 设计已变更");
     expect(stageStateTooltip(mk({ runnable: false, gate_missing: ["design", "plan"] })))
       .toContain("待上游 · 需先确认上游：design、plan");
-    expect(stageStateTooltip(mk({ status: "confirmed", confirmed_at: "2026-11-12 18:00" })))
-      .toBe("已确认 · 确认于 2026-11-12 18:00");
+    // 后端 confirmed_at 是 ISO 8601（含微秒），tooltip 必须与可见正文一样经 fmtDate 格式化
+    const iso = "2026-11-12T18:00:00.123456";
+    const tooltip = stageStateTooltip(mk({ status: "confirmed", confirmed_at: iso }));
+    expect(tooltip).toBe(`已确认 · 确认于 ${fmtDate(iso)}`);
+    expect(tooltip).not.toContain("T18:00:00.123456");
     expect(stageStateTooltip(mk())).toBe("待运行");
   });
 });

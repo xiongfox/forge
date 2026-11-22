@@ -19,6 +19,9 @@ from .pending_common import (
     _NARRATION_START_RE,
     _SELF_ANSWERED_ENTITY_RE,
     _SELF_ANSWERED_VERIFY_RE,
+    _INNER_TAG_RE,
+    _TOOL_TAG_NAMES,
+    _TOOL_TAG_RE,
 )
 from .pending_extract import PendingExtractMixin
 from .pending_separate import PendingSeparateMixin
@@ -143,15 +146,88 @@ class PendingStripMixin:
         return "\n".join(lines[i:]).lstrip("\n")
 
     @staticmethod
+    def strip_tool_markup(text: str) -> str:
+        """删掉「伪工具调用块」——模型把工具调用当正文写出来的那一段。
+
+        背景（2026-11-20 实测）：文档阶段给 CLI 传了 `--tools ""`（禁工具），但 CLI 自身的
+        agent 提示词仍教模型「先建任务再干活」，于是模型把 `<taskCreate>…</taskCreate>`
+        直接写成文本。`strip_narration` 只认自述旁白，认不出这类标记，135 字符的工具块
+        就被当成草稿落库、会话还报 success —— 用户看到的是「只有思考过程、没有产出」。
+
+        判据刻意保守（见 `_TOOL_TAG_NAMES` 注释）：显式工具名一律删；其余只删「CamelCase
+        标签 + 块内有嵌套标签 + 块内无任何 Markdown 结构行」的块。小写的真实 XML 片段
+        （`<dependency>` / `<bean>` / `<resultMap>`）与代码围栏内的示例一律不动。
+
+        只做清洗、不做判定：清洗后是否还算产出，由调用方（阶段收尾的零产出闸门）决定。
+        """
+        if not text or "<" not in text:
+            return text
+        out: List[str] = []
+        buf: List[str] = []
+        in_fence = False
+        for ln in text.split("\n"):
+            if ln.strip().startswith("```"):
+                if not in_fence:
+                    # 进入围栏前先把正文段洗一遍，围栏内保持原样
+                    if buf:
+                        out.append(PendingStripMixin._strip_tool_blocks("\n".join(buf)))
+                        buf = []
+                in_fence = not in_fence
+                out.append(ln)
+                continue
+            if in_fence:
+                out.append(ln)
+            else:
+                buf.append(ln)
+        if buf:
+            out.append(PendingStripMixin._strip_tool_blocks("\n".join(buf)))
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+        return cleaned.strip("\n")
+
+    @staticmethod
+    def _strip_tool_blocks(text: str) -> str:
+        """反复删除命中的工具块（块内可能嵌套同名/异构标签，删一个再看一轮）。"""
+        if "<" not in text:
+            return text
+        changed = True
+        while changed:
+            changed = False
+            for m in _TOOL_TAG_RE.finditer(text):
+                if PendingStripMixin._is_tool_block(m.group(1), m.group(2)):
+                    text = text[:m.start()] + text[m.end():]
+                    changed = True
+                    break
+        return text
+
+    @staticmethod
+    def _is_tool_block(tag: str, body: str) -> bool:
+        """这个 `<tag>…</tag>` 是否属于工具调用（而不是文档里的真实 XML 片段）。"""
+        if tag.lower() in _TOOL_TAG_NAMES:
+            return True
+        # 兜底：只认首字母大写（工具名是 CamelCase，真实 XML 多为小写）且块内还有嵌套标签，
+        # 并且块内没有任何 Markdown 结构行——文档内容不会长成这样。
+        if not tag[:1].isupper():
+            return False
+        if not _INNER_TAG_RE.search(body):
+            return False
+        for ln in body.splitlines():
+            s = ln.lstrip()
+            if s.startswith(("#", "|", "```", "- ", "* ", "> ")):
+                return False
+        return True
+
+    @staticmethod
     def strip_narration(text: str) -> str:
         """交付文档清洗（保存草稿前调用，比 strip_meta_preamble 更彻底）。
 
-        两步：
+        三步：
         1. 先剥掉文档**开头**的过程独白段落（strip_meta_preamble）；
         2. 再**整篇扫描**，删除任何位置出现的「Agent 运行状态 / 自述过程」整行，
            例如 “Agent is running in background, waiting for completion results…”
            “Now I have all the findings. Let me write the complete report directly.”
-           这类文字不是交付内容，出现在文档中间也应剔除。
+           这类文字不是交付内容，出现在文档中间也应剔除；
+        3. 最后删掉伪工具调用块（`<taskCreate>…`、`<TodoWrite>…` 等，
+           见 `strip_tool_markup`）——模型把工具调用写进正文时，它们同样是运行框架信息。
 
         代码块（```…``` 围栏内）的文本不处理，避免误删示例代码中的字面量。
         结构行（标题 / 列表 / 引用 / 表格 / 有序列表）不视为自述，保留。
@@ -180,7 +256,10 @@ class PendingStripMixin:
                 # 命中「Agent 运行状态 / 自述开场白」→ 删除整行
                 continue
             out.append(ln)
-        collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+        # 3) 再删伪工具调用块（`<taskCreate>…` 这类）。放在旁白之后：模型常以
+        #    「Let me …」开头、紧跟一个工具块，先删行再删块，剩下的才是真正文。
+        body = PendingStripMixin.strip_tool_markup("\n".join(out))
+        collapsed = re.sub(r"\n{3,}", "\n\n", body)
         return collapsed.strip("\n")
 
     @staticmethod

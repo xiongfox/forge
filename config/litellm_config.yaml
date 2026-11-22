@@ -6,7 +6,9 @@
 #   config/providers.yaml 单一事实来源自动投影生成（见 forge/litellm_config_builder.py），
 #   生成结果落在 .tmp/litellm_config.generated.yaml（已被 .gitignore 排除）。
 #   本文件现在只保留 **general_settings（通用设置）** 与说明文档；改模型 / 供应商请改
-#   providers.yaml，然后 `python run_litellm.py`（或 `bash start.sh`）重启代理。
+#   providers.yaml。代理以 `--reload` 启动并监听生成配置：看板保存配置后 forge 会自动
+#   重新投影 model_list，代理随之加载新路由 / 密钥，**无需手动重启代理**。
+#   仅首次部署或改本文件的 general_settings 时才需 `python run_litellm.py` / `bash start.sh`。
 #
 # 路由方式（别名路由，密钥不下请求体 —— F5）：
 #   - 自研(self) 路径：forge 按「供应商 + 模型名」拼出代理别名 "<provider>/<model>"

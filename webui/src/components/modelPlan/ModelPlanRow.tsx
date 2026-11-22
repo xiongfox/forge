@@ -25,7 +25,7 @@ export function ModelPlanRow({ label, icon, tone, trailing, children }: ModelPla
   return (
     <div className={`flex flex-wrap items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] text-fg-2 ${palette}`}>
       <span className={`shrink-0 ${labelCls}`} aria-hidden="true">{icon}</span>
-      <span className={`shrink-0 text-[10px] font-bold tracking-wide ${labelCls}`}>{label}</span>
+      <span className={`shrink-0 text-[11px] font-bold tracking-wide ${labelCls}`}>{label}</span>
       {children}
       {trailing && <div className="ml-auto flex flex-wrap items-center gap-1">{trailing}</div>}
     </div>

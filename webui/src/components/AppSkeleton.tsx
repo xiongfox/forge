@@ -9,6 +9,7 @@
  * 延迟淡入：`skeletonIn` 带 120ms 延迟 + `both` 填充，本地接口毫秒级返回时骨架还没显现就已被
  * 真实内容替换，不会出现"闪一下骨架"的抖动。
  */
+import { Loader2 } from "lucide-react";
 import { cn } from "../lib/utils";
 
 function Bar({ className = "" }: { className?: string }) {
@@ -41,6 +42,45 @@ export function StageSkeleton() {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * 右侧「流程进度」骨架（切需求 / 切系统时用）。
+ *
+ * 为什么要它：切换需求时 `setStages([])` 会清空阶段总览，右侧 step 面板原本的渲染条件是
+ * `stages.length > 0` —— 于是这一栏在加载期间整块消失，主区先被撑宽、数据回来又被挤回去，
+ * 一次切换要重排两次（点击卡片"卡一下 + 抖两下"）。骨架把 212px 栏位与三段结构占住，
+ * 加载态与完成态同宽同形，用户只感到"进度正在来"。
+ */
+export function StageStepperSkeleton() {
+  return (
+    <aside
+      className="w-[212px] shrink-0 border-l border-border bg-card/50 flex flex-col animate-[skeletonIn_.18s_ease_.12s_both]"
+      aria-busy="true"
+      aria-label="正在加载流程进度"
+    >
+      <div className="px-3 py-2 border-b border-border shrink-0">
+        {/* 头部保留真实标题 + 转圈：纯灰块看不出"这里在加载进度"，用户会以为右侧坏了 */}
+        <div className="flex items-center gap-1.5">
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand" />
+          <h3 className="text-[12px] font-bold truncate text-foreground">流程进度</h3>
+          <span className="ml-auto text-[11px] text-muted-foreground shrink-0">加载中</span>
+        </div>
+        <Bar className="mt-2 h-1 w-full rounded-full" />
+      </div>
+      <div className="flex-1 space-y-3 p-2.5">
+        {[0, 1, 2, 3, 4].map((i) => (
+          <div key={i} className="flex items-start gap-2">
+            <Bar className="h-6 w-6 shrink-0 rounded-full" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <Bar className={cn("h-2.5", i % 2 ? "w-[62%]" : "w-[78%]")} />
+              <Bar className="h-2 w-[46%]" />
+            </div>
+          </div>
+        ))}
+      </div>
+    </aside>
   );
 }
 
@@ -100,8 +140,9 @@ export function AppSkeleton() {
           <StageSkeleton />
         </main>
 
-        {/* 右侧流程节点 */}
-        <div className="hidden w-[280px] shrink-0 border-l border-border bg-card p-4 lg:block">
+        {/* 右侧流程节点：宽度必须与真实右栏一致（212px），否则骨架态比真实态宽 68px，
+            数据一回来整栏会向左跳一下。 */}
+        <div className="hidden w-[212px] shrink-0 border-l border-border bg-card p-4 lg:block">
           <Bar className="mb-3 h-3 w-20" />
           <div className="space-y-3">
             {[0, 1, 2, 3, 4].map((i) => (

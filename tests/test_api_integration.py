@@ -326,3 +326,63 @@ def test_confirm_without_requirement_id_returns_422(app_ctx):
     client, _ = _auth_client(app_ctx)
     r = client.post("/api/stage/confirm/research")
     assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 4. review 阶段「评审范围 4 要素」的注入判据（自定义流程没有 build 阶段时不许死锁）
+# ---------------------------------------------------------------------------
+def test_review_scope_items_surface_without_build_stage(app_ctx, monkeypatch):
+    """上游已确认但流程里**没有 build 阶段**时，4 项评审范围仍必须出现在看板上。
+
+    历史缺陷（2026-11-17，`f50f55f4` 实测）：注入判据写死 `build_status == "confirmed"`，
+    而该需求的流水线只有 research → review，`build_status` 恒为 None →
+    1) 4 项永不注入 → 看板上没有任何地方能确认它们；
+    2) 运行门禁（前端 handleRun + 后端 run_stage）照样要求「4 项已确认」；
+    3) 点「运行」只得到「评审范围尚未确认」，且无处可确认。
+
+    判据应表达的是「上游门禁已放行」，不是某个具体阶段 id。
+    """
+    client, orch = _auth_client(app_ctx)
+    kinds = ("branch", "local_path", "time_range", "keywords")
+    items = [
+        {"scope_key": f"0:{k}", "text": f"范围项-{k}", "suggestion": "建议值",
+         "impact": "", "needs_input": False, "input_hint": "", "confirmed": False}
+        for k in kinds
+    ]
+
+    async def fake_gate(*_a, **_kw):
+        # 模拟「上游只有 research 且已确认」：review 没有待确认上游
+        return {"ok": True, "missing": []}
+
+    async def fake_scope_items(*_a, **_kw):
+        return [dict(it) for it in items]
+
+    monkeypatch.setattr(orch, "check_gate", fake_gate)
+    monkeypatch.setattr(orch, "review_scope_stage_items", fake_scope_items)
+
+    r = client.get("/api/stages", params={"requirement_id": REQ})
+    assert r.status_code == 200, r.text
+    review = next(s for s in r.json()["stages"] if s["id"] == "review")
+    assert {it.get("scope_key") for it in review["pending_items"]} == {
+        it["scope_key"] for it in items}
+    # 未确认时看板必须能渲染（text 是 PendingItemCard 的主键）
+    assert all(it.get("text") for it in review["pending_items"])
+
+
+def test_review_scope_items_hidden_while_upstream_unconfirmed(app_ctx, monkeypatch):
+    """上游未确认（含 build 未确认）→ 不暴露范围确认入口，避免「按未定的产出确定评审范围」。"""
+    client, orch = _auth_client(app_ctx)
+
+    async def fake_gate(*_a, **_kw):
+        return {"ok": False, "missing": ["build"]}
+
+    async def fake_scope_items(*_a, **_kw):   # 不该被调用
+        raise AssertionError("上游未确认时不应解析评审范围事项")
+
+    monkeypatch.setattr(orch, "check_gate", fake_gate)
+    monkeypatch.setattr(orch, "review_scope_stage_items", fake_scope_items)
+
+    r = client.get("/api/stages", params={"requirement_id": REQ})
+    assert r.status_code == 200, r.text
+    review = next(s for s in r.json()["stages"] if s["id"] == "review")
+    assert review["pending_items"] == []

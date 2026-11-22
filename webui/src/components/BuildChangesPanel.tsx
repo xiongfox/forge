@@ -98,7 +98,7 @@ function ChangeGroup({
         {items.map((p, i) => (
           <li
             key={p + i}
-            className="flex items-center gap-2 bg-card px-3 py-2 text-[12.5px] text-muted-foreground"
+            className="flex items-center gap-2 bg-card px-3 py-2 text-[13px] text-muted-foreground"
           >
             <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
             <span className="font-mono break-all">{p}</span>

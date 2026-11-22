@@ -17,7 +17,7 @@ from fastapi import (
     Header, Depends, BackgroundTasks,
 )
 from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .state import orchestrator, state, db, run_manager
 from .deps import (
@@ -31,10 +31,11 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
+from ..proxy_runtime_service import sync_runtime_config, probe_provider
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,22 @@ async def api_provider_models(name: str):
         return await orchestrator.llm.list_models(name)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/api/providers/{name}/probe")
+async def api_provider_probe(name: str, request: Request = None):
+    """手工探测某供应商的上游网关是否就绪（LLM 配置页「探测网关」按钮用）。
+
+    只读探测：带该供应商 api_key 打其 provider_url 的 /v1/models，回报状态 / 延迟 /
+    归一化原因。**不回显密钥**，不产生 token 费用，不触发推理。供用户判断上游网关
+    是否可达、鉴权是否有效、是否返回 no_db_connection（密钥未生效的典型症状）。
+    """
+    _require_admin(request)
+    try:
+        p = orchestrator.llm.get_provider(name)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return await probe_provider(p)
 
 
 
@@ -78,6 +95,10 @@ async def api_provider_detail(name: str):
         "api_key_masked": LLMClient.mask_key(p.get("api_key") or ""),
         "default_model": p.get("default_model"),
         "models": list(p.get("models", [])),
+        # 上下文预算：LLM 配置页编辑窗口大小 / 输出上限用；None = 未配置
+        "context_limit": p.get("context_limit"),
+        "max_tokens": p.get("max_tokens"),
+        "max_output_tokens": p.get("max_output_tokens"),
     }
 
 
@@ -90,6 +111,11 @@ class ProviderUpdateReq(BaseModel):
     label: Optional[str] = None          # 展示名；非 None 即更新
     category: Optional[str] = None       # lan / cloud；非 None 即更新
     models: Optional[List[str]] = None   # 模型清单；非 None 即更新（空列表回落到默认模型）
+    # 上下文预算：None = 不改；0 = 删除该字段（恢复「未配置 / 不预检」）；正数 = 设置
+    context_limit: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    max_tokens: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    # 执行器后端（claude_cli）专用输出上限；自研路径用 max_tokens。claude_litellm 块里写的是这个字段。
+    max_output_tokens: Optional[int] = Field(default=None, ge=0, le=10_000_000)
 
 
 
@@ -106,14 +132,27 @@ async def api_provider_update(name: str, req: ProviderUpdateReq, request: Reques
         p = orchestrator.llm.update_provider(
             name, api_key=req.api_key, default_model=req.default_model,
             provider_url=req.provider_url, label=req.label, category=req.category,
-            models=req.models,
+            models=req.models, context_limit=req.context_limit, max_tokens=req.max_tokens,
+            max_output_tokens=req.max_output_tokens,
         )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    # 重新投影代理运行时配置：代理以 --reload 监听生成的 YAML，自动加载新 key/路由，
+    # 无需手动重启代理。投影失败不吞——否则用户界面会误以为「已生效」。
+    try:
+        sync = await sync_runtime_config()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("重新投影 LiteLLM 运行时配置失败")
+        raise HTTPException(status_code=500, detail=f"配置已保存，但同步到 LLM 代理失败: {e}")
     return {
         "ok": True, "name": name, "base_url": p.get("base_url"),
         "proxy_url": p.get("proxy_url"), "provider_url": p.get("provider_url"),
         "route": p.get("route"), "default_model": p.get("default_model"),
+        "context_limit": p.get("context_limit"), "max_tokens": p.get("max_tokens"),
+        "max_output_tokens": p.get("max_output_tokens"),
+        "proxy_routes": sync["routes"],
     }
 
 
@@ -128,6 +167,8 @@ class ProviderAddReq(BaseModel):
     api_key: Optional[str] = None       # 供应商密钥（可空，如本地 Ollama）
     default_model: str                  # 必填：该供应商默认模型名
     models: Optional[List[str]] = None  # 预置模型清单，缺省取 [default_model]
+    context_limit: Optional[int] = Field(default=None, ge=1, le=10_000_000)  # 窗口大小；不填=不启用预检
+    max_tokens: Optional[int] = Field(default=None, ge=1, le=10_000_000)     # 单次输出上限
 
 
 
@@ -144,12 +185,18 @@ async def api_provider_add(req: ProviderAddReq, request: Request = None):
             "label": req.label, "category": req.category, "type": req.type,
             "provider_url": req.provider_url, "api_key": req.api_key,
             "default_model": req.default_model, "models": req.models,
+            "context_limit": req.context_limit, "max_tokens": req.max_tokens,
         })
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    return {"ok": True, "name": req.name}
+    try:
+        sync = await sync_runtime_config()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("新增供应商后重新投影 LiteLLM 运行时配置失败")
+        raise HTTPException(status_code=500, detail=f"供应商已保存，但同步到 LLM 代理失败: {e}")
+    return {"ok": True, "name": req.name, "proxy_routes": sync["routes"]}
 
 
 
@@ -164,7 +211,12 @@ async def api_provider_delete(name: str, request: Request = None):
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return {"ok": True, **res}
+    try:
+        sync = await sync_runtime_config()
+    except Exception as e:  # noqa: BLE001
+        logger.exception("删除供应商后重新投影 LiteLLM 运行时配置失败")
+        raise HTTPException(status_code=500, detail=f"供应商已删除，但同步到 LLM 代理失败: {e}")
+    return {"ok": True, **res, "proxy_routes": sync["routes"]}
 
 
 # ============ LiteLLM 代理配置（litellm_config.yaml）============

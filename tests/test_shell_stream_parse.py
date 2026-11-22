@@ -14,7 +14,23 @@ from forge.stage_runners import (
     _parse_claude_result,
     _bad_line_event,
 )
+from forge.runners.cli_parsers import is_tool_permission_denial
 from forge.stage_constants import _acc_usage
+
+
+def test_permission_denial_note_is_not_a_document():
+    """CLI 写文件被拒的那句英文/中文说明不能当阶段产出。"""
+    assert is_tool_permission_denial(
+        "The report has been written to 支付系统线上支付流程调研报告.md in the working "
+        "directory. The write was submitted but is awaiting permission confirmation."
+    )
+    assert is_tool_permission_denial("如需查看完整 Markdown 文档内容，请授予文件写入权限确认。")
+
+
+def test_real_report_discussing_permission_is_not_false_positive():
+    report = "# 需求调研报告\n\n## 权限设计\n文件写入权限需要单独申请，见上文。"
+    assert not is_tool_permission_denial(report)
+    assert not is_tool_permission_denial("")
 
 
 # ---------- 纯函数：五种样例 ----------
@@ -78,6 +94,33 @@ def test_result_without_usage_emits_no_usage_event():
     p = {"type": "result", "result": "只有正文"}
     evs = _parse_claude_result(p, doc_mode=True)
     assert evs == ["只有正文"]
+
+
+# ---------- P0-1 / M1-1：失败语义闭环 ----------
+
+def test_result_is_error_is_fatal_and_not_body():
+    """result 事件 is_error=true（如 error_max_turns）→ fatal error，且结果文本不进正文。
+
+    此前完全没读 is_error，exit 0 但 is_error=true 被当正常产出、阶段谎报完成（报告 R4）。
+    """
+    p = {"type": "result", "result": "中途叙述文本", "is_error": True,
+         "subtype": "error_max_turns"}
+    evs = _parse_claude_result(p, doc_mode=True)
+    # 不得有 str 正文（错误文本不是产出）
+    assert not any(isinstance(e, str) for e in evs), evs
+    errs = [e for e in evs if isinstance(e, dict) and e.get("type") == "error"]
+    assert len(errs) == 1
+    assert errs[0]["fatal"] is True
+    assert errs[0]["subtype"] == "error_max_turns"
+    assert "error_max_turns" in errs[0]["error"]
+
+
+def test_result_is_error_false_keeps_normal_body():
+    """is_error 显式为 false 时行为与旧版一致（正文照常入草稿）。"""
+    p = {"type": "result", "result": "正式产出", "is_error": False}
+    evs = _parse_claude_result(p, doc_mode=True)
+    assert "正式产出" in evs
+    assert not any(isinstance(e, dict) and e.get("fatal") for e in evs)
 
 
 def test_bad_line_event_is_notice_and_truncated():

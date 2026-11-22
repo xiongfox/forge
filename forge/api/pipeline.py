@@ -16,6 +16,8 @@ from pydantic import BaseModel
 
 from .state import orchestrator, state, db, run_manager
 from .deps import _require_requirement_access, _require_admin
+from ..stage_config import LEDGER_MODE_LABELS, LEDGER_MODES
+from ..store.common import norm_mid
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,17 @@ class PipelineNeedsBulkReq(BaseModel):
     mode: str
 
 
+class PipelineLedgerModeReq(BaseModel):
+    """阶段级「跨系统契约台账」参与模式。
+
+    off / consume / require；空串或 None = 清除覆盖，回到阶段定义 / 全局默认口径。
+    走覆盖记录（requirement_stage_overrides）而非改定义：内置阶段没有可写的定义，
+    自定义阶段的定义属于「模板」，同一份模板被多个需求复用时不该被其中一个需求改掉。
+    """
+    stage_id: str
+    mode: Optional[str] = None
+
+
 class CustomStageReq(BaseModel):
     """自定义阶段定义（字段与 sdlc.yaml 的 stage_catalog 阶段定义同构）。
 
@@ -85,12 +98,18 @@ class CustomStageReq(BaseModel):
     # 请求体传入的值会被忽略（字段保留仅为兼容旧客户端）。
     doc_type: Optional[str] = None
     roles: Optional[List[str]] = None
+    # 阶段级人格覆盖：自定义阶段可关联内置角色（roles），也可用本字段写专属人格全文。
+    # 仅 kind=doc 有效；运行优先级见 forge.doc_roles.resolve_persona。
+    persona_override: Optional[str] = None
     skills: Optional[List[str]] = None
     # 阶段级引擎策略：与 stage_catalog 对齐，让自定义阶段同样能受台账门禁 /
     # 定制反思闭环，而不是被「只读 catalog」静默降级。
     accept_role: Optional[str] = None
     reflection_policy: Optional[Dict[str, Any]] = None
     require_ledger_confirmed: Optional[bool] = None
+    # 契约台账参与模式（off / consume / require）：作为该阶段的**定义默认值**，
+    # 可被单个需求的流程编排覆盖（PipelineLedgerModeReq）。不写 = 全局默认口径。
+    ledger_mode: Optional[str] = None
     confirm_without_run: Optional[bool] = None
     # 共享范围三态（2026-11-14）：
     #   requirement = 仅当前需求可用（默认，旧数据的 shared=false）
@@ -222,8 +241,13 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
             "parallel_group": d.get("parallel_group") or "",
             "required_sections": d.get("required_sections", []),
             "accept_role": d.get("accept_role"),
+            "persona_override": d.get("persona_override"),
             "reflection_policy": d.get("reflection_policy"),
             "require_ledger_confirmed": d.get("require_ledger_confirmed"),
+            # 契约台账参与模式：effective_pipeline 已解析成生效值（覆盖 > 定义 > 全局），
+            # 前端据此渲染「强制对齐 / 只读对齐 / 不涉及」三个可选项。
+            "ledger_mode": d.get("ledger_mode"),
+            "ledger_mode_declared": bool(ov.get("ledger_mode")),
             "phases": d.get("phases") or [],
             "is_custom": sid in eff["custom"],
             "enabled": sid not in eff["disabled"],
@@ -264,8 +288,14 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
             "parallel_group": "",
             "required_sections": d.get("required_sections", []),
             "accept_role": d.get("accept_role"),
+            "persona_override": d.get("persona_override"),
             "reflection_policy": d.get("reflection_policy"),
             "require_ledger_confirmed": d.get("require_ledger_confirmed"),
+            # 停用阶段不在 effective_pipeline 里，这里按「覆盖 > 定义 > 全局」现算一次，
+            # 重新启用后立刻按同一口径生效（不回显成默认值）。
+            "ledger_mode": orchestrator.ledger_mode(sid, {**d, **({
+                "ledger_mode": ov["ledger_mode"]} if ov.get("ledger_mode") else {})}),
+            "ledger_mode_declared": bool(ov.get("ledger_mode")),
             "phases": d.get("phases") or [],
             "is_custom": sid in eff["custom"],
             "enabled": False,
@@ -277,6 +307,15 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
         "stages": rows,
         "disabled": eff["disabled"],
         "custom": eff["custom"],
+        # 台账全局口径：面板据此在顶部说明「是否启用 / 谁是来源阶段」，
+        # 并在全局关闭时把阶段级开关显示为只读（此时配任何模式都不会生效）。
+        "ledger": {
+            "enabled": orchestrator.ledger_enabled(),
+            "gate": orchestrator.ledger_gate_enabled(),
+            "source_stage": orchestrator.ledger_source_stage(),
+            "modes": list(LEDGER_MODES),
+            "labels": dict(LEDGER_MODE_LABELS),
+        },
         "catalog": [
             {"id": s["id"], "order": s.get("order"), "name": s.get("name"),
              "label": s.get("label") or s.get("name")}
@@ -336,7 +375,7 @@ async def list_shared_stages(requirement_id: str, request: Request):
         "id", "name", "label", "order", "kind", "execution_mode", "shell_cli",
         "provider", "model", "prompt", "acceptance", "acceptance_llm",
         "phases", "required_sections",
-        "confirm_without_run", "accept_role", "reflection_policy",
+        "confirm_without_run", "accept_role", "persona_override", "reflection_policy",
         "require_ledger_confirmed",
     )
     names: Dict[str, str] = {}
@@ -403,7 +442,7 @@ async def list_all_custom_stage_defs(request: Request):
                 "provider", "model", "prompt", "acceptance", "acceptance_llm",
                 "phases", "required_sections", "accept_role", "reflection_policy",
                 "require_ledger_confirmed", "confirm_without_run", "skills",
-                "shared", "shared_scope", "roles", "doc_type",
+                "shared", "shared_scope", "roles", "persona_override", "doc_type",
             )
         }
         scope = _scope_of(d)
@@ -529,6 +568,38 @@ async def set_stage_needs(requirement_id: str, body: PipelineNeedsReq,
     return await _pipeline_view(requirement_id)
 
 
+# ---------------------------------------------------------------------------
+# 写：契约台账参与模式（流程编排里的阶段级开关）
+# ---------------------------------------------------------------------------
+@router.put("/api/requirements/{requirement_id}/pipeline/ledger-mode")
+async def set_stage_ledger_mode(requirement_id: str, body: PipelineLedgerModeReq,
+                                request: Request):
+    """配置某阶段参与跨系统契约台账的模式（off / consume / require）。
+
+    不是所有阶段都需要背契约：`build / review / test` 往往是「按已有契约执行 / 复核」，
+    对它们用 require 只会把确认动作反复卡在台账面板上；反过来全部 off 又会让模型
+    在改码时看不到已冻结的跨系统契约。因此参与程度做成了阶段级配置，落在覆盖记录里
+    （改的是「本需求这个阶段」，不动阶段定义本身，共享模板不受影响）。
+
+    `mode` 为空 = 清除覆盖，回到「阶段定义 ledger_mode > 旧字段 require_ledger_confirmed
+    > 全局 consumers 白名单 > 默认 consume」的解析链（见 StageConfigMixin.ledger_mode）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    eff = await orchestrator.effective_pipeline(requirement_id)
+    sid = body.stage_id
+    if sid not in orchestrator.stages and sid not in eff["custom"]:
+        raise HTTPException(status_code=400, detail=f"未知阶段: {sid}")
+    mode = str(body.mode or "").strip().lower()
+    if mode and mode not in LEDGER_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"mode 只能是 {' / '.join(LEDGER_MODES)}（留空 = 恢复默认）")
+    await db.save_stage_override(
+        requirement_id, sid, {"ledger_mode": mode or None})
+    # 只改契约参与度，不动流程结构：无需 DAG 复算 / stale 重算
+    return await _pipeline_view(requirement_id)
+
+
 @router.post("/api/requirements/{requirement_id}/pipeline/needs/bulk")
 async def bulk_set_needs(requirement_id: str, body: PipelineNeedsBulkReq,
                          request: Request):
@@ -646,9 +717,11 @@ async def update_custom_stage(requirement_id: str, stage_id: str, body: CustomSt
     merged = {**current, **payload}
     # 编辑不改写归属：沿用创建者，旧记录缺失时用当前登录用户补齐
     merged["created_by"] = current.get("created_by") or _actor(request)
+    # 排除自身：存储层落库的 requirement_id 已 norm_mid（requirements:<id> 全称），
+    # 必须同口径比较，否则编辑保存会误报「id 已被其它需求使用」。
     all_custom = [d for d in await db.list_all_custom_stages()
                   if not (d.get("id") == stage_id
-                          and d.get("requirement_id") == requirement_id)]
+                          and norm_mid(d.get("requirement_id") or requirement_id) == norm_mid(requirement_id))]
     ok, err, defn = orchestrator.validate_custom_stage(
         merged, requirement_id, all_custom=all_custom,
         provider_names=_provider_names())
@@ -703,10 +776,12 @@ async def reset_pipeline(requirement_id: str, request: Request):
     overrides = await db.list_stage_overrides(requirement_id)
     for sid, ov in overrides.items():
         if ("order" in ov or ov.get("enabled") is False
-                or ov.get("parallel") is not None or ov.get("needs") is not None):
+                or ov.get("parallel") is not None or ov.get("needs") is not None
+                or ov.get("ledger_mode")):
             await db.save_stage_override(
                 requirement_id, sid,
-                {"order": None, "enabled": None, "parallel": None, "needs": None})
+                {"order": None, "enabled": None, "parallel": None, "needs": None,
+                 "ledger_mode": None})
     for d in await db.list_custom_stages(requirement_id):
         sid = d.get("id")
         await db.delete_custom_stage(requirement_id, sid)

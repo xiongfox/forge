@@ -664,3 +664,111 @@ describe("阶段使用 / 移除的措辞与行为", () => {
     expect(push).toHaveBeenCalledWith("已使用「评审」", "ok");
   });
 });
+
+/**
+ * 契约台账参与模式：**不是所有阶段都需要契约台账**。
+ *
+ * 参与度在流程编排里按阶段配（不涉及 / 只读对齐 / 强制对齐），后端写入需求级覆盖记录。
+ * 前端只负责三件事：把当前档位显示清楚、可选、可恢复默认；全局关闭时明确说明不生效。
+ */
+function ledgerCfg(opts?: { enabled?: boolean }) {
+  const enabled = opts?.enabled ?? true;
+  return {
+    stages: [
+      {
+        id: "plan", order: 1, name: "规划", label: "规划", kind: "doc",
+        acceptance: [], input_doc_types: [], is_custom: false, enabled: true,
+        ledger_mode: "require", ledger_mode_declared: false,
+      },
+      {
+        id: "build", order: 2, name: "构建", label: "构建", kind: "doc",
+        acceptance: [], input_doc_types: ["plan"], is_custom: false, enabled: true,
+        ledger_mode: "consume", ledger_mode_declared: true,
+      },
+    ],
+    disabled: [], custom: [], catalog: [],
+    ledger: {
+      enabled, gate: true, source_stage: "plan",
+      modes: ["off", "consume", "require"],
+      labels: { off: "不涉及", consume: "只读对齐", require: "强制对齐" },
+    },
+  };
+}
+
+function openLedgerDialog(cfg: unknown) {
+  type Cfg = Awaited<ReturnType<typeof api.getPipelineConfig>>;
+  vi.spyOn(api, "getPipelineConfig").mockResolvedValue(cfg as Cfg);
+  const push = vi.fn();
+  render(
+    <PipelineCustomizeDialog
+      open onClose={vi.fn()} requirementId="r1" providers={[]}
+      onChanged={vi.fn()} push={push} currentUser={alice}
+    />,
+  );
+  return push;
+}
+
+describe("契约台账参与模式（流程编排里可配）", () => {
+  it("按阶段显示当前档位：来源阶段单独标注，强制 / 只读一眼可辨", async () => {
+    openLedgerDialog(ledgerCfg());
+    await waitFor(() => expect(screen.queryByText("加载流程配置…")).toBeNull());
+
+    const text = document.body.textContent || "";
+    expect(text).toContain("契约台账：来源阶段 · 强制对齐");
+    expect(text).toContain("契约台账：只读对齐");
+    // 顶部全局口径：说明台账已启用，且点得进每行的配置
+    expect(text).toContain("契约台账");
+  });
+
+  it("点行内入口 → 三档可选项；选「不涉及」即写后端", async () => {
+    const spy = vi.spyOn(api, "setStageLedgerMode").mockResolvedValue(
+      ledgerCfg() as Awaited<ReturnType<typeof api.setStageLedgerMode>>);
+    const push = openLedgerDialog(ledgerCfg());
+    await waitFor(() => expect(screen.queryByText("加载流程配置…")).toBeNull());
+
+    const buildRow = document.getElementById("pipeline-stage-build")!;
+    fireEvent.click(within(buildRow).getByTitle(/配置本阶段是否参与跨系统契约台账/));
+
+    expect(document.body.textContent).toContain("选择「构建」参与");
+    // 三档的说明都写清「关掉之后会发生什么」，而不只是三个词
+    expect(document.body.textContent).toContain("不注入契约、不做门禁");
+    expect(document.body.textContent).toContain("须先把台账收干净");
+    // 当前档位标出来（本需求已单独配过 → 可恢复默认）
+    expect(document.body.textContent).toContain("本需求已单独配置（当前：只读对齐）");
+
+    fireEvent.click(screen.getByText("不涉及").closest("button")!);
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("r1", "build", "off"));
+    expect(push).toHaveBeenCalledWith("「构建」契约台账：不涉及", "ok");
+  });
+
+  it("「恢复默认」只在配过覆盖时可用，并传 null 清除", async () => {
+    const spy = vi.spyOn(api, "setStageLedgerMode").mockResolvedValue(
+      ledgerCfg() as Awaited<ReturnType<typeof api.setStageLedgerMode>>);
+    openLedgerDialog(ledgerCfg());
+    await waitFor(() => expect(screen.queryByText("加载流程配置…")).toBeNull());
+
+    // plan 没有覆盖 → 恢复默认禁用
+    fireEvent.click(within(document.getElementById("pipeline-stage-plan")!)
+      .getByTitle(/配置本阶段是否参与跨系统契约台账/));
+    expect(screen.getByRole("button", { name: "跟随默认" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "收起" }));
+
+    // build 有覆盖 → 可恢复默认
+    fireEvent.click(within(document.getElementById("pipeline-stage-build")!)
+      .getByTitle(/配置本阶段是否参与跨系统契约台账/));
+    fireEvent.click(screen.getByRole("button", { name: "跟随默认" }));
+    await waitFor(() => expect(spy).toHaveBeenCalledWith("r1", "build", null));
+  });
+
+  it("全局关闭时显示「全局未启用」且不给配置入口（避免配了不生效）", async () => {
+    openLedgerDialog(ledgerCfg({ enabled: false }));
+    await waitFor(() => expect(screen.queryByText("加载流程配置…")).toBeNull());
+
+    expect(document.body.textContent).toContain("契约台账：全局未启用");
+    const chip = within(document.getElementById("pipeline-stage-build")!)
+      .getByText("契约台账：全局未启用").closest("button")!;
+    expect(chip).toBeDisabled();
+    fireEvent.click(chip);
+    expect(document.body.textContent).not.toContain("选择「构建」参与");
+  });
+});

@@ -15,6 +15,7 @@
 //  - 断线续订统一在 connectStageRun 的单循环里做，退避 + 「无新事件」上限防止空转轮询。
 
 import type { ForgeRequestInit } from "./requestTimeout";
+import type { RequirementLockDetail } from "./api";
 
 export interface PendingItem {
   stage: string;
@@ -44,6 +45,11 @@ export interface RunHandlers {
   onReviewCollectFailed?: (msg: string) => void;
   // review 阶段：评审范围（4 要素）尚未确认 → 提示用户先确认范围
   onReviewScopeUnconfirmed?: (msg: string) => void;
+  // 代码可信门禁：绑定分支与本地检出不一致 / 分支不存在 / HEAD 游离 → 未执行即拦截
+  onBindingUntrusted?: (msg: string, bindings: any[]) => void;
+  /** 需求被**别的执行**占着（跨节点 / 跨用户互斥）：本机没有可订阅的会话，
+   *  必须停手并展示占用条，**不能**当作「本机已在跑」去订阅（那是另一回事）。 */
+  onLocked?: (detail: RequirementLockDetail) => void;
 }
 
 export interface ConnectStageRunOptions {
@@ -84,7 +90,20 @@ function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
   // 跨系统交互契约台账门禁：items 的 stage 为 interaction_ledger（虚拟阶段，无阶段卡片），
   // 由上层识别后打开台账弹窗逐条确认。
   if (ev.type === "interaction_ledger_blocked") {
-    handlers.onBlocked?.(ev.items || []);
+    const items = ev.items || [];
+    // 未定稿（provisional）时没有「可勾选的条目」——pending 的是「某系统还没调研完」。
+    // 直接 onBlocked([]) 会弹一个空清单（看起来像界面坏了），这里用 message 合成一条
+    // 纯提示项，把动作指向「去跑那几个系统的 research」。
+    handlers.onBlocked?.(items.length ? items : [{
+      text: String(ev.message || "跨系统交互契约尚未定稿：请先完成各系统的研究并确认"),
+      suggestion: "跑完未调研系统（" +
+        (ev.pending_systems || []).map((s: any) => s.name || s.id).join("、") +
+        "）的 research 并确认，台账会自动定稿后放行本阶段",
+      impact: "定稿前台账里只有单侧依据，下游按它设计等于认可一份对端从未看过的契约",
+      needs_input: false,
+      stage: "interaction_ledger",
+      stageName: "跨系统交互契约（待定稿）",
+    } as any]);
     return true;
   }
   if (ev.type === "own_pending_blocked") {
@@ -106,6 +125,10 @@ function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
   }
   if (ev.type === "review_scope_unconfirmed") {
     handlers.onReviewScopeUnconfirmed?.(String(ev.message || "评审范围待确认"));
+    return true;
+  }
+  if (ev.type === "binding_untrusted") {
+    handlers.onBindingUntrusted?.(String(ev.message || "代码分支与绑定不一致"), ev.bindings || []);
     return true;
   }
   if (ev.error) {
@@ -225,8 +248,23 @@ async function probeRunning(opts: ConnectStageRunOptions): Promise<boolean> {
   }
 }
 
-/** 可中断退避：返回 false 表示等待期间被取消。 */
-function interruptibleDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+/** 读取错误响应体里的结构化 detail（尽力而为：读不出/不是 JSON 都返回 null）。
+ *
+ * 只用于**需要按 code 分流**的响应（目前是 409）。其它错误路径不看 body，
+ * 免得为了一个状态码把整段响应体读进内存。 */
+async function readErrorDetail(res: Response): Promise<RequirementLockDetail | null> {
+  try {
+    const body = await res.json();
+    const d = body && typeof body === "object" ? (body.detail ?? body) : null;
+    if (typeof d === "string") return { message: d };
+    if (d && typeof d === "object") return d as RequirementLockDetail;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** 可中断退避：返回 false 表示等待期间被取消。 */function interruptibleDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve(false);
     const onAbort = () => {
@@ -267,8 +305,17 @@ export async function connectStageRun(opts: ConnectStageRunOptions): Promise<voi
       return;
     }
     if (!res.ok || !res.body) {
-      // 启动运行时若后端已在跑 → 改为订阅续看（同一需求同一阶段不可并发）
+      // 409 有两种语义，**处置完全不同**，不能一律当「已在跑」：
+      //   requirement_locked → 需求被别的执行占着（跨用户 / 跨节点），本机根本没有可订阅的
+      //     会话，去订阅只会 404 静默 → 表现为「点了运行什么也没发生」。必须如实上报占用。
+      //   stage_running      → 本机同一 (需求,阶段,系统) 已在跑 → 改走订阅续看。
+      // 旧后端把两种都编码成 409 纯字符串 detail，故无 code 时按 stage_running 兼容。
       if (res.status === 409 && !subscribeOnly) {
+        const detail = await readErrorDetail(res);
+        if (detail?.code === "requirement_locked") {
+          handlers.onLocked?.(detail);
+          return;
+        }
         subscribeOnly = true;
         // 不强制归零：调用方若已按 (阶段,系统) 缓存了续看进度（opts.cursor），
         // 从 0 重放缓冲会把已显示的正文再 append 一遍（正文翻倍）。

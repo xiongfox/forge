@@ -9,6 +9,8 @@ import yaml
 from pathlib import Path
 from typing import Dict, Any, List
 
+from .stage_context import StageContextMixin
+
 logger = logging.getLogger(__name__)
 
 # 阶段 id 常量（与 config/sdlc.yaml 的 stage_catalog[].id 对齐）
@@ -29,6 +31,48 @@ LEDGER_RESEARCH_FORMAT_KEY = "research_interaction_format"
 # 却缺必备章节时，确认被拦。服务端据此返回 blocked_by="research_sections" 与逐项 guidance。
 # 通用机制：任意阶段声明 required_sections 都会被校验，当前仅 research 实证启用。
 RESEARCH_SECTIONS_KEY = "research_sections"
+
+# 台账**未定稿**门禁（时序闸门）在 pending 清单里使用的键：还有绑定系统没完成来源阶段
+# （默认 research）确认时，台账只有单侧依据，不允许下游阶段确认。与 LEDGER_STAGE_ID 严格分开：
+#   - ledger_provisional：动作是「去把那几个系统调研完」，条目本身没问题；
+#   - interaction_ledger：动作是「去台账逐条确认」，调研已齐备。
+# 混成一个 key 会让用户在不可能判断对错的时刻被要求裁决单侧编造的契约。
+LEDGER_PROVISIONAL_KEY = "ledger_provisional"
+
+# Build 后契约回归核验门禁在 pending 清单里使用的键：确认会改码的阶段时，把台账条目的
+# 「确认时快照」与「当前代码事实」重算一遍，**承诺失效**（确认时核到、构建后核不到）即拦。
+# 与 LEDGER_STAGE_ID 的区别：
+#   - interaction_ledger：确认**下游阶段**前，台账条目本身还没闭环；
+#   - contract_regression：台账早已闭环，是**实现**把已闭环的承诺弄丢了。
+# 前者动作是「去台账确认」，后者动作是「把实现补回去 / 修订契约」，不能共用文案。
+CONTRACT_REGRESSION_KEY = "contract_regression"
+
+# Build 变更一致性门禁在 pending 清单里使用的键：确认会改码的阶段时，若执行器声称完成、
+# 但 git 工作区检测到**零变更**（checked=true 且 added/modified/deleted 全空），说明
+# 「声称已完成」与「磁盘真实状态」矛盾——最贵的一类假成功（执行器跑完却没产出任何代码改动）。
+# 这是确定性事实（git status --porcelain），**不可豁免**：零变更就是零变更，不存在
+# 「带责放行」的判断空间。与 contract_regression 的区别：
+#   - contract_regression：改了码，但把已闭环的契约弄丢了（内容问题）；
+#   - build_change：根本没改码，却声称完成（存在性问题）。
+# 前者动作「补实现/修订契约」，后者动作「重跑构建」，不能共用文案。
+BUILD_CHANGE_KEY = "build_change"
+
+# 跨系统契约台账的**阶段级参与模式**（流程编排里可改，需求级覆盖 > 阶段定义 > 默认）。
+#   off     不参与：不向提示词注入投影、不做台账门禁、不被契约修订标脏；
+#   consume 只读对齐：把已确认契约投影进本阶段提示词，但未闭环不拦运行 / 确认；
+#   require 强制对齐：投影 + 未闭环（含未定稿）拦截，确认这类阶段前必须先把台账收干净。
+# 不是所有阶段都该背契约：build / review / test 往往是「按已有契约执行 / 复核」，
+# 用 require 会把它们卡在台账面板上；反过来「自研阶段没有任何契约约束」也不对，
+# 因此默认 consume（与引入本字段之前的行为一致：注入但不拦）。
+LEDGER_MODE_OFF = "off"
+LEDGER_MODE_CONSUME = "consume"
+LEDGER_MODE_REQUIRE = "require"
+LEDGER_MODES = (LEDGER_MODE_OFF, LEDGER_MODE_CONSUME, LEDGER_MODE_REQUIRE)
+LEDGER_MODE_LABELS = {
+    LEDGER_MODE_OFF: "不涉及",
+    LEDGER_MODE_CONSUME: "只读对齐",
+    LEDGER_MODE_REQUIRE: "强制对齐",
+}
 
 # 验收反思闭环：确认门在 pending 清单里使用的键（reflection 门禁，与 RESEARCH_SECTIONS_KEY 并列）。
 # 后端把 {reflection_stale / reflection_unmet} 两种阻塞统一装进这一个键，由 server.py 的 409
@@ -180,173 +224,135 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
     }
 
 
-class StageConfigMixin:
-    """sdlc.yaml 配置加载与阶段元数据查询。"""
+class StageConfigMixin(StageContextMixin):
+    """sdlc.yaml 配置装载与阶段元数据查询（薄转发到 `ConfigService`）。
+
+    方法名 / 签名与拆分前完全一致，`self.get_stage(...)`、`self.ledger_mode(...)`
+    等 60+ 处调用点无需改动。新增能力请加在 `forge/config_service.py` 上并写独立
+    测试，这里只补一行转发（`test_architecture.py` 的 `THIN_FORWARDERS` 会拦）。
+    """
+
+    def _config_service(self):
+        """取配置服务（`_load_sdlc()` 时装配，此处只读）。"""
+        svc = getattr(self, "config", None)
+        if svc is not None:
+            return svc
+        return self._load_sdlc()
 
     def _load_sdlc(self):
-        res = resolve_sdlc_config(self.sdlc_config_path)
-        self.seed = res["seed"]
-        self.stages = res["stages"]
-        self.stage_order = res["stage_order"]
-        # 跨系统交互契约台账配置（sdlc.yaml → sdlc.policies.interaction_ledger）
-        self.ledger_config: Dict[str, Any] = res["ledger_config"]
-        # 验收反思的独立裁判配置（sdlc.yaml → sdlc.policies.reflection_reviewer，已与默认值合并）
-        self.reflection_reviewer_config: Dict[str, Any] = res["reflection_reviewer_config"]
+        """重新解析 sdlc.yaml 并重建配置服务。
 
+        兼容既有调用点：外部（API 层 / 测试）长期直接读 `orch.stages` /
+        `orch.stage_order`，故仍把服务里的**同一份对象**挂到实例上——
+        是引用而非拷贝，服务内部重算后这里同步可见。
+        """
+        # 延迟导入：本模块持有 ConfigService 需要的常量与 resolve_sdlc_config，
+        # 模块级互相导入会成环（见文件头注释）。
+        from .config_service import ConfigService
+
+        svc = ConfigService(
+            self.sdlc_config_path,
+            lambda: (self.ctx.cache.custom_stages or {}),
+        )
+        self.config = svc
+        return svc
+
+    # ---- 装载结果的读写代理：存储位置唯一（服务里那份），实例上不存副本 ----
+    # 外部（API 层 / 测试）长期直接读写 `orch.ledger_config` 一类字段；做成代理后
+    # 读写都落在 ConfigService 上，不会出现「实例上改了、服务里还是旧的」。
+    @property
+    def seed(self) -> Dict[str, Any]:
+        return self._config_service().seed
+
+    @seed.setter
+    def seed(self, value: Dict[str, Any]) -> None:
+        self._config_service().seed = value
+
+    @property
+    def stages(self) -> Dict[str, Dict[str, Any]]:
+        return self._config_service().stages
+
+    @stages.setter
+    def stages(self, value: Dict[str, Dict[str, Any]]) -> None:
+        self._config_service().stages = value
+
+    @property
+    def stage_order(self) -> List[Dict[str, Any]]:
+        return self._config_service().stage_order
+
+    @stage_order.setter
+    def stage_order(self, value: List[Dict[str, Any]]) -> None:
+        self._config_service().stage_order = value
+
+    @property
+    def ledger_config(self) -> Dict[str, Any]:
+        return self._config_service().ledger_config
+
+    @ledger_config.setter
+    def ledger_config(self, value: Dict[str, Any]) -> None:
+        self._config_service().ledger_config = value
+
+    @property
+    def reflection_reviewer_config(self) -> Dict[str, Any]:
+        return self._config_service().reflection_reviewer_config
+
+    @reflection_reviewer_config.setter
+    def reflection_reviewer_config(self, value: Dict[str, Any]) -> None:
+        self._config_service().reflection_reviewer_config = value
+
+    # ---- 阶段查询 ----
     def get_stage(self, stage_id: str) -> dict:
-        if stage_id in self.stages:
-            return self.stages[stage_id]
-        # 需求级自定义阶段：id 全局唯一，定义由 effective_pipeline / 启动预热
-        # 注册进实例缓存，故此处无需 requirement_id 即可命中（见 stage_pipeline.py）。
-        custom = (getattr(self, "_all_custom_stages", None) or {}).get(stage_id)
-        if custom:
-            return custom
-        raise KeyError(f"未知阶段: {stage_id}")
-
-    # ---- 验收反思：独立裁判配置（集中在此，避免反射模块直接摸 dict）----
-    def reflection_reviewer(self) -> Dict[str, Any]:
-        """验收反思裁判配置（sdlc.yaml → sdlc.policies.reflection_reviewer，已与默认值合并）。
-
-        返回字段：provider / model（空串=沿用阶段自身）、require_independent、strict_evidence。
-        """
-        cfg = getattr(self, "reflection_reviewer_config", None)
-        if not cfg:
-            return dict(_REFLECTION_REVIEWER_DEFAULT)
-        return dict(cfg)
-
-    def reflection_strict_evidence(self) -> bool:
-        """是否要求反思评审员给出「可定位依据」（默认开）。
-
-        开启后，`met=true` 必须能在产出里定位到具体章节 / 表格行 / 条目，否则判未满足。
-        这堵的是「作者自己写了『已完成』就被放行」的自评漏洞。
-        """
-        return bool(self.reflection_reviewer().get("strict_evidence", True))
-
-    # ---- 阶段级验收方案（执行器 / 供应商 / 模型，与执行方案解耦）----
-    def acceptance_llm(self, stage: dict) -> Dict[str, str]:
-        """某阶段在 sdlc.yaml 里声明的验收方案（`acceptance_llm`）。
-
-        归一化为与 `_ACCEPTANCE_LLM_DEFAULT` 同构的四字段字典；非法执行模式视为未声明
-        （回落外层），不抛错——阶段定义是数据，坏数据不应炸掉整条流水线。
-        """
-        raw = (stage or {}).get("acceptance_llm")
-        cfg = dict(_ACCEPTANCE_LLM_DEFAULT)
-        if not isinstance(raw, dict):
-            return cfg
-        mode = str(raw.get("execution_mode") or "").strip().lower()
-        cfg["execution_mode"] = mode if mode in ("self", "shell") else ""
-        cfg["shell_cli"] = str(raw.get("shell_cli") or "").strip()
-        cfg["provider"] = str(raw.get("provider") or "").strip()
-        cfg["model"] = str(raw.get("model") or "").strip()
-        return cfg
-
-    # ---- 跨系统交互契约台账：配置读取（集中在此，避免各模块各自读 dict）----
-    def ledger_enabled(self) -> bool:
-        return bool((getattr(self, "ledger_config", None) or {}).get("enabled"))
-
-    def ledger_gate_enabled(self) -> bool:
-        return bool((getattr(self, "ledger_config", None) or {}).get("gate", True))
+        return self._config_service().get_stage(stage_id)
 
     def _stage_or_empty(self, stage_id: str) -> Dict[str, Any]:
-        """同步取阶段定义：catalog 优先，其次实例级自定义阶段缓存；取不到返回 {}。
+        return self._config_service().stage_or_empty(stage_id)
 
-        策略读取函数历史上只查 self.stages，导致自定义阶段的所有阶段级策略恒为
-        默认值（台账门禁被静默绕过）。统一走 get_stage 即可同时覆盖两类阶段。
-        """
-        try:
-            return dict(self.get_stage(stage_id) or {})
-        except (KeyError, AttributeError):
-            return {}
+    # ---- 验收反思：独立裁判配置 ----
+    def reflection_reviewer(self) -> Dict[str, Any]:
+        return self._config_service().reflection_reviewer()
+
+    def reflection_strict_evidence(self) -> bool:
+        return self._config_service().reflection_strict_evidence()
+
+    # ---- 阶段级验收方案 ----
+    def acceptance_llm(self, stage: dict) -> Dict[str, str]:
+        return self._config_service().acceptance_llm(stage)
+
+    # ---- 跨系统交互契约台账：全局策略 ----
+    def ledger_enabled(self) -> bool:
+        return self._config_service().ledger_enabled()
+
+    def ledger_gate_enabled(self) -> bool:
+        return self._config_service().ledger_gate_enabled()
 
     def ledger_source_stage(self) -> str:
-        # 默认取默认工作流首阶段（resolve_sdlc_config 已写入 ledger_config），
-        # 不再把 "research" 写死在代码里；显式配置优先。
-        cfg = getattr(self, "ledger_config", None) or {}
-        order = [s["id"] for s in (getattr(self, "stage_order", None) or [])]
-        fallback = order[0] if order else RESEARCH_STAGE_ID
-        return cfg.get("source_stage") or fallback
+        return self._config_service().ledger_source_stage()
 
     def ledger_consumer_stages(self) -> List[str]:
-        return list((getattr(self, "ledger_config", None) or {}).get("consumers") or [])
+        return self._config_service().ledger_consumer_stages()
 
     def ledger_min_systems(self) -> int:
-        return int((getattr(self, "ledger_config", None) or {}).get("min_systems", 2) or 0)
-
-    def ledger_require_confirmed(self, stage_id: str, stage: Dict[str, Any] = None) -> bool:
-        """该阶段是否受台账门禁约束（阶段级 `require_ledger_confirmed`）。
-
-        规格以**阶段开关**为主：显式声明 `require_ledger_confirmed: true` 才拦截；
-        未写该字段的阶段回落到全局 `consumers` 兼容白名单。
-
-        `stage` 可传「有效管道下的阶段定义」——自定义阶段不在 self.stages 里，
-        只读 catalog 会让台账门禁对其静默绕过。未传时经 get_stage() 命中实例级
-        自定义阶段缓存，保证同步调用点也能读到自定义定义。
-        """
-        st = stage if stage is not None else self._stage_or_empty(stage_id)
-        if "require_ledger_confirmed" in st:
-            return bool(st.get("require_ledger_confirmed"))
-        return stage_id in set(self.ledger_consumer_stages())
+        return self._config_service().ledger_min_systems()
 
     def ledger_stale_from_stage(self) -> str:
-        """契约修订传导的起始阶段：默认取默认工作流的次阶段（来源阶段的下一环）。"""
-        cfg = getattr(self, "ledger_config", None) or {}
-        order = [s["id"] for s in (getattr(self, "stage_order", None) or [])]
-        fallback = order[1] if len(order) > 1 else (order[0] if order else "plan")
-        return cfg.get("stale_from_stage") or fallback
+        return self._config_service().ledger_stale_from_stage()
 
     def ledger_require_research_table(self) -> bool:
-        """research 确认时是否强制校验「交互专章 + 指定表头」（默认 true）。
-
-        这是把「验收标准」变成可执行门禁的开关：多代码库需求若 research 产出里没有
-        `接口/事件 | 对端系统 | 契约要点` 表格（典型失真：`数据流 | 方向 | 影响`），
-        确认会被拦下。默认开启——否则验收条款只是纸面文字。单库 / 未启用台账时不生效。
-        紧急情况下可在 sdlc.yaml 置 false 关闭。
-        """
-        cfg = getattr(self, "ledger_config", None) or {}
-        return bool(cfg.get("require_research_table", True))
-
-    # ---- 验收反思闭环：reflection_policy（sdlc.yaml 每阶段可覆盖，缺省走全局默认）----
-    def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:
-        """某阶段的反思闭环策略：阶段级 `reflection_policy` 覆盖全局默认。
-
-        auto_fix: off | on_format | always —— 是否（及何时）自动发起「修复性重跑」；
-        max_auto_fix: 自动修复重跑次数上限；
-        gate_on_confirm: 确认门是否检查反思质量（unmet>0 时拦截 + 豁免逃生口）。
-
-        `stage` 传有效管道定义时优先读它；否则经 get_stage 覆盖自定义阶段缓存。
-        """
-        merged = dict(_REFLECTION_POLICY_DEFAULT)
-        st = stage if stage is not None else self._stage_or_empty(stage_id)
-        rp = st.get("reflection_policy") or {}
-        if isinstance(rp, dict):
-            for k in ("auto_fix", "max_auto_fix", "gate_on_confirm"):
-                if k in rp:
-                    merged[k] = rp[k]
-        # 归一化：auto_fix 不在白名单 → 回落 on_format；max_auto_fix 非正整数 → 1
-        if merged["auto_fix"] not in ("off", "on_format", "always"):
-            merged["auto_fix"] = "on_format"
-        try:
-            m = int(merged["max_auto_fix"])
-            merged["max_auto_fix"] = m if m > 0 else 1
-        except (TypeError, ValueError):
-            merged["max_auto_fix"] = 1
-        merged["gate_on_confirm"] = bool(merged["gate_on_confirm"])
-        return merged
+        return self._config_service().ledger_require_research_table()
 
     def ledger_require_direction(self) -> bool:
-        """契约是否必须写明「调用方 → 被调方」（默认 true）。
-
-        方向不能按「谁做的调研」推断：支付系统调研「订单系统调用我」时，产出方是支付系统，
-        但调用方是订单系统——用产出方当方向会让下游把调用方实现成服务端。
-        """
-        cfg = getattr(self, "ledger_config", None) or {}
-        return bool(cfg.get("require_direction", True))
+        return self._config_service().ledger_require_direction()
 
     def ledger_require_evidence(self) -> bool:
-        """契约是否必须带真实代码依据（路径 / 接口或 DTO 类名，默认 true）。
+        return self._config_service().ledger_require_evidence()
 
-        跨系统契约的字段必须能落到 DTO / 请求体定义或校验逻辑上；没有代码依据的条目
-        不允许确认，避免「凭需求文档推测的字段」被下游当既成事实施工。
-        """
-        cfg = getattr(self, "ledger_config", None) or {}
-        return bool(cfg.get("require_evidence", True))
+    # ---- 跨系统交互契约台账：阶段级模式 ----
+    def ledger_mode(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        return self._config_service().ledger_mode(stage_id, stage)
+
+    def ledger_require_confirmed(self, stage_id: str, stage: Dict[str, Any] = None) -> bool:
+        return self._config_service().ledger_require_confirmed(stage_id, stage)
+
+    # ---- 验收反思闭环 ----
+    def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:
+        return self._config_service().reflection_policy(stage_id, stage)

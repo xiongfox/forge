@@ -1,26 +1,20 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users } from "lucide-react";
+import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users, Loader2, LayoutDashboard } from "lucide-react";
 import { cn, fmtDate, fmtShortDate } from "../lib/utils";
 import { Input, Button, Modal } from "./ui";
 import type { RequirementSummary, User } from "../lib/api";
 import { loadOrder, saveOrder, clearOrder, applyOrder, moveId } from "../lib/reqOrder";
 import { deriveRequirementExec, type RequirementExec } from "../lib/stageState";
+import { bucketOf, summarizeRequirements } from "../lib/reqStats";
 
-type Filter = "all" | "todo" | "doing" | "done" | "pending";
+type Filter = "all" | "todo" | "doing" | "done";
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "全部" },
   { key: "todo", label: "未开始" },
   { key: "doing", label: "进行中" },
   { key: "done", label: "已完成" },
-  // 待处理 = 有待确认事项或需重跑阶段（跨系统聚合，来自 summary 的 pending_count / stale_count）
-  { key: "pending", label: "待处理" },
 ];
-
-/** 待处理：有待确认事项或需重跑阶段（后端 summary 聚合；老数据缺字段按 0 处理） */
-function isBlocked(s: RequirementSummary): boolean {
-  return (s.pending_count ?? 0) > 0 || (s.stale_count ?? 0) > 0;
-}
 
 // ── 执行状态：四态「彩色圆点 + 文字」统一口径（卡片 / 预览共用）──────────────
 // 未开始=灰、进行中=蓝(微动效)、已完成=绿、异常/驳回=红。
@@ -43,12 +37,14 @@ const EXEC_META: Record<Exec, { dot: string; text: string; chip: string }> = {
 type MenuEntry = { key: string; label: string; title: string; icon: ReactNode; danger?: boolean; onClick: () => void };
 
 export function Sidebar({
-  summaries, users, selectedId, onSelect, onNew, onEdit, onReset, onCustomizePipeline, onOpenCodebases, collapsed, onToggle,
-  aiReadyIds, codebaseNamesById,
+  summaries, users, selectedId, pendingId, onSelect, onNew, onEdit, onReset, onCustomizePipeline, onOpenCodebases, collapsed, onToggle,
+  aiReadyIds, codebaseNamesById, overlay = false, onBackToOverview,
 }: {
   summaries: RequirementSummary[];
   users?: User[];
   selectedId: string | null;
+  /** 正在切换到的需求 id：卡片立即显示加载态，避免"点了没反应又点一次" */
+  pendingId?: string | null;
   onSelect: (id: string) => void;
   onNew: () => void;
   onEdit?: (id: string) => void;
@@ -63,6 +59,10 @@ export function Sidebar({
   aiReadyIds?: ReadonlySet<string>;
   /** 各需求绑定的代码库名称（侧栏批量拉取）→ 卡片只显示「📦 N」，Hover 出列表 */
   codebaseNamesById?: Record<string, string[]>;
+  /** 窄屏抽屉模式：展开态改成浮层，不再占据 300px 布局宽度挤压主区 */
+  overlay?: boolean;
+  /** 回到工作台概览（首页看板）：只在选中需求时传入，未选中时不渲染入口 */
+  onBackToOverview?: () => void;
 }) {
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -100,13 +100,13 @@ export function Sidebar({
     const kw = q.trim().toLowerCase();
     return summaries.filter((s) => {
       if (kw && !s.name.toLowerCase().includes(kw)) return false;
-      // 「未开始」= 无任何阶段产出（既无确认也无草稿）；已执行草稿的需求归入「进行中」
-      const started = s.confirmed > 0 || s.in_progress;
-      if (filter === "todo") return !started;
-      if (filter === "doing") return started && s.confirmed < s.total;
-      // 已完成需排除「无生效阶段」的需求：total=0 时 0>=0 成立，会把空管道需求误判成完成
-      if (filter === "done") return s.total > 0 && s.confirmed >= s.total;
-      if (filter === "pending") return isBlocked(s);
+      // 筛选口径与首页概览 / 顶栏摘要同源（lib/reqStats.ts → deriveRequirementExec）：
+      // 异常（需重跑 / 已驳回）计入「进行中」——它们同样是未收口的需求，
+      // 卡片上也是红色异常点。原先这里另写一套 confirmed/total 条件，与别处分叉。
+      const b = bucketOf(s);
+      if (filter === "todo") return b === "todo";
+      if (filter === "doing") return b === "doing" || b === "error";
+      if (filter === "done") return b === "done";
       return true;
     });
   }, [summaries, q, filter]);
@@ -120,16 +120,9 @@ export function Sidebar({
     return m;
   }, [users]);
   const counts = useMemo(() => {
-    const c = { all: summaries.length, todo: 0, doing: 0, done: 0, pending: 0 };
-    for (const s of summaries) {
-      const started = s.confirmed > 0 || s.in_progress;
-      // total=0（无生效阶段）不计入已完成，与筛选口径保持一致
-      if (!started) c.todo++;
-      else if (s.total > 0 && s.confirmed >= s.total) c.done++;
-      else c.doing++;
-      if (isBlocked(s)) c.pending++;
-    }
-    return c;
+    // 与首页概览、顶栏摘要共用同一分桶（lib/reqStats.ts），三处数字必须一致
+    const b = summarizeRequirements(summaries);
+    return { all: b.total, todo: b.todo, doing: b.doing, done: b.done };
   }, [summaries]);
 
   // 放大预览目标：从 summaries 取，无需额外请求
@@ -152,7 +145,7 @@ export function Sidebar({
         </button>
         <span
           title={`共 ${summaries.length} 个需求`}
-          className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-muted-foreground"
+          className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-muted-foreground"
         >
           {summaries.length}
         </span>
@@ -169,7 +162,12 @@ export function Sidebar({
   }
 
   return (
-    <aside className="w-[300px] shrink-0 flex flex-col border-r border-border bg-card">
+    <aside className={cn(
+      "flex flex-col border-r border-border bg-card",
+      overlay
+        ? "fixed inset-y-0 left-0 z-50 w-[300px] max-w-[85vw] shadow-2xl animate-[fadeIn_.12s_ease]"
+        : "w-[300px] shrink-0",
+    )}>
       <div className="flex items-center justify-between px-3 py-3 border-b border-border">
         <h2 className="text-sm font-bold text-foreground">需求</h2>
         <div className="flex items-center gap-1">
@@ -181,6 +179,13 @@ export function Sidebar({
             >
               重置排序
             </button>
+          )}
+          {/* 回到工作台概览：选中需求后，首页看板需要一个明确可达的入口 */}
+          {onBackToOverview && (
+            <Button size="icon" variant="ghost" onClick={onBackToOverview}
+              title="返回工作台概览" aria-label="返回工作台概览">
+              <LayoutDashboard className="h-4 w-4" />
+            </Button>
           )}
           <Button size="icon" variant="ghost" className="text-brand" onClick={onNew} title="新建需求">
             <Plus className="h-4.5 w-4.5" />
@@ -204,7 +209,8 @@ export function Sidebar({
             className="pl-8 h-8 text-[13px]"
           />
         </div>
-        <div className="flex gap-1.5 overflow-x-auto thin-scroll [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pb-0.5 -mx-0.5 px-0.5">
+        {/* 滚动条用非 layer 的 .scrollbar-none 隐藏：utilities 层的任意属性赢不过全局滚动条规则 */}
+        <div className="flex gap-1.5 overflow-x-auto scrollbar-none pb-0.5 -mx-0.5 px-0.5">
           {FILTERS.map((f) => (
             <button
               key={f.key}
@@ -216,9 +222,10 @@ export function Sidebar({
                   : "bg-muted text-muted-foreground border-transparent hover:border-border"
               )}
             >
-              {f.label} {counts[f.key as keyof typeof counts] > 0 && (
-                <span className="ml-0.5 opacity-70">{counts[f.key as keyof typeof counts]}</span>
-              )}
+              {f.label} <span className={cn(
+                "ml-0.5",
+                counts[f.key as keyof typeof counts] > 0 ? "opacity-70" : "opacity-40"
+              )}>{counts[f.key as keyof typeof counts]}</span>
             </button>
           ))}
         </div>
@@ -248,7 +255,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => { setQ(""); setFilter("all"); setLimit(40); }}
-                  className="mt-2 text-[11.5px] font-semibold text-brand hover:underline"
+                  className="mt-2 text-[12px] font-semibold text-brand hover:underline"
                 >
                   清除筛选条件
                 </button>
@@ -259,6 +266,10 @@ export function Sidebar({
         <div className="space-y-1.5">
           {shown.map((s) => {
             const active = s.id === selectedId;
+            // 正在加载这条需求：卡片先亮起 + 标题旁转圈，让点击在下一帧就有回应。
+            // 与 active 分开判定：selectedId 在拿到代码库列表时（约 2ms）就切过去，而阶段总览
+            // 还要再等 100~300ms —— 那段"已选中但还没内容"的窗口正是用户以为没点中的时候。
+            const pending = s.id === pendingId;
             const exec = execOf(s);
             const em = EXEC_META[exec.key];
             // 管道定义摘要：后端 summary 一次返回，老数据缺字段时回落到 total
@@ -314,7 +325,7 @@ export function Sidebar({
                 }}
                 className={cn(
                   "group relative w-full rounded-xl border transition cursor-pointer",
-                  active
+                  active || pending
                     ? "bg-select border-brand/45 shadow-[0_2px_10px_-4px_rgba(59,130,246,.32)]"
                     : "bg-card border-transparent hover:border-border hover:bg-muted/60",
                   isDragSource && "opacity-60",
@@ -322,7 +333,7 @@ export function Sidebar({
                 )}
               >
                 {/* 选中态：左侧 4px 主色竖条（在圆角内收 8px，不顶到边框棱角） */}
-                {active && (
+                {(active || pending) && (
                   <span aria-hidden className="absolute left-0 top-2 bottom-2 z-20 w-1 rounded-r-full bg-brand" />
                 )}
                 {/* 键盘可达的「选中」按钮：铺底覆盖整卡，提供焦点环与屏幕阅读器标签；
@@ -341,11 +352,19 @@ export function Sidebar({
                       状态徽标下移到第二行，彻底消除重叠。 */}
                   <div className="flex items-start justify-between gap-1">
                     <div className="min-w-0 flex-1">
-                      <div
-                        className={cn("truncate text-[13px] leading-snug", active ? "font-bold text-brand-strong" : "font-semibold text-foreground")}
-                        title={s.name}
-                      >
-                        {s.name}
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {pending && (
+                          <Loader2
+                            className="h-3 w-3 shrink-0 animate-spin text-brand"
+                            aria-label="正在加载该需求的阶段进度"
+                          />
+                        )}
+                        <div
+                          className={cn("truncate text-[13px] leading-snug min-w-0", active ? "font-bold text-brand-strong" : "font-semibold text-foreground")}
+                          title={s.name}
+                        >
+                          {s.name}
+                        </div>
                       </div>
                     </div>
                     <div data-card-menu className="flex shrink-0 items-center gap-0.5 -mr-1 -mt-0.5">
@@ -404,19 +423,19 @@ export function Sidebar({
                   <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1">
                     <span
                       title={`阶段：${currentStageName} · 执行状态：${exec.label}（${s.confirmed}/${s.total}）`}
-                      className={cn("inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold", em.chip)}
+                      className={cn("inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] font-semibold", em.chip)}
                     >
                       <span className={cn("h-2 w-2 shrink-0 rounded-full", em.dot)} />
                       <span className={em.text}>{exec.label}</span>
                     </span>
-                    <span className="shrink-0 text-[10.5px] tabular-nums text-fg-3" title={fmtDate(s.created_at)}>
+                    <span className="shrink-0 text-[11px] tabular-nums text-fg-3" title={fmtDate(s.created_at)}>
                       {fmtShortDate(s.created_at)}
                     </span>
                     {aiReady && (
                       <span
                         title="已关联需求文档 / 引用或已有 AI 产出，可运行 AI 阶段生成"
                         aria-label="已关联 AI，可运行"
-                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-brand/20 bg-brand/[0.07] px-1 py-0.5 text-[9px] font-bold text-brand"
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-brand/20 bg-brand/[0.07] px-1 py-0.5 text-[11px] font-bold text-brand"
                       >
                         <Sparkles className="h-2.5 w-2.5" /> AI
                       </span>
@@ -429,13 +448,13 @@ export function Sidebar({
                           title={`关联代码库 ${cbNames.length} 个：\n${cbNames.map((n) => "· " + n).join("\n")}\n（点击进入详情管理）`}
                           aria-label={`关联代码库 ${cbNames.length} 个：${cbNames.join("、")}`}
                           onClick={(e) => { e.stopPropagation(); setPreviewId(s.id); }}
-                          className="inline-flex items-center gap-0.5 rounded border border-border bg-muted px-1 py-0.5 text-[9px] font-semibold text-fg-2 transition hover:border-brand/30 hover:text-brand"
+                          className="inline-flex items-center gap-0.5 rounded border border-border bg-muted px-1 py-0.5 text-[11px] font-semibold text-fg-2 transition hover:border-brand/30 hover:text-brand"
                         >
                           <Package className="h-2.5 w-2.5" /> {cbNames.length}
                         </button>
                         {/* Hover 名称列表：向上展开（bottom-full）避免盖住下方相邻卡片的数据；
                             pointer-events-none 不挡卡片点击，z-50 压过相邻卡片 */}
-                        <span className="pointer-events-none absolute left-0 bottom-full z-50 mb-1 hidden w-max max-w-[220px] rounded-lg border border-border bg-popover px-2 py-1.5 text-[10px] leading-relaxed text-foreground shadow-card group-hover/cb:block">
+                        <span className="pointer-events-none absolute left-0 bottom-full z-50 mb-1 hidden w-max max-w-[220px] rounded-lg border border-border bg-popover px-2 py-1.5 text-[11px] leading-relaxed text-foreground shadow-card group-hover/cb:block">
                           <span className="mb-0.5 block font-semibold text-fg-2">关联代码库 · {cbNames.length}</span>
                           {cbNames.map((n, i) => <span key={`${n}-${i}`} className="block truncate">· {n}</span>)}
                         </span>
@@ -445,7 +464,7 @@ export function Sidebar({
                     {collaboratorIds.length > 0 && (
                       <span
                         title={`协作者：${collaboratorNames.join("、")}`}
-                        className="inline-flex shrink-0 items-center gap-0.5 text-[9px] font-semibold text-fg-3"
+                        className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-fg-3"
                       >
                         <Users className="h-2.5 w-2.5" /> {collaboratorIds.length}
                       </span>
@@ -453,7 +472,7 @@ export function Sidebar({
                     {(s.pending_count ?? 0) > 0 && (
                       <span
                         title={`${s.pending_count} 项待确认事项未处理（未确认阶段）`}
-                        className="shrink-0 rounded bg-warn-soft px-1 py-0.5 text-[9px] font-semibold text-warn"
+                        className="shrink-0 rounded bg-warn-soft px-1 py-0.5 text-[11px] font-semibold text-warn"
                       >
                         待确认{s.pending_count}
                       </span>
@@ -501,73 +520,107 @@ export function Sidebar({
         )}
       </div>
 
-      {/* 需求卡片「放大查看」遮罩层：卡片关键信息 + 关联代码库管理（管理入口从卡片移到这里） */}
+      {/* 需求卡片「放大查看」遮罩层：把卡片级信息重排成可读的详情页。
+          设计口径：①副标题讲需求事实，不讲 UI 自己；②进度 / 管道两列分组，数值用 24px 建立层级；
+          ③阶段链改 chip，长流程不再挤成一串纯文本；④主操作固定 footer，长内容不必滚到底；
+          ⑤状态一律「色点 + 文字」，进度条补 ARIA，协作者独立成区且带姓名。 */}
       <Modal
         open={!!pv}
         onClose={() => setPreviewId(null)}
         title={pv ? pv.name : ""}
-        description="需求卡片放大预览"
-        width="max-w-2xl"
+        description={pv ? [
+          `已确认 ${pv.confirmed}/${pv.total}`,
+          fmtDate(pv.created_at) ? `${fmtDate(pv.created_at)} 创建` : "",
+        ].filter(Boolean).join(" · ") : ""}
+        width="max-w-3xl"
+        footer={pv && (
+          <Button size="sm" variant="primary" onClick={() => { setPreviewId(null); onSelect(pv.id); }}>
+            进入处理
+          </Button>
+        )}
       >
         {pv && (() => {
           const digest = pv.pipeline ?? { total: pv.total, custom_count: 0, disabled_count: 0, labels: [] as string[] };
-          const chain = digest.labels.length ? digest.labels.join(" → ") : "默认流程";
           const pct = pv.total > 0 ? Math.round((pv.confirmed / pv.total) * 100) : 0;
           const exec = execOf(pv);
           const em = EXEC_META[exec.key];
           const pvCbNames = codebaseNamesById?.[pv.id] ?? [];
           const pvAiReady = !!aiReadyIds?.has(pv.id);
           return (
-            <div className="space-y-5 animate-[zoomIn_.18s_ease]">
-              {/* 头部：状态 + 创建时间 + AI 小标 */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  {/* 状态只有一处口径：四态圆点 + 文字，不再与「已完成」标签并存自相矛盾 */}
-                  <span className={cn("inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold", em.chip)}>
-                    <span className={cn("h-2 w-2 rounded-full", em.dot)} />
-                    <span className={em.text}>{exec.label}</span>
+            <div className="space-y-4 animate-[zoomIn_.18s_ease]">
+              {/* 概览：状态 / AI 素材 / 卡点，同一行同一套 12px 胶囊语言 */}
+              <div className="flex flex-wrap items-center gap-2">
+                {/* 状态只有一处口径：四态圆点 + 文字，不再与「已完成」标签并存自相矛盾 */}
+                <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] font-semibold", em.chip)}>
+                  <span className={cn("h-2 w-2 rounded-full", em.dot)} />
+                  <span className={em.text}>{exec.label}</span>
+                </span>
+                {pvAiReady && (
+                  <span title="已关联需求文档 / 引用或已有 AI 产出，可运行 AI 阶段生成"
+                    className="inline-flex items-center gap-1 rounded-md border border-brand/20 bg-brand/[0.07] px-2 py-1 text-[11px] font-semibold text-brand">
+                    <Sparkles className="h-3 w-3" /> AI 可运行
                   </span>
-                  {pvAiReady && (
-                    <span title="已关联需求文档 / 引用或已有 AI 产出，可运行 AI 阶段生成"
-                      className="inline-flex items-center gap-0.5 rounded border border-brand/20 bg-brand/[0.07] px-1.5 py-0.5 text-[10px] font-bold text-brand">
-                      <Sparkles className="h-3 w-3" /> AI 可运行
-                    </span>
-                  )}
-                </div>
-                <span className="text-xs text-muted-foreground">{fmtDate(pv.created_at)} 创建</span>
+                )}
+                {(pv.stale_count ?? 0) > 0 && (
+                  <span className="rounded-md bg-bad-soft px-2 py-1 text-[11px] font-semibold text-bad" title="需重跑（上游 / 需求文档已变更）">
+                    重跑 {pv.stale_count}
+                  </span>
+                )}
+                {(pv.pending_count ?? 0) > 0 && (
+                  <span className="rounded-md bg-warn-soft px-2 py-1 text-[11px] font-semibold text-warn" title="有待确认事项未处理">
+                    待确认 {pv.pending_count}
+                  </span>
+                )}
               </div>
-              {/* 进度条（放大版） */}
-              <div>
-                <div className="flex items-center justify-between text-xs text-muted-foreground mb-1.5">
-                  <span>阶段确认进度</span>
-                  <span className="font-semibold text-foreground">{pv.confirmed}/{pv.total}（{pct}%）</span>
-                </div>
-                <div className="h-2.5 w-full rounded-full bg-muted overflow-hidden">
-                  <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${pct}%` }} />
-                </div>
+
+              {/* 主区两列：进度与管道各占一卡，窄屏自动退化为单列 */}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <section className="rounded-xl border border-border p-4">
+                  <h4 className="text-[12px] font-semibold text-fg-2">阶段确认进度</h4>
+                  <div className="mt-2 flex items-baseline gap-2">
+                    <span className="text-2xl font-semibold tabular-nums text-foreground">{pct}<span className="text-base">%</span></span>
+                    <span className="text-[12px] tabular-nums text-fg-2">{pv.confirmed}/{pv.total}（{pct}%）</span>
+                  </div>
+                  <div
+                    role="progressbar" aria-label="阶段确认进度"
+                    aria-valuenow={pv.confirmed} aria-valuemin={0} aria-valuemax={pv.total}
+                    className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-muted"
+                  >
+                    <div className="h-full rounded-full bg-brand transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                </section>
+
+                <section className="rounded-xl border border-brand/20 bg-brand/[0.04] p-4">
+                  <h4 className="text-[12px] font-semibold text-fg-2">流程管道</h4>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <span className="text-2xl font-semibold tabular-nums text-brand">{digest.total} 阶段</span>
+                    {digest.custom_count > 0 && (
+                      <span className="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] font-semibold text-brand">自定义{digest.custom_count}</span>
+                    )}
+                    {digest.disabled_count > 0 && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[11px] font-semibold text-fg-2">
+                        <EyeOff className="h-3 w-3" /> 停用{digest.disabled_count}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-1">
+                    {digest.labels.length ? digest.labels.map((label, i) => (
+                      <span key={`${label}-${i}`} className="inline-flex items-center gap-1">
+                        {i > 0 && <ChevronRight className="h-3 w-3 text-fg-3" />}
+                        <span className="rounded-md border border-border bg-card px-2 py-0.5 text-[11px] text-foreground/85">{label}</span>
+                      </span>
+                    )) : <span className="text-[12px] text-fg-3">默认流程</span>}
+                  </div>
+                </section>
               </div>
-              {/* 管道（放大版） */}
-              <div className="rounded-xl border border-border bg-brand/5 p-4">
-                <div className="flex flex-wrap items-center gap-2 mb-2.5">
-                  <span className="text-sm font-bold text-brand">{digest.total} 阶段</span>
-                  {digest.custom_count > 0 && (
-                    <span className="rounded bg-brand/15 px-1.5 py-0.5 text-[11px] font-semibold text-brand">自定义{digest.custom_count}</span>
-                  )}
-                  {digest.disabled_count > 0 && (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-muted px-1.5 py-0.5 text-[11px] font-semibold text-muted-foreground">
-                      <EyeOff className="h-3 w-3" /> 停用{digest.disabled_count}
-                    </span>
-                  )}
-                </div>
-                <p className="text-sm text-foreground/80 leading-relaxed">{chain}</p>
-              </div>
+
               {/* 关联代码库：详情里给出完整名称 + 管理入口（卡片只显示数量） */}
-              <div className="rounded-xl border border-border p-3">
-                <div className="flex items-center justify-between gap-2 mb-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
+              <section className="rounded-xl border border-border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-foreground">
                     <Package className="h-3.5 w-3.5 text-brand" /> 关联代码库
-                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-fg-2">{pvCbNames.length}</span>
-                  </span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-fg-2">{pvCbNames.length}</span>
+                  </h4>
                   {onOpenCodebases && (
                     <Button size="sm" variant="outline" title="打开该需求的「编辑需求」弹窗，在关联代码库区块中维护绑定"
                       onClick={() => { setPreviewId(null); onOpenCodebases(pv.id); }}>
@@ -576,54 +629,41 @@ export function Sidebar({
                   )}
                 </div>
                 {pvCbNames.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="mt-3 flex flex-wrap gap-1.5">
                     {pvCbNames.map((n, i) => (
                       <span key={`${n}-${i}`} className="rounded-md border border-border bg-muted/60 px-2 py-1 text-[11px] text-foreground/80">{n}</span>
                     ))}
                   </div>
                 ) : (
-                  <p className="text-[11px] text-fg-3">尚未绑定代码库。可在需求编辑中添加，供评审 / 构建阶段采集真实代码。</p>
+                  <p className="mt-3 text-[12px] leading-relaxed text-fg-3">尚未绑定代码库。可在需求编辑中添加，供评审 / 构建阶段采集真实代码。</p>
                 )}
-              </div>
-              {/* 卡点标记 + 协作者（放大版保留完整头像） */}
-              <div className="flex flex-wrap items-center gap-2">
-                {(pv.stale_count ?? 0) > 0 && (
-                  <span className="rounded bg-bad-soft px-2 py-1 text-[11px] font-semibold text-bad" title="需重跑（上游 / 需求文档已变更）">
-                    重跑 {pv.stale_count}
-                  </span>
-                )}
-                {(pv.pending_count ?? 0) > 0 && (
-                  <span className="rounded bg-warn-soft px-2 py-1 text-[11px] font-semibold text-warn" title="有待确认事项未处理">
-                    待确认 {pv.pending_count}
-                  </span>
-                )}
-                {pv.collaborators && pv.collaborators.length > 0 && (
-                  <div className="flex items-center gap-1.5">
+              </section>
+
+              {/* 协作者：独立成区，头像 + 可见姓名，不再与卡点标记混排 */}
+              {pv.collaborators && pv.collaborators.length > 0 && (
+                <section className="rounded-xl border border-border p-4">
+                  <h4 className="text-[12px] font-semibold text-foreground">
+                    协作者 <span className="font-normal text-fg-3">· {pv.collaborators.length} 人</span>
+                  </h4>
+                  <div className="mt-3 flex flex-wrap gap-2">
                     {pv.collaborators.slice(0, 6).map((cid) => {
                       const u = userMap.get(cid);
                       const name = u?.display_name || u?.username || cid || "?";
                       return (
-                        <span
-                          key={cid}
-                          title={name}
-                          className="h-7 w-7 rounded-full bg-brand/15 text-brand text-xs font-semibold flex items-center justify-center"
-                        >
-                          {name.slice(0, 1)}
+                        <span key={cid} className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 py-1 pl-1 pr-2.5 text-[11px] text-foreground">
+                          <span title={name} className="flex h-6 w-6 items-center justify-center rounded-full bg-brand/15 text-[11px] font-semibold text-brand">
+                            {name.slice(0, 1)}
+                          </span>
+                          {name}
                         </span>
                       );
                     })}
                     {pv.collaborators.length > 6 && (
-                      <span className="text-xs text-muted-foreground">+{pv.collaborators.length - 6}</span>
+                      <span className="self-center text-[11px] text-fg-3">+{pv.collaborators.length - 6}</span>
                     )}
                   </div>
-                )}
-              </div>
-              {/* 进入正式处理（与选中该卡片一致） */}
-              <div className="pt-1">
-                <Button size="sm" variant="primary" onClick={() => { setPreviewId(null); onSelect(pv.id); }}>
-                  进入处理
-                </Button>
-              </div>
+                </section>
+              )}
             </div>
           );
         })()}

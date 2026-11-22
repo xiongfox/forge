@@ -18,10 +18,11 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from conftest import REQ
-from test_pipeline_customization import make_orch
+from test_pipeline_customization import CATALOG_ORDER, compliance_def, make_orch
 
 import forge.api.deps as deps
 import forge.api.pipeline as pl
+import forge.api.stages as stage_api
 
 
 def admin_request() -> Request:
@@ -241,3 +242,86 @@ async def test_bulk_rejects_unknown_mode(wired):
     with pytest.raises(HTTPException) as e:
         await bulk("reverse")
     assert e.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# 编排健康度：工作台点开需求就要看见「配了却没生效」的依赖
+# ---------------------------------------------------------------------------
+async def health(orch, pdb):
+    eff = await orch.effective_pipeline(REQ)
+    return orch.pipeline_health(eff, overrides=await pdb.list_stage_overrides(REQ))
+
+
+async def test_health_ok_for_valid_pipeline(wired):
+    orch, pdb = wired
+    assert (await health(orch, pdb))["ok"] is True
+
+
+async def test_health_reports_empty_pipeline(wired):
+    orch, pdb = wired
+    for sid in CATALOG_ORDER:
+        await orch.forge_db.save_stage_override(REQ, sid, {"enabled": False})
+    h = await health(orch, pdb)
+    assert h["ok"] is False
+    assert h["issues"][0]["code"] == "empty_pipeline"
+    assert "可运行阶段" in h["issues"][0]["message"]
+
+
+async def test_health_reports_self_and_later_upstream_from_legacy_overrides(wired):
+    """写 API 会 400，但绕开口子落库的旧数据 / 直接改库必须仍被健康度点出来。"""
+    orch, pdb = wired
+    await orch.forge_db.save_stage_override(REQ, "plan", {"needs": ["plan", "build"]})
+    codes = {i["code"] for i in (await health(orch, pdb))["issues"]}
+    assert {"self_dependency", "upstream_not_before"} <= codes
+
+
+async def test_health_reports_upstream_disabled_after_declared(wired):
+    """上游先声明后停用：边被静默收敛，健康度要把这条失效连线点出来。"""
+    orch, pdb = wired
+    await set_needs(orch, "test", ["design", "review"])
+    await orch.forge_db.save_stage_override(REQ, "review", {"enabled": False})
+    issues = (await health(orch, pdb))["issues"]
+    stale = [i for i in issues if i["code"] == "unknown_upstream" and i["upstream"] == "review"]
+    assert stale and any(i["stage"] == "test" for i in stale)
+
+
+async def test_health_reports_cycle_in_effective_graph(wired):
+    orch, _ = wired
+    eff = {
+        "stages": {"a": {"input_doc_types": ["b"]}, "b": {"input_doc_types": ["a"]}},
+        "order": ["a", "b"], "custom": [],
+    }
+    h = orch.pipeline_health(eff, {})
+    assert h["ok"] is False
+    assert any(i["code"] == "cycle" for i in h["issues"])
+
+
+async def test_health_reports_invalid_custom_phase_dag(wired):
+    orch, pdb = wired
+    await pdb.save_custom_stage(REQ, compliance_def(
+        kind="multi_doc",
+        phases=[
+            {"role": "draft", "prompt": "起草"},
+            {"role": "check", "prompt": "复核", "needs": ["draft", "ghost"]},
+        ],
+    ))
+    h = await health(orch, pdb)
+    assert h["ok"] is False
+    assert any(i["code"] == "invalid_phases" and i["stage"] == "compliance"
+               for i in h["issues"])
+
+
+async def test_list_stages_exposes_pipeline_health(wired, monkeypatch):
+    orch, pdb = wired
+    monkeypatch.setattr(stage_api, "db", pdb)
+    monkeypatch.setattr(stage_api, "state", orch.state)
+    monkeypatch.setattr(stage_api, "orchestrator", orch)
+    data = await stage_api.list_stages(admin_request(), requirement_id=REQ)
+    assert data["pipeline_health"] == {"ok": True, "issues": []}
+
+    for sid in CATALOG_ORDER:
+        await orch.forge_db.save_stage_override(REQ, sid, {"enabled": False})
+    data = await stage_api.list_stages(admin_request(), requirement_id=REQ)
+    assert data["pipeline_health"]["ok"] is False
+    assert data["pipeline_health"]["issues"][0]["code"] == "empty_pipeline"
+    assert data["stages"] == []

@@ -63,7 +63,9 @@ def _section_status(content: str, sec: Dict[str, Any]) -> str:
         return "missing"
     match = sec.get("match")
     if not match:
-        return "ok" if not sec else "ok"
+        # 没声明 match 等于「不做标题约束」：不拦（此前写成
+        # `return "ok" if not sec else "ok"`，两个分支相同，是拆分时留下的废写法）
+        return "ok"
     try:
         mre = re.compile(match, re.IGNORECASE)
     except re.error:
@@ -117,7 +119,10 @@ def extract_section_block(content: str, match: str) -> Optional[str]:
     for i, ln in enumerate(lines):
         hm = _PENDING_SECTION_RE.match(ln)
         if hm and mre.search(hm.group(2)):
-            return lines[i] + ("\n" + _extract_section_block(lines, i, len(hm.group(1))) if _extract_section_block(lines, i, len(hm.group(1))) else "")
+            # 区块只抽一次：此前把 `_extract_section_block(...)` 在同一行里调了两遍
+            # （一遍判空、一遍拼接），既浪费又容易在改成有副作用的实现时出岔子。
+            body = _extract_section_block(lines, i, len(hm.group(1)))
+            return lines[i] + ("\n" + body if body else "")
     return None
 
 

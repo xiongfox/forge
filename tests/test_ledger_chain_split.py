@@ -49,7 +49,10 @@ def test_composite_direction_row_splits_into_hops():
     assert hop2.get("id", "") == ""
     # 外部三方 → 确定性伪节点（悬空），不是猜出来的绑定系统
     assert hop2["peer_id"].startswith("ext:")
-    assert hop1["peer_id"] == CB_ORDER
+    # 第 1 跳（POS 终端 → 订单系统）从订单系统视角看，本系统之外的一方是 POS 终端，
+    # 因此对端也应是外部伪节点——旧实现把 peer 写成「本系统自己」，影响文案会自指。
+    assert hop1["peer_id"].startswith("ext:")
+    assert hop1["callee_id"] == CB_ORDER
 
 
 def test_backward_chain_reversed():
@@ -180,8 +183,10 @@ async def test_ingest_splits_composite_chain_into_ledger():
     assert hop2["route"].startswith(hop1["route"] + ".")
     assert hop2["peer_id"].startswith("ext:")
     assert hop2["dangling"] is True
-    # 普通二元条目不受影响：干净（方向 + 证据齐全）→ 自动确认
-    assert deduct["status"] == "confirmed"
+    # 普通二元条目：只有订单系统一侧调研 → 只有订单侧代码依据，按新口径停在待确认
+    #（自动确认要求双方系统代码都能佐证，单侧自证不再算闭环）
+    assert deduct["status"] == "draft"
+    assert set(deduct["evidence_sides"].keys()) == {CB_ORDER}
     # 全部 ID 唯一
     ids = [e["id"] for e in entries]
     assert len(ids) == len(set(ids))
@@ -190,7 +195,10 @@ async def test_ingest_splits_composite_chain_into_ledger():
 async def test_reingest_repairs_mispaired_external_direct_call():
     """旧数据修复（真实 C-6 场景）：对端被兜底错配成支付系统、方向 id 残缺的存量条目，
     force 重入账时被解析修正认回**同一条**（pair 变化靠「来源系统 + iface 字面一致」兜底匹配），
-    对端 / 方向一并纠正为 ext 伪节点，不产生重复条目；方向补全 + 证据齐全 → 自动确认。"""
+    对端 / 方向一并纠正为 ext 伪节点，不产生重复条目。
+
+    状态为待确认：对端是外部三方（无绑定代码库），永远凑不齐「双方代码佐证」，
+    须由人工确认——这正是新口径要表达的「跨系统契约不承认单侧自证」。"""
     orch = make_orchestrator()
     research = """# 需求调研报告
 
@@ -229,4 +237,4 @@ async def test_reingest_repairs_mispaired_external_direct_call():
     assert fixed["caller_id"] == CB_ORDER
     assert fixed["peer"] == "冶商三方"
     assert fixed["pair"] == sorted([CB_ORDER, fixed["peer_id"]])
-    assert fixed["status"] == "confirmed"
+    assert fixed["status"] == "draft"

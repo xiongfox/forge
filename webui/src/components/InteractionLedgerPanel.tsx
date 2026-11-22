@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight, ClipboardCheck,
-  Eraser, Loader2, Pencil, RefreshCw, Scale, Trash2, TriangleAlert,
+  Eraser, EyeOff, Hourglass, Inbox, Loader2, Package, Pencil, RefreshCw, Scale, Trash2,
+  TriangleAlert, Waypoints,
 } from "lucide-react";
+import { cn } from "../lib/utils";
 import { Badge, Button } from "./ui";
 import { PendingItemCard } from "./PendingItemCard";
 import { SystemCombobox } from "./SystemCombobox";
 import { renderRich, cleanSysName } from "../lib/richText";
-import type { InteractionLedger, LedgerEntry, LedgerEntryStatus, StageInfo } from "../lib/api";
+import type {
+  InteractionLedger, LedgerCandidate, LedgerEntry, LedgerEntryStatus, LedgerVerdict, StageInfo,
+} from "../lib/api";
 
 // 跨系统交互契约台账面板（虚拟阶段 interaction_ledger）。
 //
@@ -29,6 +33,37 @@ const STATUS_META: Record<LedgerEntryStatus, { label: string; cls: string }> = {
   draft: { label: "待确认", cls: "bg-amber-100 text-amber-700 border-amber-200" },
   conflict: { label: "争议", cls: "bg-rose-100 text-rose-700 border-rose-200" },
   confirmed: { label: "已确认", cls: "bg-emerald-100 text-emerald-700 border-emerald-200" },
+};
+
+// 三态结论的样式：全表唯一的判据（后端 verdict.state）。
+const VERDICT_META: Record<LedgerVerdict["state"], { cls: string }> = {
+  confirmed: { cls: "bg-emerald-100 text-emerald-700 border-emerald-200" },
+  pending: { cls: "bg-amber-100 text-amber-700 border-amber-200" },
+  problem: { cls: "bg-rose-100 text-rose-700 border-rose-200" },
+};
+
+// 旧响应（缺 verdict 字段）的兜底结论：只用于兼容，不参与判定。
+function fallbackVerdict(e: LedgerEntry): LedgerVerdict {
+  const state = e.status === "confirmed" ? "confirmed" : e.status === "conflict" ? "problem" : "pending";
+  return {
+    state,
+    label: STATUS_META[e.status]?.label || "待确认",
+    reason: (e.missing && e.missing.length ? "待补齐：" + e.missing.join("、") : ""),
+    action: "",
+    iface: { kind: "", key: "", verified: null, note: "" },
+    sides: {},
+    caller: { id: e.caller_id || "", name: e.caller || "" },
+    callee: { id: e.callee_id || "", name: e.callee || "" },
+    dangling: !!e.dangling,
+    confirmed_by: "",
+  };
+}
+
+// 候选条目的「为什么还不算契约」：单侧依据 / 有库不可查 / 代码中查不到（疑似杜撰）。
+const CANDIDATE_META: Record<string, { label: string; cls: string }> = {
+  single: { label: "单侧依据", cls: "bg-amber-100 text-amber-700 border-amber-200" },
+  unreadable: { label: "有库不可查", cls: "bg-sky-100 text-sky-700 border-sky-200" },
+  absent: { label: "代码中查不到", cls: "bg-rose-100 text-rose-700 border-rose-200" },
 };
 
 // 冲突双方的原始描述（`details` 由后端按「系统名 → 描述」给出；`*` 表示人工裁决后的共同基线）
@@ -80,7 +115,8 @@ function dedupeIfaceInDetail(detail: string, iface: string): string {
 
 export function InteractionLedgerPanel({
   data, busy, onConfirm, onReingest, onRebuild, onClear, onDeleteEntry,
-  onConfirmEntry, onResolveEntry, onMergeEntry, onEditEntry, stages,
+  onConfirmEntry, onResolveEntry, onMergeEntry, onEditEntry, onRejudge, stages,
+  onPromoteCandidate, onDismissCandidate, onSetScope,
 }: {
   data: InteractionLedger;
   busy?: boolean;
@@ -90,6 +126,8 @@ export function InteractionLedgerPanel({
   onRebuild: () => void;
   /** 清空台账：只清空、不自动重新入账（弃用旧契约 / 想从零维护时用） */
   onClear: () => void;
+  /** 按「双方系统代码佐证」口径校准存量条目状态（先预览影响面，确认后落库） */
+  onRejudge?: () => void;
   /** 删除单条条目（已确认条目须二次确认：等于单方面废弃一条已对齐的契约） */
   onDeleteEntry: (entryId: string, wasConfirmed: boolean) => void;
   onConfirmEntry: (entryId: string) => void;
@@ -104,10 +142,29 @@ export function InteractionLedgerPanel({
   ) => Promise<boolean> | boolean;
   /** 各阶段生效验收标准（含需求级覆盖）；用于展示「多库阶段按哪些条款验收」 */
   stages?: StageInfo[];
+  /** 候选 → 正式契约（人工背书）；返回是否成功 */
+  onPromoteCandidate?: (candidateId: string) => Promise<boolean> | boolean;
+  /** 忽略一条候选（本就不是契约，重跑 research 会重新列出） */
+  onDismissCandidate?: (candidateId: string) => Promise<boolean> | boolean;
+  /** 人工改判「是否属于本需求范围」：链路判定只是提示，人可以改回来（auto = 交回链路） */
+  onSetScope?: (entryId: string, scope: "in" | "out" | "auto") => Promise<boolean> | boolean;
 }) {
   const [showConfirmed, setShowConfirmed] = useState(false);
-  // 多代码库验收标准区块默认展开：多库需求下用户一进面板就能看到「阶段确认要对照哪些条款」
-  const [showAcceptance, setShowAcceptance] = useState(true);
+  // 候选池默认收起：它是「这条为什么还不算契约」的解释入口，但默认铺开会把主表挤下去，
+  // 让首屏看起来像一堆「问题」。标题上带条数，需要的人点开即可。
+  const [showCandidates, setShowCandidates] = useState(false);
+  // 诊断（悬空 / 覆盖矩阵 / 疑似重复）：默认收起。这些是「调研是否漏了」的机器推测，
+  // 不是契约本身；和主表平铺在一起时，用户要在一屏里同时消化事实与推测。
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  // 「与需求无关」的条目：默认折叠。它们不是错，只是不属于本次需求——
+  // 平铺会把范围内的几条挤散，用户还得逐条判断哪条跟自己有关。
+  const [showOutOfScope, setShowOutOfScope] = useState(false);
+  // 契约要点常含「字段 / 方向 / 时机 / 幂等 / 补偿 / 证据」数百字，整段铺开会撑爆行高。
+  // 默认 3 行截断，按条目 id 记录展开态——只影响展示，不碰底层数据。
+  const [expandedDetails, setExpandedDetails] = useState<Set<string>>(new Set());
+  // 多代码库验收标准默认收起：条款是参考性长文本，一进面板就铺开会挤掉条目表首屏；
+  // 标题里已带条款数，需要逐条对照时点一下即可展开（与「已确认 N 条」同一折叠交互）。
+  const [showAcceptance, setShowAcceptance] = useState(false);
   // 契约补正 / 修订编辑器：entryId + 当前输入 + 模式（fix=补正缺方向/证据，revise=修订已完整契约）
   const [resolveFor, setResolveFor] = useState<string | null>(null);
   const [resolution, setResolution] = useState("");
@@ -130,6 +187,14 @@ export function InteractionLedgerPanel({
   // 合并接口：mergeFor = 当前被操作（将被删除）的重复条目 id；mergeTarget = 选中的主条目 id
   const [mergeFor, setMergeFor] = useState<string | null>(null);
   const [mergeTarget, setMergeTarget] = useState<string>("");
+  // 合并面板与编辑器同理：它渲染在表格之后（条目多时远在视口外），点开必须主动滚到它，
+  // 否则「点了没反应」——这正是用户报的「合并功能不可用」。
+  const mergeRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (mergeFor && mergeRef.current) {
+      mergeRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [mergeFor]);
   // 悬空条目：对端系统未绑定代码库——无法在 forge 内闭环，不投影进报告、不拦门禁，
   // 仍展示给人工，并在对应行给出提醒。
   const dangling = data.entries.filter((e) => e.dangling);
@@ -149,9 +214,30 @@ export function InteractionLedgerPanel({
     [stages],
   );
   const multiClauseCount = multiClauses.reduce((n, x) => n + x.items.length, 0);
+  // 旧口径遗留条目（状态=已确认，但既无双方代码佐证、也无人工背书）——由后端派生
+  // （rejudge_needed），前端只做计数与提示，不自己判断「谁算旧口径」。
+  const rejudgeNeeded = useMemo(
+    () => data.entries.filter((e) => e.rejudge_needed).length,
+    [data.entries],
+  );
+  // 三态计数：以后端 counts 为准（与门禁同一口径）；旧响应按 verdict 现算
+  const counts = useMemo(() => {
+    if (data.counts) return data.counts;
+    const out = { confirmed: 0, pending: 0, problem: 0 };
+    for (const e of data.entries) out[e.verdict?.state ?? fallbackVerdict(e).state] += 1;
+    return out;
+  }, [data.counts, data.entries]);
+  // 按需求范围分组：主表只放本次需求内的契约；无关的折叠等人工确认（可一键纳入）
+  const outOfScope = useMemo(() => data.entries.filter((e) => e.scope === "out"), [data.entries]);
+  const visibleEntries = useMemo(() => data.entries.filter((e) => e.scope !== "out"), [data.entries]);
+  // 需求链路（research 声明的业务流）：台账的骨架。相关性按「落在链路第几跳」判，
+  // 没有链路声明时才退回标题特征词（弱判据）。
+  const chains = useMemo(() => data.scope?.chains ?? [], [data.scope?.chains]);
+  // 诊断里的可看项（悬空 + 疑似重复）：只用来在按钮上提示「有没有值得一看的推测」
+  const diagCount = dangling.length + (data.suspects?.length ?? 0);
   if (!data.enabled) {
     return (
-      <p className="text-[12.5px] text-muted-foreground">
+      <p className="text-[13px] text-muted-foreground">
         未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）。
       </p>
     );
@@ -162,20 +248,48 @@ export function InteractionLedgerPanel({
       {/* 概览：条目 / 未闭环 / 归并轮次 / 门禁阶段 */}
       <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2">
         <ArrowLeftRight className="h-4 w-4 text-brand" />
-        <span className="text-[12.5px] font-semibold text-foreground">
+        <span className="text-[13px] font-semibold text-foreground">
           {data.total} 条跨系统契约
         </span>
         {data.total === 0 && data.cleared_at ? (
           <Badge className="bg-amber-100 text-amber-700 border-amber-200">已清空 · 待重建</Badge>
-        ) : data.pending_items.length > 0 ? (
-          <Badge className="bg-amber-100 text-amber-700 border-amber-200">
-            {data.pending_items.length} 项待处理
+        ) : data.total === 0 && (data.candidate_count ?? 0) > 0 ? (
+          <Badge className="bg-sky-100 text-sky-700 border-sky-200">
+            {data.candidate_count} 条候选 · 待转正
           </Badge>
+        ) : data.total === 0 ? (
+          <Badge className="bg-muted text-muted-foreground border-border">暂无契约</Badge>
         ) : (
-          <Badge className="bg-emerald-100 text-emerald-700 border-emerald-200">全部闭环</Badge>
+          <>
+            {/* 三态计数直接铺开：这比「全部闭环 / N 项待处理」更能说明台账现在到底卡在哪 */}
+            {counts.problem > 0 && (
+              <Badge className="bg-rose-100 text-rose-700 border-rose-200">
+                {counts.problem} 条有问题
+              </Badge>
+            )}
+            {counts.pending > 0 && (
+              <Badge className="bg-amber-100 text-amber-700 border-amber-200">
+                {counts.pending} 条待确认
+              </Badge>
+            )}
+            {counts.confirmed > 0 && (
+              <Badge className="bg-emerald-100 text-emerald-700 border-emerald-200">
+                {counts.confirmed} 条已确认
+              </Badge>
+            )}
+            {data.phase === "provisional" && (
+              <Badge
+                className="bg-muted text-muted-foreground border-border"
+                title="还有系统没完成 research 调研：这是门禁的时序原因，不是这几条契约不可信——条目结论仍按代码事实给出"
+              >
+                待定稿
+              </Badge>
+            )}
+          </>
         )}
-        <span className="text-[11.5px] text-muted-foreground">
-          第 {data.revision} 次归并{data.updated_at ? ` · ${data.updated_at.slice(0, 16).replace("T", " ")}` : ""}
+        <span className="text-[12px] text-muted-foreground">
+          {data.revision > 0 ? `第 ${data.revision} 次归并` : "尚未归并"}
+          {data.updated_at ? ` · ${data.updated_at.slice(0, 16).replace("T", " ")}` : ""}
         </span>
         <div className="ml-auto flex items-center gap-2">
           {data.consumers.length > 0 && (
@@ -183,6 +297,30 @@ export function InteractionLedgerPanel({
               门禁：{data.consumers.join(" / ")}
             </span>
           )}
+          {rejudgeNeeded > 0 && onRejudge && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onRejudge}
+              disabled={busy}
+              className="text-amber-700 border-amber-300 hover:bg-amber-50"
+              title="按「双方系统代码佐证」口径校准存量条目：先预览哪些已确认会回落待确认，确认后才落库（人工确认过的条目不会被推翻）"
+            >
+              <Scale className="h-3.5 w-3.5" />
+              校准 {rejudgeNeeded} 条旧口径确认
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setShowDiagnostics((v) => !v)}
+            aria-expanded={showDiagnostics}
+            className={cn("gap-1", showDiagnostics && "bg-muted/60")}
+            title="诊断（悬空条目 / 系统对覆盖 / 疑似重复）：机器的推测，不是契约本身，默认收起"
+          >
+            {showDiagnostics ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            诊断{diagCount > 0 ? `（${diagCount}）` : ""}
+          </Button>
           <Button size="sm" variant="outline" onClick={onReingest} disabled={busy}>
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
             重新归并
@@ -200,11 +338,13 @@ export function InteractionLedgerPanel({
             size="sm"
             variant="ghost"
             onClick={onClear}
-            disabled={busy || (data.total === 0 && !!data.cleared_at)}
+            disabled={busy || (data.total === 0 && (data.candidate_count ?? 0) === 0)}
             className="text-rose-600 hover:bg-rose-50 hover:text-rose-700"
             title={
-              data.total === 0 && data.cleared_at
-                ? "台账已是清空状态（清空不会自动回填，重跑 research 后点「重新归并」）"
+              data.total === 0 && (data.candidate_count ?? 0) === 0
+                ? (data.cleared_at
+                    ? "台账已是清空状态（清空不会自动回填，重跑 research 后点「重新归并」）"
+                    : "台账为空，没有可清空的契约")
                 : "清空台账（不自动重新入账）：旧文档归档，各系统自 plan 起标为待重跑，重建前门禁会拦住"
             }
           >
@@ -214,15 +354,124 @@ export function InteractionLedgerPanel({
         </div>
       </div>
 
+      {/* 需求链路 = 台账的骨架。
+          research 显式声明的业务流（`flow X = A → B → C`）就是本次需求的实现路径，
+          契约按「落在第几跳」归属——这才是相关性判据。用标题关键词判是错的：需求多是
+          新功能，实现路径在存量代码里压根不存在，标题词自然不会出现在「订单系统 →
+          支付系统 /api/pay/sync」这种契约里（真实案例 f50f55f4）。
+          没有链路声明（老文档）时才退回标题特征词，并在下方写明判据较弱。 */}
+      {(chains.length > 0 || data.scope?.terms?.basis === "title") && (
+        <div className="rounded-lg border border-border bg-card px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Waypoints className="h-3.5 w-3.5 text-brand" />
+            <span className="text-[12px] font-semibold text-foreground">需求链路</span>
+            {chains.length === 0 ? (
+              <span className="text-[11px] text-muted-foreground">
+                research 还没声明业务流（<code className="font-mono">flow X = A → B → C</code>），
+                暂按需求标题特征词判定
+                {data.scope?.terms?.core?.length
+                  ? `（${data.scope.terms.core.slice(0, 4).join("、")}…）`
+                  : "（标题没有可用特征词，不做折叠）"}
+                ——判据较弱，条目需人工复核
+              </span>
+            ) : (
+              chains.map((c) => (
+                <span
+                  key={c.name}
+                  className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded border border-brand/25 bg-brand/5 px-2 py-0.5"
+                  title={[
+                    `链路：${c.topo}`,
+                    (c.variants?.length ?? 0) > 1
+                      ? `各系统写法：\n${(c.variants || []).join("\n")}`
+                      : "",
+                    c.sources?.length ? `声明来源：${c.sources.join("、")}` : "",
+                  ].filter(Boolean).join("\n\n")}
+                >
+                  <span className="text-[12px] font-semibold text-brand">{c.name}</span>
+                  <span className="font-mono text-[11px] text-foreground">{c.topo}</span>
+                  {(c.variants?.length ?? 0) > 1 && (
+                    <span className="text-[11px] text-muted-foreground">
+                      {c.variants?.length} 种写法
+                    </span>
+                  )}
+                </span>
+              ))
+            )}
+            <span className="text-[11px] text-muted-foreground">
+              契约按「落在第几跳」归属；同一条边上的其它业务动作也算相关，确实无关的在下方人工折叠
+            </span>
+            {(data.scope?.locked ?? 0) > 0 && (
+              <Badge className="ml-auto border-border bg-muted text-muted-foreground">
+                {data.scope?.locked} 条人工改判
+              </Badge>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 代码核验的前提被破坏：绑定的分支和本地检出的不是同一条。
+          这是最危险的失真——不报错、没痕迹，结论看起来跟真的一样（真实案例：
+          绑 yas-master_yeshang、工作区停在 yas-master_jpy，两分支互差 10 / 29 个提交）。
+          横幅只陈述事实与两种修法，不替用户动仓库。 */}
+      {(data.binding_health?.length ?? 0) > 0 && (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[12px] text-amber-900">
+          <div className="flex items-start gap-1.5">
+            <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                接口核验读的不是绑定分支的代码，结论仅供参考
+              </div>
+              <ul className="space-y-0.5">
+                {(data.binding_health || []).map((b) => (
+                  <li key={b.id} className="font-mono text-[11px]">
+                    {b.name}：检出 <b>{b.local_branch || "游离 HEAD"}</b> ≠ 绑定{" "}
+                    <b>{b.bound_branch || "（未指定）"}</b>
+                    {b.state === "branch_missing" ? "（绑定分支不存在，分支名可能写错）" : ""}
+                  </li>
+                ))}
+              </ul>
+              <div className="text-amber-800">
+                修正：在对应仓库执行 <code className="font-mono">git checkout &lt;绑定分支&gt;</code>，
+                或把绑定的分支改成实际检出的那条。
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 未定稿（时序闸门）：还有绑定系统没跑完 research → 台账里只有单侧说法。
+          这不是「条目没确认」，而是「契约还不成立」：动作是去把那几家调研完，
+          而不是在这里逐条点确认（那些条目此刻无从判断真假）。
+          仅在**账面上真有契约**时提示：0 条（从未入账 / 重置需求后尚未重建）没有单侧说法
+          需要保护，给「待定稿 + 会被拦」只会让人以为需求被永久卡住。 */}
+      {data.phase === "provisional" && data.total > 0 && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2">
+          <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-800">
+            <Hourglass className="h-3.5 w-3.5" />
+            台账待定稿 · {(data.pending_systems || []).length} 个系统还没完成
+            {data.source_stage || "research"}调研
+          </div>
+          <p className="mt-1 text-[12px] leading-relaxed text-amber-800/90">
+            {(data.pending_systems || []).map((s) => s.name).join("、")}
+            {" "}的代码尚未核对，此刻台账里的契约只是对端系统的「单侧说法」——因此
+            <b> 不会自动闭环</b>，plan / design 的运行与确认也会被拦。
+            把这些系统的 {data.source_stage || "research"} 跑完并确认后，台账会自动定稿并做一次
+            全量对账（双侧合并 · 接口存在性核验 · 存量校准），届时再逐条确认才有依据。
+          </p>
+        </div>
+      )}
+
       {/* 多代码库验收标准：多库需求下，各阶段确认时须逐条对照的跨系统契约条款。
           来自 /api/stages 的生效验收标准（含需求级定制），只挑含「多个代码库 / 跨系统契约」的项。 */}
       {multiClauseCount > 0 && (
-        <div className="rounded-lg border border-border bg-card">
+        <div className="overflow-hidden rounded-lg border border-border bg-card">
           <button
             type="button"
             onClick={() => setShowAcceptance((v) => !v)}
-            className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-semibold text-foreground"
-            title="展开 / 收起多代码库验收标准"
+            aria-expanded={showAcceptance}
+            aria-controls="ledger-multi-acceptance"
+            className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-semibold text-foreground hover:bg-muted/40 transition-colors"
+            title={showAcceptance ? "收起多代码库验收标准" : "展开多代码库验收标准"}
           >
             <ClipboardCheck className="h-3.5 w-3.5 text-brand" />
             多代码库验收标准（{multiClauseCount} 条 · 阶段确认时逐条对照）
@@ -231,7 +480,7 @@ export function InteractionLedgerPanel({
               : <ChevronRight className="ml-auto h-3.5 w-3.5 text-muted-foreground" />}
           </button>
           {showAcceptance && (
-            <div className="space-y-2.5 border-t border-border px-3 py-2.5">
+            <div id="ledger-multi-acceptance" className="space-y-2.5 border-t border-border px-3 py-2.5">
               <p className="text-[11px] text-muted-foreground">
                 台账未闭环（仍有待确认 / 争议条目）时，plan / design 的运行与确认会被拦截；
                 条目确认后，各阶段按下列条款验收（research 产出契约表格，design / build 须与已确认条目一致，
@@ -239,10 +488,10 @@ export function InteractionLedgerPanel({
               </p>
               {multiClauses.map(({ id, name, items }) => (
                 <div key={id}>
-                  <div className="text-[11.5px] font-semibold text-muted-foreground">{name}</div>
+                  <div className="text-[12px] font-semibold text-muted-foreground">{name}</div>
                   <ul className="mt-1 space-y-1">
                     {items.map((it, i) => (
-                      <li key={i} className="flex gap-1.5 text-[11.5px] leading-relaxed text-foreground">
+                      <li key={i} className="flex gap-1.5 text-[12px] leading-relaxed text-foreground">
                         <span className="mt-[3px] h-1 w-1 shrink-0 rounded-full bg-brand/60" />
                         <span>{it}</span>
                       </li>
@@ -276,32 +525,116 @@ export function InteractionLedgerPanel({
             </p>
           </div>
         ) : (
-          <p className="text-[12.5px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             暂无跨系统交互条目。台账由各系统 <b>Research 确认</b> 后自动从其「跨代码库数据交互」章节
             归并而来；若各系统调研尚未确认，或需求只绑定了一个代码库，则台账为空。
           </p>
         )
       )}
 
-      {/* 悬空条目提醒：对端系统不在绑定列表，只作事实源展示，不进各系统报告 / 不拦门禁 */}
-      {dangling.length > 0 && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2.5 text-[12px] leading-relaxed text-amber-900">
-          <div className="flex items-center gap-1.5 font-semibold">
-            <TriangleAlert className="h-3.5 w-3.5" />
-            有 {dangling.length} 条契约的「对端系统」未绑定代码库
+      {/* 诊断（默认收起）：悬空 / 系统对覆盖 / 疑似重复——都是「调研是否漏了」的机器推测，
+          不是契约本身。与主表平铺会让首屏变成一堵警告墙，见 oneshot 的 2026-11-17 评估。 */}
+      {showDiagnostics && (
+        <>
+        {/* 悬空条目提醒：对端系统不在绑定列表，只作事实源展示，不进各系统报告 / 不拦门禁 */}
+        {dangling.length > 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2.5 text-[12px] leading-relaxed text-amber-900">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <TriangleAlert className="h-3.5 w-3.5" />
+              有 {dangling.length} 条契约的「对端系统」未绑定代码库
+            </div>
+            <p className="mt-1">
+              这些条目（{dangling.map((e) => e.id).join("、")}）的对端系统
+              「{dangling.map((e) => e.peer || "待标注").join("、")}」不在本需求绑定的代码库列表中，
+              因此<strong>不会投影进任何系统的报告</strong>、也<strong>不会拦截 plan / design 门禁</strong>
+              （否则需求会被一条永远无法确认的契约卡住）。若它确属跨系统契约，请先在需求中
+              <b>绑定对应代码库</b>，再点「重新归并」使其生效。
+            </p>
           </div>
-          <p className="mt-1">
-            这些条目（{dangling.map((e) => e.id).join("、")}）的对端系统
-            「{dangling.map((e) => e.peer || "待标注").join("、")}」不在本需求绑定的代码库列表中，
-            因此<strong>不会投影进任何系统的报告</strong>、也<strong>不会拦截 plan / design 门禁</strong>
-            （否则需求会被一条永远无法确认的契约卡住）。若它确属跨系统契约，请先在需求中
-            <b>绑定对应代码库</b>，再点「重新归并」使其生效。
-          </p>
-        </div>
+        )}
+
+        {/* 系统对覆盖：多库场景下「哪两个系统之间一条契约都没有」必须可见——
+            门禁只能拦「写错了」，拦不住「压根没写」，漏调研只能靠人看一眼。
+            零契约的对照样列出，明确说明不拦门禁（哪两个系统真没交互无法先验判定）。 */}
+        {!!data.coverage?.length && (
+          <div className="rounded-lg border border-border bg-card px-3 py-2">
+            <div className="text-[12px] font-semibold text-foreground">
+              系统对覆盖（{data.coverage.filter((r) => r.total > 0).length}/{data.coverage.length} 个方向有契约）
+            </div>
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {data.coverage.map((r) => (
+                <span
+                  key={`${r.caller_id}->${r.callee_id}`}
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 text-[11px]",
+                    r.total === 0
+                      ? "border-dashed border-border text-muted-foreground"
+                      : r.pending + r.conflict > 0
+                        ? "border-amber-200 bg-amber-50 text-amber-800"
+                        : "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  )}
+                  title={r.total === 0
+                    ? "该方向暂无任何契约：可能是真没有交互，也可能是本轮漏调研——请人工确认，不拦门禁"
+                    : `已确认 ${r.confirmed} / 待确认 ${r.pending} / 争议 ${r.conflict}`}
+                >
+                  {r.caller} → {r.callee}：
+                  {r.total === 0
+                    ? "无契约"
+                    : `${r.total} 条（✓${r.confirmed}${r.pending ? ` · 待${r.pending}` : ""}${r.conflict ? ` · 争${r.conflict}` : ""}）`}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 疑似同一交互被记成两条：两侧叫法天然不同（Kafka topic vs DTO 类名），三级归并认不出。
+            只提示、不自动合并——误并两条不同契约的代价远高于多一条待确认。 */}
+        {!!data.suspects?.length && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2.5 text-[12px] leading-relaxed text-amber-900">
+            <div className="flex items-center gap-1.5 font-semibold">
+              <TriangleAlert className="h-3.5 w-3.5" />
+              有 {data.suspects.length} 组条目疑似是同一条交互
+            </div>
+            {data.suspects.map((s) => (
+              <p key={`${s.a}-${s.b}`} className="mt-1">
+                <span className="font-mono">{s.a}</span>「{s.a_iface}」与{" "}
+                <span className="font-mono">{s.b}</span>「{s.b_iface}」——{s.reason}。
+                若确认是同一条，直接在这里选保留哪一条（保留方沿用其接口名，另一条删除）：
+                {/* 一键发起：预置 mergeFor / mergeTarget，滚到合并面板再点「确认合并」。
+                    不直接合并——误并两条不同契约的代价远高于多一次点击。 */}
+                <span className="ml-1 inline-flex flex-wrap items-center gap-1.5 align-middle">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || mergeFor !== null}
+                    className="h-6 rounded-md border-amber-300 bg-card px-1.5 text-[11px] text-amber-900 hover:bg-amber-100"
+                    onClick={() => { setMergeFor(s.b); setMergeTarget(s.a); }}
+                    title={`保留 ${s.a}，把 ${s.b} 并入它（${s.b} 删除、编号不复用；要点/依据/来源取并集）`}
+                    aria-label={`合并这两条·保留 ${s.a}`}
+                  >
+                    保留 {s.a}，并入 {s.b}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || mergeFor !== null}
+                    className="h-6 rounded-md border-amber-300 bg-card px-1.5 text-[11px] text-amber-900 hover:bg-amber-100"
+                    onClick={() => { setMergeFor(s.a); setMergeTarget(s.b); }}
+                    title={`保留 ${s.b}，把 ${s.a} 并入它（${s.a} 删除、编号不复用；要点/依据/来源取并集）`}
+                    aria-label={`合并这两条·保留 ${s.b}`}
+                  >
+                    保留 {s.b}，并入 {s.a}
+                  </Button>
+                </span>
+              </p>
+            ))}
+          </div>
+        )}
+        </>
       )}
 
       {/* 条目表：ID | 对端系统 | 接口/事件 | 契约要点 | 版本 | 状态 | 操作 */}
-      {data.total > 0 && (
+      {visibleEntries.length > 0 && (
         <div className="overflow-x-auto rounded-lg border border-border">
           <table className="w-full border-collapse text-[12px]">
             <thead>
@@ -316,15 +649,22 @@ export function InteractionLedgerPanel({
                 <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">接口/事件</th>
                 <th className="px-2.5 py-1.5 font-semibold">契约要点</th>
                 <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">版本</th>
-                <th className="px-2.5 py-1.5 font-semibold whitespace-nowrap">状态</th>
+                <th
+                  className="px-2.5 py-1.5 font-semibold whitespace-nowrap"
+                  title="后端算出的唯一结论：已确认 / 待确认 / 有问题，各带一句原因。准入、置信度、缺口、悬空等判据仍在（诊断与投影要用），但不再并排渲染"
+                >
+                  结论
+                </th>
                 <th className="sticky right-0 z-10 border-l border-border bg-card px-2.5 py-1.5 font-semibold whitespace-nowrap">
                   操作
                 </th>
               </tr>
             </thead>
             <tbody>
-              {data.entries.map((e: LedgerEntry) => {
-                const meta = STATUS_META[e.status] || STATUS_META.draft;
+              {visibleEntries.map((e: LedgerEntry) => {
+                // 结论由后端统一给出（三态 + 原因 + 动作）；旧响应走兜底
+                const verdict = e.verdict ?? fallbackVerdict(e);
+                const vmeta = VERDICT_META[verdict.state];
                 // 清洗 markdown 噪声（**加粗** / 反引号）后再判定方向，避免「** →」这类脏文本
                 const caller = cleanSysName(e.caller);
                 const callee = cleanSysName(e.callee);
@@ -334,9 +674,13 @@ export function InteractionLedgerPanel({
                 // 展示口径与后端 _direction 一致：caller/callee 名字齐全即显示「调用方 → 被调方」，
                 // 名字缺失才退回「peer（方向待标注）」——否则旧数据（名字在、id 缺）会错显示 peer 列的残留值
                 const hasNames = !!(caller && callee);
+                // 展示去重后的契约正文：既用于 3 行截断后的展开判断，也避免重复计算
+                const detailText = dedupeIfaceInDetail(e.detail || "", e.iface);
                 const detailHasEvidence = (e.detail || "").includes("证据");
-                // 是否需要人工处理：争议 / 缺方向 / 缺证据 → 才出现按钮；否则视为已自动闭环
-                const needsAction = e.status === "conflict" || !hasDir || !detailHasEvidence;
+                // 「确认」按钮只在要素齐备时直接给；缺方向 / 缺证据 / 有硬错误时先走「修订」。
+                // 上一版把它写成「needs_action ? 补正 : 确认」，而 needs_action 恒等于「未确认」，
+                // 于是 draft 条目永远显示「补正」——主按钮从未可达。
+                const needsFix = verdict.state === "problem" || !hasDir || !detailHasEvidence;
                 return (
                   <tr key={e.id} className="border-t border-border align-top">
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
@@ -356,7 +700,7 @@ export function InteractionLedgerPanel({
                           <ArrowRight className="h-3 w-3 text-muted-foreground" />
                           <span className="inline-flex items-center gap-1 font-semibold text-foreground">
                             {callee}
-                            <span className="rounded bg-brand/10 px-1 py-0.5 text-[9px] font-medium leading-none text-brand">
+                            <span className="rounded bg-brand/10 px-1 py-0.5 text-[11px] font-medium leading-none text-brand">
                               对端·被调方
                             </span>
                           </span>
@@ -382,8 +726,8 @@ export function InteractionLedgerPanel({
                         <div
                           className={
                             e.status === "confirmed"
-                              ? "mt-1 inline-flex max-w-[180px] items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
-                              : "mt-1 inline-flex max-w-[180px] items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                              ? "mt-1 inline-flex max-w-[180px] items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground"
+                              : "mt-1 inline-flex max-w-[180px] items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium text-amber-800"
                           }
                           title={
                             e.status === "confirmed"
@@ -395,35 +739,103 @@ export function InteractionLedgerPanel({
                           对端未绑定{e.status === "confirmed" ? "（已确认）" : ""}
                         </div>
                       ) : null}
+                      {/* 链路归属：这条契约落在需求链路（research 声明的业务流）的第几跳。
+                          它是「相关性判据」的可视化——不是给机器看的元数据，而是让人一眼确认
+                          「这条确实在这次需求要打通的那条路上」。 */}
+                      {e.scope_chain?.name ? (
+                        <div
+                          className="mt-1 inline-flex max-w-[180px] items-center gap-1 rounded bg-brand/10 px-1.5 py-0.5 text-[11px] font-medium text-brand"
+                          title={[
+                            `链路：${e.scope_chain.name}`,
+                            e.scope_chain.nodes ? `路径：${e.scope_chain.nodes}` : "",
+                            e.scope_chain.hop ? `位置：第 ${e.scope_chain.hop} 跳` : "",
+                          ].filter(Boolean).join("\n")}
+                        >
+                          <Waypoints className="h-3 w-3" />
+                          {e.scope_chain.hop ? `链路 ${e.scope_chain.hop} 跳` : "在需求链路上"}
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-2.5 py-1.5 align-top">
-                      <div className="max-w-[200px] break-words font-mono text-[11.5px] text-foreground">
+                      <div className="max-w-[200px] break-words font-mono text-[12px] text-foreground">
                         {renderRich(e.iface)}
                       </div>
                     </td>
                     <td className="px-2.5 py-1.5 align-top">
-                      <div className="max-w-[340px] break-words text-foreground">
-                        {renderRich(dedupeIfaceInDetail(e.detail || "", e.iface))}
+                      <div className={cn(
+                        "max-w-[340px] break-words text-foreground",
+                        !expandedDetails.has(e.id) && "line-clamp-3"
+                      )}>
+                        {renderRich(detailText)}
                       </div>
+                      {detailText.length > 120 && (
+                        <button
+                          type="button"
+                          aria-expanded={expandedDetails.has(e.id)}
+                          onClick={() => setExpandedDetails((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(e.id)) next.delete(e.id); else next.add(e.id);
+                            return next;
+                          })}
+                          className="mt-1 text-[11px] text-brand hover:underline"
+                        >
+                          {expandedDetails.has(e.id) ? "收起" : `展开全文（${detailText.length} 字）`}
+                        </button>
+                      )}
                       {(e.evidence && e.evidence.length > 0 && !detailHasEvidence) ? (
-                        <div className="mt-1 max-w-[340px] break-all text-[10.5px] text-muted-foreground">
+                        <div className="mt-1 max-w-[340px] break-all text-[11px] text-muted-foreground">
                           代码依据：{e.evidence.join("、")}
                         </div>
                       ) : (!e.evidence || e.evidence.length === 0) ? (
-                        <div className="mt-1 text-[10.5px] text-amber-600">
+                        <div className="mt-1 text-[11px] text-amber-600">
                           ⚠ 缺代码依据：须从对端 DTO / 请求体定义或校验逻辑补出处后方可确认
                         </div>
                       ) : null}
+                      {/* 还差什么才能自动闭环（后端算好下发）：不在正文写「未验证」，
+                          不确定的语义一律落在这里，已确认条目因此不会自相矛盾 */}
+                      {e.missing && e.missing.length > 0 && (
+                        <div className="mt-1 max-w-[340px] text-[11px] text-muted-foreground">
+                          待补齐：{e.missing.join("、")}
+                        </div>
+                      )}
                     </td>
                     <td className="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">v{e.version}</td>
-                    <td className="px-2.5 py-1.5 whitespace-nowrap">
-                      <span className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10.5px] font-semibold ${meta.cls}`}>
-                        {meta.label}
+                    <td className="px-2.5 py-1.5 align-top">
+                      {/* 结论：三态 + 一句原因。全表只有这一套判据。
+                          准入 / 置信度 / 缺口 / 悬空 / 待重判 这些字段仍随 API 下发（诊断与
+                          投影要用），但不再并排渲染成五组徽标——同一个事实用五种口径讲五遍，
+                          用户只会学会无视全部徽标。 */}
+                      <span className={cn(
+                        "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-semibold",
+                        vmeta.cls)}>
+                        {verdict.state === "confirmed" ? <CheckCircle2 className="h-3 w-3" />
+                          : verdict.state === "problem" ? <TriangleAlert className="h-3 w-3" /> : null}
+                        {verdict.label}
                       </span>
+                      {verdict.reason && (
+                        <div className="mt-1 max-w-[260px] break-words text-[11px] leading-relaxed text-muted-foreground">
+                          {verdict.reason}
+                        </div>
+                      )}
+                      {verdict.state !== "confirmed" && verdict.action && (
+                        <div className="mt-0.5 max-w-[260px] text-[11px] text-muted-foreground/80">
+                          → {verdict.action}
+                        </div>
+                      )}
+                      {/* 已确认但无人工背书：三态说不了「这条是谁背的书」，而它决定要不要
+                          跑一次校准（把机器自证的历史条目拉回「双侧代码佐证」口径） */}
+                      {e.rejudge_needed && (
+                        <div
+                          className="mt-0.5 text-[11px] text-amber-700"
+                          title="状态是已确认，但没有人工背书、也没有双侧代码佐证——点顶部「校准」按新口径重判"
+                        >
+                          旧口径自动确认·待校准
+                        </div>
+                      )}
                     </td>
                     <td className="sticky right-0 z-10 border-l border-border bg-card px-2.5 py-1.5 whitespace-nowrap">
                       <div className="flex items-center gap-1">
-                        {e.status === "confirmed" ? null : needsAction ? (
+                        {verdict.state === "confirmed" ? null : needsFix ? (
                           <Button
                             size="sm"
                             variant="primary"
@@ -434,13 +846,11 @@ export function InteractionLedgerPanel({
                               setDirCallee(cleanSysName(e.callee) || "");
                               setResolution(stripDirectionClause(e.detail || ""));
                               setIfaceInput(e.iface || "");
-                              setEditorMode(e.status === "conflict" ? "resolve" : "fix");
+                              setEditorMode(verdict.state === "problem" ? "resolve" : "fix");
                             }}
-                            title={e.status === "conflict"
-                              ? "双方描述不一致：填写统一后的契约（版本 +1，对端系统 plan 起标待重跑）"
-                              : "契约缺方向 / 证据：补齐后确认（版本 +1，对端系统 plan 起标待重跑）"}
+                            title={`${verdict.reason}——在这里补齐并确认（版本 +1，对端系统 plan 起标待重跑）`}
                           >
-                            {e.status === "conflict" ? "裁决" : "补正"}
+                            {verdict.state === "problem" ? "裁决" : "补正"}
                           </Button>
                         ) : (
                           <Button
@@ -488,13 +898,34 @@ export function InteractionLedgerPanel({
                         <Button
                           size="sm"
                           variant="ghost"
-                          disabled={busy || mergeFor !== null}
+                          disabled={busy || mergeFor !== null || data.entries.length < 2}
                           onClick={() => { setMergeFor(e.id); setMergeTarget(""); }}
-                          className="text-muted-foreground hover:bg-sky-50 hover:text-sky-600"
-                          title="合并接口：选中后将本条并入另一条「同一接口」的契约（保留目标条目的接口名，删除本条并合并要点/依据/来源）"
+                          className="gap-1 text-muted-foreground hover:bg-sky-50 hover:text-sky-600"
+                          title={
+                            data.entries.length < 2
+                              ? "合并接口：台账里只有这一条，没有可合并的对象"
+                              : "合并接口：把本条并入另一条「同一接口」的契约（保留目标条目的接口名，删除本条并合并要点/依据/来源）"
+                          }
+                          aria-label={`合并 ${e.id}`}
                         >
                           <ArrowLeftRight className="h-3.5 w-3.5" />
+                          合并
                         </Button>
+                        {/* 忽略 ≠ 删除：条目留在库里（可纳回），但立刻从台账文档 / 门禁 / 投影 /
+                            概览里消失——阶段文档是确认面，留着它会变成一条永远确认不掉的待确认项 */}
+                        {onSetScope && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={() => onSetScope(e.id, "out")}
+                            className="text-muted-foreground hover:bg-slate-100 hover:text-slate-700"
+                            title="忽略该契约：判定为与本次需求无关——从台账文档、门禁、投影与概览中移除（不删除，可在「不在需求链路上」纳回）"
+                            aria-label={`忽略 ${e.id}`}
+                          >
+                            <EyeOff className="h-3.5 w-3.5" />
+                          </Button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -502,6 +933,73 @@ export function InteractionLedgerPanel({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {/* 不在需求链路上：research 按「跨代码库数据交互」章节如实交出整章，里面可能夹着
+          本次需求链路没经过的既有交互。默认折叠、不计入门禁与概览——但不是删除：
+          链路判定也有边界（同一条边上的其它业务动作、链路漏声明），人一键就能纳回来。 */}
+      {outOfScope.length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-dashed border-border bg-muted/20">
+          <button
+            type="button"
+            onClick={() => setShowOutOfScope((v) => !v)}
+            aria-expanded={showOutOfScope}
+            className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-semibold text-foreground hover:bg-muted/40 transition-colors"
+            title={
+              chains.length > 0
+                ? `判据：需求链路（${chains.map((c) => `${c.name} = ${c.topo}`).join("；")}）——两端系统都不在链路上`
+                : `判据：需求标题特征词（${(data.scope?.terms?.core || []).slice(0, 4).join("、")}…）——无链路声明时的兜底`
+            }
+          >
+            <Inbox className="h-3.5 w-3.5 text-muted-foreground" />
+            不在需求链路上 · {outOfScope.length} 条（不计数 / 不投影 / 不拦门禁）
+            {showOutOfScope
+              ? <ChevronDown className="ml-auto h-3.5 w-3.5 text-muted-foreground" />
+              : <ChevronRight className="ml-auto h-3.5 w-3.5 text-muted-foreground" />}
+          </button>
+          {showOutOfScope && (
+            <div className="space-y-1 border-t border-border px-3 py-2">
+              {outOfScope.map((e) => (
+                <div key={e.id} className="flex items-start gap-2 rounded border border-border bg-card px-2 py-1.5">
+                  <span className="mt-0.5 shrink-0 font-mono text-[11px] text-muted-foreground">{e.id}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12px] font-semibold text-foreground">{e.iface}</div>
+                    <div className="mt-0.5 text-[11px] text-muted-foreground">{e.scope_reason}</div>
+                  </div>
+                  {onSetScope && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      {e.scope_locked && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => onSetScope(e.id, "auto")}
+                          className="text-[11px] text-muted-foreground"
+                          title="撤掉人工结论，交回需求链路重新判定"
+                        >
+                          交回自动
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => onSetScope(e.id, "in")}
+                        className="text-[11px] text-brand hover:bg-brand/10"
+                        title="这条其实属于本次需求：纳入后照常计数、投影、拦门禁（人工结论不会被重新归并覆盖）"
+                      >
+                        纳入范围
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div className="pt-0.5 text-[11px] text-muted-foreground">
+                相关性按需求链路判断（research 声明的业务流），只是提示——链路没覆盖到某条交互时，在这里纳回来即可，且会被记住。
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -559,13 +1057,13 @@ export function InteractionLedgerPanel({
             {sides.length > 0 ? (
               <ul className="space-y-1">
                 {sides.map(([sys, text]) => (
-                  <li key={sys} className="text-[11.5px] text-foreground">
+                  <li key={sys} className="text-[12px] text-foreground">
                     <span className="font-semibold">{sys}</span>：{text}
                   </li>
                 ))}
               </ul>
             ) : (
-              <p className="text-[11.5px] text-muted-foreground">当前契约：{renderRich(dedupeIfaceInDetail(e.detail || "", e.iface))}</p>
+              <p className="text-[12px] text-muted-foreground">当前契约：{renderRich(dedupeIfaceInDetail(e.detail || "", e.iface))}</p>
             )}
 
             {/* 方向：既可从已绑定系统下拉选，也可手动输入列表外的外部系统名 */}
@@ -591,7 +1089,7 @@ export function InteractionLedgerPanel({
             {/* 接口/事件名称：可改写（如去掉「（待定）」标注、统一 URL 与方法名）；
                 方向已定但名称还带「待定」会误导下游阶段，故放开编辑 */}
             <label className="space-y-1">
-              <span className="text-[11.5px] font-semibold text-amber-900">接口/事件名称</span>
+              <span className="text-[12px] font-semibold text-amber-900">接口/事件名称</span>
               <input
                 value={ifaceInput}
                 onChange={(ev) => setIfaceInput(ev.target.value)}
@@ -602,22 +1100,22 @@ export function InteractionLedgerPanel({
 
             {(!hasEvC || dirMissing || legacyWaived) && (
               <div className="space-y-1 rounded-md border border-amber-300 bg-amber-100/70 p-2">
-                <div className="text-[11.5px] font-semibold text-amber-900">
+                <div className="text-[12px] font-semibold text-amber-900">
                   {isFix ? "待补齐项：" : "提交提示："}
                 </div>
                 {dirMissing && (
-                  <div className="text-[11.5px] text-amber-900">
+                  <div className="text-[12px] text-amber-900">
                     ⚠ 缺少调用方向：请在上方选择或手动输入「调用方」与「被调方」（Controller 侧为被调方、Feign 客户端侧为调用方；MQ producer 为调用方、consumer 为被调方；列表外的外部系统可直接输入名称）
                   </div>
                 )}
                 {!hasEvC && !legacyWaived && (
-                  <div className="text-[11.5px] text-amber-900">
+                  <div className="text-[12px] text-amber-900">
                     ⚠ 缺少代码依据：请在下方补充 <code className="rounded bg-amber-50 px-1">证据：&lt;相对路径&gt;:&lt;类名/方法&gt;</code>
                     （字段须取自对端 DTO / 请求体定义或校验逻辑）
                   </div>
                 )}
                 {legacyWaived && (
-                  <div className="text-[11.5px] text-amber-900">
+                  <div className="text-[12px] text-amber-900">
                     ℹ 此条为历史已确认契约、未附代码依据：<strong>仅补调用方向 / 改接口名可直接提交</strong>；
                     若要改写契约要点（字段 / 时机 / 幂等），请一并补上{" "}
                     <code className="rounded bg-amber-50 px-1">证据：&lt;相对路径&gt;:&lt;类名/方法&gt;</code>。
@@ -625,7 +1123,7 @@ export function InteractionLedgerPanel({
                 )}
               </div>
             )}
-            <p className="text-[11.5px] text-amber-900">
+            <p className="text-[12px] text-amber-900">
               以<strong>事实代码</strong>为准：仅改措辞可不重复粘贴证据（自动沿用原出处）。
               {isEdit
                 ? "保存后：版本 +1、对端系统自 plan 起待重跑，下游文档里该条目的旧投影与 [C-x] 引用会一并摘除；这是纯编辑，不会顺带确认。"
@@ -671,14 +1169,94 @@ export function InteractionLedgerPanel({
         );
       })()}
 
+      {/* 候选池：解析出来了、但证据不足以称为「契约」的线索。不投影、不拦门禁、不能被确认。
+          分开列出的意义：单侧说法如果直接当契约，就会以「待确认」身份卡住 plan/design，
+          逼用户在一个不具备判断力的时点裁决（实测 C-1/C-3 的杜撰端点就是这么产生的）。 */}
+      {!!(data.candidates?.length) && (
+        <div className="overflow-hidden rounded-lg border border-dashed border-border bg-muted/20">
+          <button
+            type="button"
+            onClick={() => setShowCandidates((v) => !v)}
+            aria-expanded={showCandidates}
+            title={showCandidates ? "收起候选池" : "展开候选池"}
+            className="flex w-full items-center gap-1.5 px-3 py-2 text-left text-[12px] font-semibold text-foreground hover:bg-muted/40 transition-colors"
+          >
+            <Inbox className="h-3.5 w-3.5 text-muted-foreground" />
+            候选池 · {data.candidates.length} 条（证据不足以称为契约，不计入门禁）
+            {showCandidates
+              ? <ChevronDown className="ml-auto h-3.5 w-3.5 text-muted-foreground" />
+              : <ChevronRight className="ml-auto h-3.5 w-3.5 text-muted-foreground" />}
+          </button>
+          {showCandidates && (
+            <div className="divide-y divide-border border-t border-border">
+              {data.candidates.map((c: LedgerCandidate) => (
+                <div key={c.id} className="space-y-1 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-muted-foreground">{c.id}</span>
+                    <Badge className={CANDIDATE_META[c.admission]?.cls
+                      || "bg-muted text-muted-foreground border-border"}>
+                      {c.admission_label || CANDIDATE_META[c.admission]?.label || "候选"}
+                    </Badge>
+                    <span className="text-[12px] text-foreground">{renderRich(c.iface)}</span>
+                    <span className="ml-auto flex items-center gap-1">
+                      {onPromoteCandidate && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy}
+                          onClick={() => onPromoteCandidate(c.id)}
+                          title="转正：人工背书后移入契约表（仍要正常确认才会放行下游）。适合「人已经看过对端文档 / 与对端确认过接口约定」的情形"
+                        >
+                          转正
+                        </Button>
+                      )}
+                      {onDismissCandidate && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => onDismissCandidate(c.id)}
+                          title="忽略这条候选（不写墓碑：它本就不是契约，重跑 research 若再出现会重新列出）"
+                        >
+                          忽略
+                        </Button>
+                      )}
+                    </span>
+                  </div>
+                  {c.admission_reason && (
+                    <p className="text-[12px] leading-relaxed text-muted-foreground">
+                      {c.admission_reason}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-muted-foreground">
+                    {cleanSysName(c.source) || "?"} → {cleanSysName(c.peer) || c.peer_id || "?"}
+                    {c.detail ? ` · ${c.detail.slice(0, 120)}${c.detail.length > 120 ? "…" : ""}` : ""}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* 合并接口：把一条「其实是同一个接口」的契约并入另一条（保留目标接口名，删除本条并合并要点/依据/来源）。
           用于兜底：REST 接口已统一按 path 标识，但个别 research 仍只给类名.方法名、与纯 path 条目无法自动归并时，人工点合并。 */}
       {mergeFor && (() => {
         const dup = data.entries.find((x) => x.id === mergeFor);
         if (!dup) return null;
         const targets = (data.entries || []).filter((x) => x.id !== mergeFor);
+        if (!targets.length) {
+          return (
+            <div ref={mergeRef} className="rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-[12px] text-amber-900">
+              台账里只有 <span className="font-mono">{dup.id}</span> 这一条，没有可合并的对象。
+              <Button size="sm" variant="ghost" className="ml-2 h-6 text-[11px]" onClick={() => { setMergeFor(null); setMergeTarget(""); }}>
+                关闭
+              </Button>
+            </div>
+          );
+        }
         return (
-          <div className="rounded-lg border border-sky-200 bg-sky-50/60 p-3 space-y-2">
+          <div ref={mergeRef} className="rounded-lg border border-sky-200 bg-sky-50/60 p-3 space-y-2">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-sky-800">
               <ArrowLeftRight className="h-3.5 w-3.5" />
               合并接口：将 <span className="font-mono">{dup.id}</span>（{renderRich(dup.iface)}）并入另一条
@@ -697,7 +1275,16 @@ export function InteractionLedgerPanel({
                 ))}
               </select>
             </div>
-            <p className="text-[11.5px] text-muted-foreground">
+            {mergeTarget && (() => {
+              const keep = targets.find((t) => t.id === mergeTarget);
+              return (
+                <p className="text-[12px] font-medium text-sky-900">
+                  结果：保留 <span className="font-mono">{mergeTarget}</span>
+                  {keep ? `「${keep.iface}」` : ""}，{dup.id} 删除。
+                </p>
+              );
+            })()}
+            <p className="text-[12px] text-muted-foreground">
               合并后：主条目保留其接口名，{dup.id} 的契约要点 / 代码依据 / 来源系统并入主条目，{dup.id} 删除（编号不复用）；
               若任一曾确认，主条目回落待重确认、全部系统自 plan 起标待重跑。
             </p>
@@ -780,17 +1367,17 @@ export function InteractionLedgerPanel({
                       <ArrowRight className="h-3 w-3 text-muted-foreground" />
                       <span className="inline-flex items-center gap-1 font-semibold">
                         {dC || "—"}
-                        <span className="rounded bg-brand/10 px-1 py-0.5 text-[9px] font-medium leading-none text-brand">
+                        <span className="rounded bg-brand/10 px-1 py-0.5 text-[11px] font-medium leading-none text-brand">
                           对端·被调方
                         </span>
                       </span>
                       {danglingC && (
-                        <span className="ml-1 rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">
+                        <span className="ml-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                           对端未绑定（外部系统）
                         </span>
                       )}
                     </div>
-                    <p className="text-[11.5px] leading-5 text-muted-foreground">
+                    <p className="text-[12px] leading-5 text-muted-foreground">
                       {renderRich(dedupeIfaceInDetail(e.detail || "", e.iface))}
                     </p>
                     <div className="flex items-center gap-2 pt-0.5">

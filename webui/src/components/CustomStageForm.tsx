@@ -11,7 +11,7 @@ import {
   type Executor, type SharedScope,
 } from "../lib/stageForm";
 import { cn } from "../lib/utils";
-import type { CustomStagePayload, ProviderInfo } from "../lib/api";
+import { api, type CustomStagePayload, type ProviderInfo, type RoleInfo } from "../lib/api";
 
 /**
  * 自定义阶段「新建 / 编辑」的**唯一**表单。
@@ -76,6 +76,10 @@ export interface CustomStageFormSeed {
   prompt?: string;
   acceptance?: string[];
   skills?: string[];
+  /** 关联的内置角色（编辑回填） */
+  roles?: string[];
+  /** 阶段人格覆盖（编辑回填） */
+  persona_override?: string;
   /** 存量 multi_doc 定义的子阶段数：> 0 时展示「保存后收敛为单文档」警示。 */
   legacyPhaseCount?: number;
   shared?: boolean | null;
@@ -94,6 +98,10 @@ interface FormState {
   /** 数组保存编辑中的空项（用户刚点「添加验收项」时界面上要留得住这一行） */
   acceptance: string[];
   skills: string[];
+  /** 关联的内置角色（可选，多选）；doc 阶段用选中角色的人格 */
+  roles: string[];
+  /** 阶段人格覆盖文本（doc 阶段有效；优先于关联角色人格） */
+  persona_override: string;
   scope: SharedScope;
 }
 
@@ -136,12 +144,15 @@ export function CustomStageForm({
       prompt: seed?.prompt || "",
       acceptance: parseAcceptance((seed?.acceptance || []).join("\n")),
       skills: [...(seed?.skills || [])],
+      roles: [...(seed?.roles || [])],
+      persona_override: seed?.persona_override || "",
       // 全局弹窗且未选中需求时，新建默认落到「私有」；编辑保留原 scope 不擅自改写
       scope: (!hasCurrentRequirement && mode === "create" && initialScope === "requirement")
         ? "private" : initialScope,
     };
   });
   const [localErr, setLocalErr] = useState("");
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const legacyPhases = seed?.legacyPhaseCount ?? 0;
   const bindTarget = requirementName || requirementId;
@@ -149,6 +160,8 @@ export function CustomStageForm({
   /** 表单在工具条正下方展开；从列表深处的「编辑」进来时也要一眼看见，而不是留在原位。 */
   useEffect(() => {
     cardRef.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+    // 拉内置角色清单供关联下拉用；失败不阻断表单（角色关联是可选增强）
+    api.getRoles().then((d) => setRoles(d.roles || [])).catch(() => setRoles([]));
   }, []);
 
   function set<K extends keyof FormState>(key: K, value: FormState[K]) {
@@ -182,6 +195,8 @@ export function CustomStageForm({
       prompt: form.prompt,
       acceptance: compactAcceptance(form.acceptance),
       skills: form.skills,
+      roles: form.roles,
+      persona_override: form.persona_override.trim() || undefined,
     } as CustomStagePayload, form.scope);
     setLocalErr("");
     onSubmit({ payload });
@@ -326,6 +341,57 @@ export function CustomStageForm({
           ariaLabel="搜索并添加关联技能"
           note="技能名有效性在需求定制 / 运行时校验"
         />
+      </section>
+
+      {/* 执行角色与人格（仅 doc 阶段）：关联内置角色以复用其人格；也可写专属人格覆盖 */}
+      <section className="space-y-2 rounded-lg border border-border p-3">
+        <div className="text-[11px] font-medium text-fg-2">执行角色与人格</div>
+        {form.executor === "claude_cli" ? (
+          <p className="text-[11px] leading-relaxed text-fg-3">
+            外部 CLI 执行器（Claude CLI）不使用角色人格，由阶段提示词 + 工作区配置驱动。
+          </p>
+        ) : (
+          <>
+            <Field label="关联内置角色" hint="可多选；取第一个选中角色的人格作为执行人设，人格由管理员在「角色管理」维护">
+              <div className="flex flex-wrap gap-1.5">
+                {roles.length === 0 && (
+                  <span className="text-[11px] text-fg-3">暂无内置角色（如需关联请联系管理员）</span>
+                )}
+                {roles.map((r) => {
+                  const checked = form.roles.includes(r.name);
+                  return (
+                    <button
+                      key={r.name}
+                      type="button"
+                      disabled={busy}
+                      title={r.label && r.label !== r.name ? `${r.label}（${r.name}）` : r.name}
+                      aria-pressed={checked}
+                      onClick={() => set("roles", checked
+                        ? form.roles.filter((x) => x !== r.name)
+                        : [...form.roles, r.name])}
+                      className={cn(
+                        "rounded-md border px-2 py-1 text-[11px] transition-colors",
+                        checked
+                          ? "border-brand bg-brand/10 text-brand"
+                          : "border-border bg-card text-fg-2 hover:border-brand",
+                      )}
+                    >
+                      {/* 中文名为主；title 保留英文 id 供对照 */}
+                      {r.label || r.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </Field>
+            <Field label="人格覆盖（可选）"
+              hint="填写后优先于关联角色的人格；留空则使用所选角色人格，都没选则用通用角色。仅本阶段生效。">
+              <textarea className={cn(EDITOR_BOX, "min-h-[72px]")}
+                value={form.persona_override} spellCheck={false}
+                placeholder="你是一位严谨的……（留空 = 沿用关联角色人格）"
+                onChange={(e) => set("persona_override", e.target.value)} />
+            </Field>
+          </>
+        )}
       </section>
 
       <Hint>

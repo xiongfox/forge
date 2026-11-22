@@ -32,6 +32,8 @@ node_modules/
 webui/dist/
 webui/dist2/
 *.tsbuildinfo
+# Vite 配置热重载的临时快照（随 vite.config.ts 改动自动生成）
+webui/vite.config.ts.timestamp-*
 
 # 研究运行产生的临时产物（8 字符随机目录 / 草稿 JSON）
 ????????/

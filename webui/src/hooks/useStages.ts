@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import { api, type StageInfo, type ReviewScope, type CodebaseBinding } from "../lib/api";
+import { api, type StageInfo, type ReviewScope, type CodebaseBinding, type PipelineHealth } from "../lib/api";
 import type { SystemStatus } from "../lib/stageView";
 
 /**
@@ -36,6 +36,8 @@ export interface StageViewState {
   stages: StageInfo[];
   content: Record<string, string | null>;
   codebaseStatuses: Record<string, SystemStatus>;
+  /** 流程编排健康度（与阶段总览同一响应）：非法编排时工作台顶部直接提示 */
+  pipelineHealth: PipelineHealth | null;
   reviewScope: ReviewScope | null;
   viewingStage: string | null;
   editingStage: boolean;
@@ -46,6 +48,7 @@ export interface StageViewState {
   setStages: React.Dispatch<React.SetStateAction<StageInfo[]>>;
   setContent: React.Dispatch<React.SetStateAction<Record<string, string | null>>>;
   setCodebaseStatuses: React.Dispatch<React.SetStateAction<Record<string, SystemStatus>>>;
+  setPipelineHealth: React.Dispatch<React.SetStateAction<PipelineHealth | null>>;
   setReviewScope: React.Dispatch<React.SetStateAction<ReviewScope | null>>;
   setViewingStage: (v: string | null) => void;
   setEditingStage: (v: boolean) => void;
@@ -70,6 +73,7 @@ export function useStages(deps: StageViewDeps): StageViewState {
   // 一并下发（服务端按 (需求, 阶段, 系统) 全量产出统计，不受当前聚焦系统影响），
   // 使胶囊配色反映每个系统自己的进度，而不是当前看板的进度。
   const [codebaseStatuses, setCodebaseStatuses] = useState<Record<string, SystemStatus>>({});
+  const [pipelineHealth, setPipelineHealth] = useState<PipelineHealth | null>(null);
   // 评审范围（review 阶段）：从需求绑定的代码库自动确定（整条分支 + 需求名称关键词）。
   const [reviewScope, setReviewScope] = useState<ReviewScope | null>(null);
   // 中间看板：一次只展示一个环节（viewingStage 为空时落到「当前环节」）
@@ -114,6 +118,7 @@ export function useStages(deps: StageViewDeps): StageViewState {
       setStages([]);
       setContent({});
       setCodebaseStatuses({});
+      setPipelineHealth(null);
       setReviewScope(null);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
@@ -127,15 +132,25 @@ export function useStages(deps: StageViewDeps): StageViewState {
   // 漏传会取到「无系统」视角，导致看板错显 / 胶囊进度错算。
   const refreshStages = useCallback(async (id: string, codebaseId?: string | null) => {
     const cb = codebaseId !== undefined ? codebaseId : currentCodebaseId;
-    const { stages: sts, codebaseStatuses: cbStatuses } = await api.listStages(id, cb);
+    const { stages: sts, codebaseStatuses: cbStatuses, pipelineHealth: health } = await api.listStages(id, cb);
     setStages(sts);
     setCodebaseStatuses(cbStatuses);
-    const outs = await Promise.all(
+    setPipelineHealth(health);
+    // 用 allSettled 而不是 all：任一阶段的正文请求失败（后端刚落库时偶发超时 / 该阶段
+    // 尚无产出）不得让整批 content 丢弃——否则「阶段跑完但文档区还是空的」，用户只能
+    // 手工刷新才能看到产出。失败的阶段只留空，不影响其余阶段展示。
+    const outs = await Promise.allSettled(
       sts.map((s) => api.getOutput(id, s.id, "draft", cb).then((o) => [s.id, o.content] as const))
     );
-    const map: Record<string, string | null> = {};
-    outs.forEach(([sid, c]) => { map[sid] = c; });
-    setContent(map);
+    // 以现有内容为基底、只覆盖成功项：失败阶段保留上一次的内容，避免「刷新反而把
+    // 已有文档刷成空白」——那比不刷新更糟。
+    setContent((prev) => {
+      const map: Record<string, string | null> = { ...prev };
+      for (const r of outs) {
+        if (r.status === "fulfilled") map[r.value[0]] = r.value[1];
+      }
+      return map;
+    });
     return sts;   // 返回最新总览：供调用方按需读取刷新后的阶段状态
   }, [currentCodebaseId]);
 
@@ -161,8 +176,8 @@ export function useStages(deps: StageViewDeps): StageViewState {
   }, [setViewingStage, setEditingStage, setEditingDirty]);
 
   return {
-    stages, content, codebaseStatuses, reviewScope, viewingStage, editingStage, editingDirty, loading, editingStateRef,
-    setStages, setContent, setCodebaseStatuses, setReviewScope, setViewingStage, setEditingStage, setEditingDirty, setLoading,
+    stages, content, codebaseStatuses, pipelineHealth, reviewScope, viewingStage, editingStage, editingDirty, loading, editingStateRef,
+    setStages, setContent, setCodebaseStatuses, setPipelineHealth, setReviewScope, setViewingStage, setEditingStage, setEditingDirty, setLoading,
     loadRequirement, refreshStages, gateGuide, handleSwitch,
   };
 }

@@ -1,0 +1,99 @@
+import { useEffect } from "react";
+import type { ExecutorModels } from "../../lib/api";
+import { PLAN_SELECT_CLASS } from "./modelPlanSelect";
+
+/**
+ * 执行器「内建模型」下拉（仅用于**未开启网关**的 native 执行器）。
+ *
+ * 数据源是 `GET /api/executors/{id}/models`——各 CLI 自己认识的模型 ID
+ * （codebuddy 的 `deepseek-v4-pro`、`custom-local:chat`），与 providers.yaml 里的
+ * LiteLLM 别名是两套命名空间。执行器默认走网关（仅显式 use_gateway:false 退出），
+ * 走网关时这里会被供应商/模型下拉取代，调用方据此分流，不要混用两种清单。
+ *
+ * 三种降级形态（都不该阻塞卡片渲染）：
+ *   - 清单未加载 → 禁用下拉 + 「加载中…」
+ *   - 该 CLI 没有模型参数（dsh headless）→ 只展示说明，不给假入口
+ *   - 探测失败 / 清单为空（trae 未登录）→ 仍可手填？不——给空下拉 + 提示原因，
+ *     因为乱填模型 ID 会让 CLI 启动即失败，不如留空用默认
+ */
+export function CliModelSelect({
+  cli, value, disabled, meta, onLoad, onRefresh, onChange, ariaLabel,
+}: {
+  cli: string;
+  value: string;
+  disabled?: boolean;
+  /** 该执行器的清单结果（未加载为 undefined） */
+  meta?: ExecutorModels;
+  /** 选中执行器时懒加载清单（内部按 id 去重，可安全重复调用） */
+  onLoad: (cli: string) => void;
+  /** 绕过后端缓存重新探测（换账号登录 / 改了自定义模型后） */
+  onRefresh?: (cli: string) => void;
+  onChange: (model: string) => void;
+  ariaLabel?: string;
+}) {
+  // 选中执行器即拉清单。onLoad 在 useProviders 里是 useCallback 稳定引用，
+  // 不会因为父组件重渲染而反复请求；后端还有 300s 缓存 + in-flight 合并兜底。
+  useEffect(() => {
+    if (cli) onLoad(cli);
+  }, [cli, onLoad]);
+
+  const loading = !meta;
+  const canSelect = !!meta?.supports_model_selection;
+  const models = meta?.models || [];
+  const current = value || "";
+  // 用户之前选的模型已不在清单里（换了账号 / 模型下线）：仍要显示出来，
+  // 否则下拉会静默跳回第一项，让人以为选择丢了。
+  const staleCurrent = current && !models.some((m) => m.id === current);
+
+  const hint = meta?.error || meta?.hint || "";
+  const title = [
+    hint,
+    meta?.source === "help" ? "清单来自该 CLI 的 --help（随登录态变化）" : "",
+    meta?.source === "cli" ? "清单来自该 CLI 的 models 命令" : "",
+    onRefresh ? "点击 ↻ 重新探测" : "",
+  ].filter(Boolean).join("；");
+
+  if (meta && !canSelect) {
+    return (
+      <span className="text-[11px] text-fg-3" title={title || undefined}>
+        · {hint || "该 CLI 不支持命令行指定模型"}
+      </span>
+    );
+  }
+
+  return (
+    <>
+      <span>/</span>
+      <select
+        value={current}
+        disabled={disabled || loading}
+        onChange={(e) => onChange(e.target.value)}
+        className={PLAN_SELECT_CLASS}
+        aria-label={ariaLabel || `${cli} 模型`}
+        title={title || "该 CLI 的内建模型（不经 LiteLLM 代理）"}
+      >
+        <option value="">{loading ? "加载中…" : "（CLI 默认模型）"}</option>
+        {staleCurrent && (
+          <option value={current}>{current}（已不在清单）</option>
+        )}
+        {models.map((m) => (
+          <option key={m.id} value={m.id}>
+            {m.label && m.label !== m.id ? `${m.label} · ${m.id}` : m.id}
+          </option>
+        ))}
+      </select>
+      {onRefresh && (
+        <button
+          type="button"
+          disabled={disabled || loading}
+          onClick={() => onRefresh(cli)}
+          className="rounded px-1 text-[11px] text-fg-3 hover:text-fg-1 disabled:opacity-40"
+          title="重新探测模型清单（换账号登录后使用）"
+          aria-label="刷新模型清单"
+        >
+          ↻
+        </button>
+      )}
+    </>
+  );
+}

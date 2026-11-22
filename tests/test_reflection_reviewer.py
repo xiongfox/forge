@@ -194,3 +194,60 @@ def test_sdlc_config_exposes_reviewer_section():
         assert k in cfg
     # 仓库默认配置留空 → 不影响既有行为
     assert cfg["provider"] == "" and cfg["model"] == ""
+
+
+# ---------------------------------------------------------------------------
+# 截断 / 复读容错：模型输出不闭合时不能整份丢弃
+# ---------------------------------------------------------------------------
+def _mirror():
+    from conftest import make_orchestrator
+    return make_orchestrator()
+
+
+def test_truncated_reflection_is_salvaged_not_dropped():
+    """模型复读到 max_tokens 截断时 JSON 不闭合——overall / summary / 已完成条目必须救回来。
+
+    真实故障：`vllm/chat-nothink` 在第一条 item 的 comment 里死循环，输出被截断，
+    `_extract_json_object` 返回 None，整份 fail 结论退化成「解析失败 / 未知」。
+    用户看到的是系统故障，而评审意见其实早写完了。
+    """
+    raw = (
+        '{ "overall": "fail", "summary": "跨库交互专章存在事实错误。", "items": [ '
+        '{ "criterion": "1. 已给出明确的可行性结论", "met": false, '
+        '"comment": "产出判定为已实现，但对照表把退款判为缺口。" }'
+    )
+    data = _mirror()._normalize_reflection(raw, "vllm", "chat-nothink")
+    assert data["overall"] == "fail", "结论必须保住，不能回落 unknown"
+    assert "跨库交互专章" in data["summary"]
+    assert len(data["items"]) == 1
+    assert data["items"][0]["met"] is False
+    assert data["items"][0]["criterion"].startswith("1. 已给出明确")
+    assert data["checked"] == 1
+    # 必须告诉用户「是被截断，不是漏判」
+    assert "截断" in data["summary"]
+
+
+def test_repeated_comment_is_collapsed():
+    """复读折叠：同一段话重复几十遍时只留首次出现，不让界面被同一句刷屏。"""
+    sentence = "问题在于，产出在可行性结论中声称已实现，但对照表判定为缺口，这是正确的。"
+    raw = ('{"overall":"fail","summary":"有问题","items":[{"criterion":"x","met":false,'
+           '"comment":"' + sentence * 12 + '"}]}')
+    data = _mirror()._normalize_reflection(raw)
+    comment = data["items"][0]["comment"]
+    assert comment.count(sentence) == 1, "重复段落必须折叠成一次"
+    assert "重复" in comment, "要标注发生过复读，而不是静默截断"
+
+
+def test_short_comment_is_untouched_by_repeat_collapse():
+    """正常简短的 comment 不能被折叠逻辑误伤。"""
+    raw = ('{"overall":"pass","summary":"满足","items":['
+           '{"criterion":"x","met":true,"comment":"第 3 章表格已列出全部接口。"}]}')
+    data = _mirror()._normalize_reflection(raw)
+    assert data["items"][0]["comment"] == "第 3 章表格已列出全部接口。"
+
+
+def test_reflection_prompt_limits_comment_length():
+    """提示词必须约束 comment 长度——复读的根因之一是没给长度上限。"""
+    o = _mirror()
+    prompt = o._build_reflection_prompt(STAGE, "## 可行性结论\n已实现", ["有可行性结论"])
+    assert "100 字以内" in prompt

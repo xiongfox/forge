@@ -11,7 +11,6 @@
 8. source 标签确定性归类（section_contract / interaction_gate / objective / llm / met）。
 """
 
-import asyncio
 import os
 import shutil
 from pathlib import Path
@@ -301,7 +300,6 @@ async def _drive_run(orch, fix_mode=None, reflection_factory=None):
     orch._run_doc = fake_run_doc
     orch._reflect_on_acceptance = fake_reflect
     orch._probe_proxy = lambda: True
-    orch._realized_verdict = lambda *a, **k: asyncio.sleep(0, result=None)
     orch.default_provider = "ollama"
     orch.llm = type("L", (), {"default_provider": "ollama"})()
     async for _ in orch.run_stage("research", REQ, fix_mode=fix_mode):

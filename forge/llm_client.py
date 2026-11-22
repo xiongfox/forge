@@ -36,6 +36,10 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
+# ${ENV} 插值收口到单一实现（F10）：本模块与 litellm_config_builder 共用一份逻辑，
+# 避免「代理侧解析出密钥、forge 侧没解析」这类只靠注释维持一致的隐性漂移。
+from .env_expand import expand_env  # noqa: E402  (紧随 logger，保持常量区完整)
+
 # 全局代理（网关）地址默认值：本地 LiteLLM 代理（OpenAI 兼容，带 /v1）。
 # 所有供应商请求统一发到该地址，由其按 litellm_config.yaml 路由；供应商页不再逐条配置代理。
 # 允许部署时覆盖（Docker / 独立网关）：FORGE_PROXY_URL；不设则保持原本机默认，行为不变。
@@ -48,18 +52,38 @@ LITELLM_CONFIG_PATH = Path(__file__).parent.parent / "config" / "litellm_config.
 
 
 def _expand_env(val):
-    """支持 ${VAR} 与 ${VAR:-默认值} 插值，避免云厂商密钥明文写库。"""
-    if not isinstance(val, str):
-        return val
+    """兼容别名：实现已收口到 `forge/env_expand.py`（与 litellm_config_builder 共用一份）。"""
+    return expand_env(val)
 
-    def repl(m):
-        expr = m.group(1)
-        if ":-" in expr:
-            var, default = expr.split(":-", 1)
-            return os.environ.get(var, default)
-        return os.environ.get(expr, "")
 
-    return re.sub(r"\$\{([^}]+)\}", repl, val)
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "0.0.0.0", "::1", ""}
+
+
+def audit_provider_credentials(providers: Dict[str, dict]) -> List[str]:
+    """启动自检：远程供应商解析出空密钥时告警，暴露「环境变量没注入」的配置缺口。
+
+    为什么不是硬失败：本机 Ollama 这类免鉴权后端合法地没有密钥，本地路径也就没配
+    provider_url，无法用「有没有 key」一刀切。判据取「配了 provider_url 但 host 不是
+    本机 → 必然需要鉴权」。返回问题列表（同时打日志），便于测试与运维视图复用。
+    """
+    from urllib.parse import urlparse
+
+    problems: List[str] = []
+    for name, p in providers.items():
+        url = (p.get("provider_url") or "").strip()
+        if not url or p.get("api_key"):
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        if host in _LOCAL_HOSTS:
+            continue
+        problems.append(name)
+    if problems:
+        logger.warning(
+            "供应商 %s 配了远程地址但密钥为空："
+            "通常是部署环境未注入对应环境变量（providers.yaml 中形如 ${VAR}）。"
+            "这些供应商的请求会因上游 401 失败。", ", ".join(problems)
+        )
+    return problems
 
 
 def _normalize_openai_usage(u: dict) -> dict:
@@ -133,6 +157,7 @@ class LLMClient:
             self.default_provider = "override"
         logger.info(f"LLMClient 初始化: 默认供应商={self.default_provider} "
                     f"可用={list(self.providers)}")
+        audit_provider_credentials(self.providers)
 
     # ============ 供应商加载 ============
     def _load_providers(self):
@@ -223,6 +248,11 @@ class LLMClient:
                 "default_model": p.get("default_model"),
                 "models": list(p.get("models", [])),
                 "has_api_key": bool(p.get("api_key")),
+                # 上下文预算：LLM 配置页要能一眼看到窗口，并在弹窗里改。
+                # null = 未配置（不启用提示词体量预检）。
+                "context_limit": p.get("context_limit"),
+                "max_tokens": p.get("max_tokens"),
+                "max_output_tokens": p.get("max_output_tokens"),
             })
         return {"default_provider": self.default_provider, "providers": out}
 
@@ -280,11 +310,24 @@ class LLMClient:
         self.default_provider = os.environ.get("FORGE_LLM_PROVIDER") or dp
         logger.info(f"providers.yaml 已重载: 默认供应商={self.default_provider} 可用={list(self.providers)}")
 
+    def reload_agents(self):
+        """重新读取 agents.yaml（管理员编辑角色人格后热生效，无需重启服务）。
+
+        与配置写入解耦：本方法只负责重载内存；写盘由 role_service 完成（保留注释）。
+        """
+        import yaml as _yaml
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            self.config = _yaml.safe_load(f) or {}
+        logger.info(f"agents.yaml 已重载: 角色数={len(self.config)}")
+        return len(self.config)
+
     def update_provider(self, name: str,
                         api_key: str = None, default_model: str = None,
                         provider_url: str = None,
                         label: str = None, category: str = None,
-                        models: list = None) -> dict:
+                        models: list = None,
+                        context_limit: int = None, max_tokens: int = None,
+                        max_output_tokens: int = None) -> dict:
         """更新供应商配置并写回 providers.yaml。
 
         - provider_url / default_model：非空即替换。provider_url 为供应商真实后端地址，
@@ -292,6 +335,10 @@ class LLMClient:
         - api_key：传 None / 空串表示「保持不变」，非空则把明文写入 yaml
           （覆盖 ${ENV} 插值；如需改回环境变量方式，手工编辑 yaml 即可）。
         - label / category / models：非 None 即更新（与新增表单保持同一套字段语义）。
+        - context_limit / max_tokens / max_output_tokens：None = 保持不变；0 = **删除该字段**
+          （回到未配置状态，即不启用预检 / 用默认值）；正整数 = 写入。LLM 配置页据此让
+          用户自己校准窗口，不必再手工改 yaml——窗口填错会让提示词预检误拦或放行后被截断。
+          其中 max_output_tokens 是执行器后端（claude_cli）专用输出上限，供执行器路径预算预检。
         - 代理地址不在供应商页配置（全局网关，由 litellm_config.yaml 维护）；故本方法不再接收 proxy_url。
         - 采用「块内逐行替换」而非整体 yaml.dump，保留文件中原有注释。
         """
@@ -325,6 +372,16 @@ class LLMClient:
             nonlocal end
             end += 1
 
+        def remove_field(key: str) -> None:
+            """整行删除字段（含其紧邻的续行）——用于把窗口改回「未配置」。"""
+            field = re.compile(r"^(\s+)" + key + r":\s.*$")
+            nonlocal end
+            for k in range(start, end):
+                if field.match(lines[k]):
+                    del lines[k]
+                    end -= 1
+                    return
+
         # 注意：provider_url 传空串表示「显式清空」。按「非 None 即写入」处理，空串也会写回
         # （与 default_model / api_key 的「留空=保持不变」语义不同）。前端仅在字段确有改动
         # 时才传值，未改动传 undefined（None）。
@@ -338,6 +395,21 @@ class LLMClient:
                 continue
             if not replace_field(key, v):
                 insert_field(key, v)
+
+        # 上下文预算：数值直接写裸整数（不能被 _yaml_scalar 加引号，否则 yaml 读成字符串）。
+        # 0 表示显式清除；校验在 API 层做（这里再兜一层，防止绕过 API 直接调用）。
+        # max_output_tokens 是执行器后端专用字段，与自研路径的 max_tokens 并列处理。
+        for key, val in (("context_limit", context_limit), ("max_tokens", max_tokens),
+                         ("max_output_tokens", max_output_tokens)):
+            if val is None:
+                continue
+            n = int(val)
+            if n < 0:
+                raise ValueError(f"{key} 不能为负数: {n}")
+            if n == 0:
+                remove_field(key)
+            elif not replace_field(key, str(n)):
+                insert_field(key, str(n))
 
         # models 列表：非 None 即整体重写（定位 models: 块并替换其下列表项）
         if models is not None:
@@ -369,7 +441,8 @@ class LLMClient:
         """新增供应商并写回 providers.yaml（块追加在 default_provider 行之前，保留注释）。
 
         spec 字段：label / category(lan|cloud) / type(默认 openai) / provider_url /
-        api_key / default_model(必填) / models(list[str]，缺省取 [default_model])。
+        api_key / default_model(必填) / models(list[str]，缺省取 [default_model]) /
+        context_limit / max_tokens（正整数，窗口与输出上限；缺省不写入=不启用预检）。
         注意：执行器后端（claude_cli）不走本页新增；代理路由仍由 litellm_config.yaml 维护。
         """
         if not re.match(r"^[A-Za-z0-9_]+$", name):
@@ -389,6 +462,15 @@ class LLMClient:
         models = [str(m).strip() for m in (spec.get("models") or []) if str(m).strip()]
         if not models:
             models = [default_model]
+        budget: Dict[str, int] = {}
+        for key in ("context_limit", "max_tokens"):
+            raw = spec.get(key)
+            if raw in (None, ""):
+                continue
+            n = int(raw)
+            if n <= 0:
+                raise ValueError(f"{key} 必须为正整数: {raw}")
+            budget[key] = n
 
         cat_cn = {"lan": "局域网", "cloud": "云端"}[category]
         block = [f"  # ---------------------------------------------------- {label}（{cat_cn}）\n"]
@@ -401,6 +483,9 @@ class LLMClient:
         if api_key:
             block.append(f"    api_key: {self._yaml_scalar(api_key)}\n")
         block.append(f"    default_model: {self._yaml_scalar(default_model)}\n")
+        # 裸整数写入（不能加引号，否则 yaml.safe_load 读成字符串，预检的 int() 比较会失准）
+        for key, n in budget.items():
+            block.append(f"    {key}: {n}\n")
         block.append("    models:\n")
         for m in models:
             block.append(f"      - {self._yaml_scalar(m)}\n")
@@ -670,7 +755,7 @@ class LLMClient:
                     est += 1 if ord(ch) > 0x2E80 else 0.25
             est = int(est) + 4 * len(messages)   # 每条消息的结构开销
             if est > int(ctx_limit):
-                yield {"type": "error", "text": (
+                yield {"type": "error", "fatal": True, "reason": "ctx_exceeded", "text": (
                     f"\n❌ 提示词体量超限，已阻止运行（避免截断后跑偏 + 长时间挂起）。\n"
                     f"   估算提示词 ≈ {est:,} tokens，超过 {p.get('label', provider)}"
                     f"（{m}）的上下文上限 {int(ctx_limit):,}。\n"
@@ -752,7 +837,7 @@ class LLMClient:
                                         f"\n⚠️ max_tokens={mt} 被模型拒绝（token 超限），"
                                         f"自动降到 {token_candidates[attempt_i + 1]} 重试…\n")}
                                     continue
-                                yield {"type": "error", "text": (
+                                yield {"type": "error", "fatal": True, "reason": "upstream_error", "text": (
                                     f"\n❌ LLM 网关 {p.get('label', provider)} 返回 "
                                     f"{resp.status_code}（已达最小 max_tokens 仍被拒）: {text[:300]}\n")}
                                 return
@@ -763,7 +848,7 @@ class LLMClient:
                                 or "nodename nor servname" in tl
                                 or "name or service not known" in tl
                             ):
-                                yield {"type": "error", "text": (
+                                yield {"type": "error", "fatal": True, "reason": "upstream_error", "text": (
                                     f"\n❌ LLM 代理 {p.get('label', provider)} 已连通，但上游模型服务不可达"
                                     f"（{resp.status_code} / Connection error）。\n"
                                     "   常见原因：providers.yaml 的上游地址仍是开源占位符 "
@@ -772,7 +857,7 @@ class LLMClient:
                                     "（开源基线用 .env 的上游网关地址注入），然后重启 LiteLLM 代理。\n"
                                     f"   原始响应：{text[:200]}\n")}
                                 return
-                            yield {"type": "error", "text": (
+                            yield {"type": "error", "fatal": True, "reason": "upstream_error", "text": (
                                 f"\n❌ LLM 网关 {p.get('label', provider)} 返回 "
                                 f"{resp.status_code}: {text[:300]}\n")}
                             return
@@ -849,7 +934,9 @@ class LLMClient:
                         # 长度截断提示：模型触达 max_tokens，产出可能被截断，提醒用户提高上限。
                         # 用 error 类型：仅在控制台展示，不计入草稿（run_stage 只累积 content）。
                         if finish_reason == "length":
-                            yield {"type": "error", "text": (
+                            # P0-6：正文已 yield（不完整但可用），标 degraded_reason=truncated
+                            # 让 orchestrator 把会话标为 degraded 而非 done；不用 fatal（不丢产出）。
+                            yield {"type": "error", "degraded_reason": "truncated", "text": (
                                 f"\n⚠️ 产出被模型截断（finish_reason=length，已达 max_tokens={mt}）。"
                                 "文档可能不完整——可在 providers.yaml 为该供应商调大 max_tokens 后重跑。\n")}
                         # 上报本次调用的 token 消耗（usage 类型：仅在控制台 / 统计侧消费，不计入草稿）
@@ -861,7 +948,9 @@ class LLMClient:
         except Exception as e:
             # 区分「连不上」与「连上但不响应」，给出可操作的排查提示，
             # 避免用户看到一眼懵的 httpx 异常（尤其 Ollama 没起 / 冷加载卡死场景）。
+            # P0-1 / M1-1：同时确定失败 reason，供 orchestrator 记终态（10 值 failure_reason）。
             tl = str(e).lower()
+            err_reason = "upstream_error"  # 缺省归类；下面按异常类型细化
             if isinstance(e, httpx.ConnectError) or "all connection attempts failed" in tl \
                     or "connection refused" in tl or "name or service not known" in tl:
                 if p.get("route") == "provider":
@@ -876,6 +965,7 @@ class LLMClient:
                             f"② 4000 端口可访问（`curl http://127.0.0.1:4000/health`）；"
                             f"③ 若走本地 Ollama 后端，确认 Ollama 已启动（11434 端口）。\n")
             elif isinstance(e, httpx.ReadTimeout) or "readtimeout" in tl:
+                err_reason = "timeout"
                 if p.get("route") == "provider":
                     hint = (f"\n❌ 供应商地址（直连）{p.get('label', provider)} 在 {base_url} 超时未响应"
                             f"（>{read_timeout:.0f}s 未收到任何数据）。\n"
@@ -890,7 +980,7 @@ class LLMClient:
             else:
                 hint = f"\n❌ LLM 调用异常: {e}\n"
             logger.error(f"OpenAI 流式调用失败 (provider={provider}): {e}", exc_info=True)
-            yield {"type": "error", "text": hint}
+            yield {"type": "error", "fatal": True, "reason": err_reason, "text": hint}
 
 
 # 向后兼容旧导入名

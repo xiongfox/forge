@@ -26,13 +26,16 @@ from .deps import (
 )
 from .. import auth as auth_mod
 from ..stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
+    CONTRACT_REGRESSION_KEY,
+    LEDGER_PROVISIONAL_KEY, LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+    BUILD_CHANGE_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
+from ..stage_reflection import reflection_has_judgment, reflection_empty_hint
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
@@ -85,6 +88,10 @@ async def _run_bounded_revalidation(coro, *, wait_seconds: float = None) -> Dict
 class ConfirmRequest(BaseModel):
     by: Optional[str] = None
     exempt_reason: Optional[str] = None  # 反思质量门禁（reflection_unmet）的带责确认豁免理由（必填才放行）
+    # 构建后契约回归核验的带责放行：承诺失效但仍要确认时，必须显式置 True 并给理由
+    # （只解回归这一条，其余门禁照常拦；留痕写入阶段状态 contract_regression_ack）。
+    accept_regression: Optional[bool] = None
+    accept_regression_reason: Optional[str] = None
 
 
 # 409 的 blocked_by 优先级（可操作性由高到低）：结构类必须改产出、不可豁免；
@@ -93,7 +100,14 @@ class ConfirmRequest(BaseModel):
 _BLOCKED_BY_PRIORITY = (
     (RESEARCH_SECTIONS_KEY, "research_sections"),
     (LEDGER_RESEARCH_FORMAT_KEY, "research_interaction_format"),
+    # 台账未定稿（还有系统没调研完）排在「条目未闭环」之前：调研没齐备时逐条确认是伪动作，
+    # 用户面对的是单侧编造的说法，无从判断真假。
+    (LEDGER_PROVISIONAL_KEY, "ledger_provisional"),
     (LEDGER_STAGE_ID, "interaction_ledger"),
+    # 回归核验排在台账之后：条目本身已闭环，是「实现把承诺弄丢了」，动作是补实现 / 修订契约
+    (CONTRACT_REGRESSION_KEY, "contract_regression"),
+    # 变更一致性排在回归核验之后：改了码但契约弄丢（回归）比「根本没改码」（变更）更值得先看
+    (BUILD_CHANGE_KEY, "build_change"),
 )
 
 
@@ -122,6 +136,8 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
     await _require_requirement_access(request, requirement_id)
     by = body.by if body else None
     exempt_reason = body.exempt_reason if body else None
+    accept_regression = bool(body.accept_regression) if body else False
+    accept_regression_reason = body.accept_regression_reason if body else None
     # allow_without_run=True：build 等配置了 confirm_without_run 的阶段，即使从未在
     # forge 内运行（无 draft）也允许直接确认——使用者可能已通过外部工具完成。
     try:
@@ -129,7 +145,9 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
         st = await orchestrator.confirm_stage(requirement_id, stage, by=by,
                                               allow_without_run=True,
                                               codebase_id=codebase_id,
-                                              exempt_reason=exempt_reason)
+                                              exempt_reason=exempt_reason,
+                                              accept_regression=accept_regression,
+                                              accept_regression_reason=accept_regression_reason)
     except UpstreamPendingError as e:
         # 409：上一阶段（上游）尚有未确认的待确认事项。detail 带结构化清单，
         # 供前端弹出门禁弹窗逐项确认（与运行门禁 blocked_pending 同一交互）。
@@ -137,6 +155,16 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
             "message": str(e),
             "upstream_pending": e.pending,
         }
+        prov_info = e.pending.get(LEDGER_PROVISIONAL_KEY)
+        if prov_info:
+            # 台账未定稿：还有绑定系统没完成来源阶段调研。这不是「条目没确认」，而是
+            # 「契约还不成立」——动作是去把那几个系统跑完，不是在台账里逐条点确认。
+            detail.update({
+                "code": 409,
+                "blocked_by": "ledger_provisional",
+                "pending_systems": prov_info.get("systems") or [],
+                "reason": prov_info.get("reason") or "",
+            })
         ledger_info = e.pending.get(LEDGER_STAGE_ID)
         if ledger_info:
             # 跨系统交互契约门禁：给出结构化条目清单，前端可直接跳到台账面板逐条确认。
@@ -173,6 +201,28 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
                 # 任一 malformed（有标题但形态不符）则需人工补写，不兜底自动。
                 "entries": [{"section_id": s.get("section_id"), "guidance": s.get("guidance", ""),
                              "kind": s.get("kind")} for s in sec_entries],
+            })
+        reg_info = e.pending.get(CONTRACT_REGRESSION_KEY)
+        if reg_info:
+            # 构建后契约回归核验：已闭环的契约在改码后核不到了。动作是「补实现 / 修订契约」，
+            # 与台账未闭环（去逐条确认）是两回事，必须走不同弹窗文案。
+            detail.update({
+                "code": 409,
+                "blocked_by": "contract_regression",
+                "entries": reg_info.get("entries") or [],
+                "warnings": reg_info.get("warnings") or [],
+                "reason": reg_info.get("reason") or "",
+                "summary": reg_info.get("summary") or "",
+            })
+        change_info = e.pending.get(BUILD_CHANGE_KEY)
+        if change_info:
+            # 构建变更一致性：执行器声称完成但 git 工作区零变更。这是确定性事实、不可豁免，
+            # 动作是「重跑构建」，不是「带责放行」（零变更不存在放行的判断空间）。
+            detail.update({
+                "code": 409,
+                "blocked_by": "build_change",
+                "items": change_info.get("items") or [],
+                "reason": change_info.get("reason") or "",
             })
         refl_info = e.pending.get(REFLECTION_GATE_KEY)
         if refl_info:
@@ -237,14 +287,32 @@ async def re_reflect_stage(stage: str, requirement_id: str = Query(...),
     if not acceptance:
         raise HTTPException(status_code=400, detail=f"阶段 {stage} 未配置验收标准，无可反思内容")
     reflection = None
-    async for _ev in orchestrator._reflect_on_acceptance(
-            stage_def, requirement_id, content, acceptance,
-            provider, model, verifications=None):
-        # 结论随事件流返回（不读单例属性）：同一阶段多系统并发反思时属性会被互相覆盖
-        if _ev.get("type") == "reflection_result":
-            reflection = _ev.get("data")
+    llm_err = ""
+    # LLM 失败要翻译成可操作提示再返回：裸抛会让前端只看到 "Internal Server Error"，
+    # 用户不知道该换模型、调 timeout 还是走豁免（2026-11-15 反思超时排查时实测）。
+    try:
+        async for _ev in orchestrator._reflect_on_acceptance(
+                stage_def, requirement_id, content, acceptance,
+                provider, model, verifications=None):
+            # 结论随事件流返回（不读单例属性）：同一阶段多系统并发反思时属性会被互相覆盖
+            if _ev.get("type") == "reflection_result":
+                reflection = _ev.get("data")
+            elif _ev.get("type") == "error" and not llm_err:
+                llm_err = (_ev.get("text") or "").strip()
+    except Exception as e:  # LLM 客户端偶发未包装异常（网络断开等）
+        llm_err = llm_err or f"{type(e).__name__}: {e}"
     if not reflection:
-        raise HTTPException(status_code=500, detail="重新反思失败（未生成反思结论）")
+        hint = ("可操作建议：① 在「模型方案」把验收侧换成大上下文模型；"
+                "② 调大 providers.yaml 对应供应商的 timeout；"
+                "③ 若已人工核对过产出，可在确认对话框填写理由走「带责豁免」。")
+        msg = (llm_err or "未生成反思结论") + "\n" + hint
+        raise HTTPException(status_code=502, detail=msg)
+    # 零判定 ≠ 判定通过：模型返回了 JSON 却没有一条 criterion（执行器只回叙述、把外层
+    # 包装字段当结论……）。据此落库会把旧结论覆盖成空、还清掉「反思过期」标记，
+    # 用户看到「已重新反思」但卡片毫无变化 —— 这就是 2026-11-21「点重新反思无进展」。
+    # 故：不写库、不清 stale，如实报错并给出原文摘录。
+    if not reflection_has_judgment(reflection):
+        raise HTTPException(status_code=502, detail=reflection_empty_hint(reflection))
     await state.update_reflection(requirement_id, stage, reflection, codebase_id=codebase_id)
     return {"success": True, "stage": stage, "reflection": reflection,
             "reflection_stale": False}
@@ -269,8 +337,17 @@ async def reject_stage(stage: str, requirement_id: str = Query(...),
     await _require_requirement_access(request, requirement_id)
     reason = body.reason if body else ""
     await state.reject(requirement_id, stage, reason, codebase_id=codebase_id)
+    # 构建被驳回：隔离副本里的改动一并丢弃（原检出从来没被改过，所以「回滚」= 删副本）。
+    # 放在驳回之后：即便清理失败，状态机也已经回退，不影响用户重跑。
+    discarded = None
+    try:
+        from ..build_sandbox import discard_all
+        discarded = await asyncio.to_thread(discard_all, requirement_id, codebase_id)
+    except Exception as e:
+        logger.warning(f"丢弃构建隔离副本失败（非致命，可在构建沙箱接口手动清理）: {e}")
     return {"success": True, "stage": stage, "status": "rejected",
-            "codebase_id": codebase_id or None}
+            "codebase_id": codebase_id or None,
+            "sandbox_discarded": bool((discarded or {}).get("discarded"))}
 
 
 # ============ 确认单项待确认事项（勾除上游已闭环的 - [ ] 项，解锁下游） ============
@@ -317,3 +394,49 @@ async def confirm_pending(req: PendingConfirmReq, requirement_id: str = Query(..
 # ============ 跨系统交互契约台账（需求级虚拟阶段 interaction_ledger） ============
 # 台账不是管道阶段：不在 /api/stages 的六阶段里，而是需求级共享产物（codebase_id=None）。
 # 条目级确认复用上面的 POST /api/stage/pending/confirm（stage=interaction_ledger）。
+
+
+# ============ 构建隔离沙箱（worktree 副本） ============
+# 为什么单独暴露这三个接口：合入 / 丢弃原本绑定在确认与驳回上，但用户也可能需要
+# 「先看一眼副本里有什么」「合不进去时手动处理」。只读状态 + 两个显式动作，
+# 不做自动清理（自动删副本会让人以为改动丢了）。
+
+
+@router.get("/api/requirements/{requirement_id}/build-sandbox")
+async def get_build_sandbox(requirement_id: str, request: Request = None):
+    """当前构建隔离副本状态：路径 / 临时分支 / 未提交改动 / 领先基线几个提交。"""
+    await _require_requirement_access(request, requirement_id)
+    from ..build_sandbox import status
+    return await asyncio.to_thread(status, requirement_id)
+
+
+@router.post("/api/requirements/{requirement_id}/build-sandbox/apply")
+async def apply_build_sandbox(requirement_id: str,
+                              codebase_id: Optional[str] = Query(None),
+                              request: Request = None):
+    """把副本改动提交并快进合入原分支（确认构建时会自动做，这里给手动入口）。
+
+    返回 `applied/reason/details`：`ff_failed` 表示原分支已前进或有本地改动，
+    **不会**强行 merge，副本保留（`details[].path` 给出位置）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    from ..build_sandbox import apply as apply_sandboxes
+    res = await asyncio.to_thread(apply_sandboxes, requirement_id, codebase_id,
+                                 f"forge: 手动合入构建产物（{requirement_id}）")
+    if res.get("reason") == "ff_failed":
+        raise HTTPException(status_code=409, detail={
+            "message": res.get("message") or "无法快进合入原分支",
+            "blocked_by": "build_sandbox_ff",
+            "details": res.get("details") or [],
+        })
+    return res
+
+
+@router.post("/api/requirements/{requirement_id}/build-sandbox/discard")
+async def discard_build_sandbox(requirement_id: str,
+                                codebase_id: Optional[str] = Query(None),
+                                request: Request = None):
+    """丢弃构建副本与临时分支。原检出从未被修改，所以这里没有「回滚」风险。"""
+    await _require_requirement_access(request, requirement_id)
+    from ..build_sandbox import discard_all
+    return await asyncio.to_thread(discard_all, requirement_id, codebase_id)

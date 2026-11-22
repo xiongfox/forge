@@ -39,7 +39,9 @@ export function CommandPalette({
   placeholder?: string;
 }) {
   const [q, setQ] = useState("");
-  const [active, setActive] = useState(0);
+  // -1 = 无预选：空输入时直接回车不执行任何命令，避免误触「新建需求」这类操作项。
+  // 用户按 ↓ / ↑ 或输入关键词后才进入常规选中态；详见 onKeyDown 的起跳处理。
+  const [active, setActive] = useState(-1);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -56,12 +58,12 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     setQ("");
-    setActive(0);
+    setActive(-1);
     inputRef.current?.focus();
   }, [open]);
 
-  // 查询变化 → 选中项回到第一条（否则会停在越界 / 不相关的行上）
-  useEffect(() => { setActive(0); }, [q]);
+  // 查询变化：空输入保持无预选（防误触）；一旦有关键词则自动选中首项，回车直接命中结果
+  useEffect(() => { setActive(q ? 0 : -1); }, [q]);
   // 命令集合异步变化（需求列表刷新）时防越界
   useEffect(() => { setActive((i) => (i >= flat.length ? 0 : i)); }, [flat.length]);
   // 选中项始终滚在可视区内（跨组移动时尤其需要）。
@@ -80,8 +82,13 @@ export function CommandPalette({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); setActive((i) => stepIndex(i, 1, flat.length)); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); setActive((i) => stepIndex(i, -1, flat.length)); }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActive((i) => (i < 0 ? 0 : stepIndex(i, 1, flat.length)));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((i) => (i < 0 ? flat.length - 1 : stepIndex(i, -1, flat.length)));
+    }
     else if (e.key === "Enter") { e.preventDefault(); commit(flat[active]); }
     else if (e.key === "Escape") { e.preventDefault(); onClose(); }
   };
@@ -143,7 +150,7 @@ export function CommandPalette({
               )}
               {g.items.map((item) => {
                 const idx = indexOf.get(item.id) ?? -1;
-                const on = idx === active;
+                const on = active >= 0 && idx === active;
                 return (
                   <button
                     key={item.id}

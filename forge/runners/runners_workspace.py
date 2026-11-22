@@ -1,5 +1,6 @@
 """统一工作区：符号链接聚合多代码库并生成 CLAUDE.md。"""
 
+import asyncio
 import logging
 import re
 import shutil
@@ -39,12 +40,16 @@ class RunnersWorkspaceMixin:
             shutil.rmtree(workspace_dir)
         workspace_dir.mkdir(parents=True, exist_ok=True)
         link_mapping = {}
+        # 原始路径 → 目录名：设计文档里写的是**真实仓库绝对路径**，隔离时若不一起改写，
+        # 执行器照着文档往绝对路径写文件，就绕过副本直接改了原件（隔离形同虚设）。
+        alias_mapping = {}
         used = set()
         for cb in codebases:
             cwd = cb.get("local_path", "")
             if not cwd or not Path(cwd).exists():
                 continue
-            raw = Path(cwd).name or cb.get("name", "repo")
+            real = cb.get("real_local_path") or ""
+            raw = Path(real or cwd).name or cb.get("name", "repo")
             slug = re.sub(r"[^a-zA-Z0-9_-]", "_", raw).strip("_") or "repo"
             orig = slug
             i = 1
@@ -54,13 +59,30 @@ class RunnersWorkspaceMixin:
             used.add(slug)
             (workspace_dir / slug).symlink_to(cwd)
             link_mapping[slug] = cwd
+            if real and real != cwd:
+                alias_mapping[real] = slug
         mapped = dev_doc
         for name, real in sorted(link_mapping.items(), key=lambda x: len(x[1]), reverse=True):
             mapped = mapped.replace(f"@{real}", f"@./{name}").replace(real, f"./{name}")
+        # 隔离副本：把文档里的原始绝对路径也指向副本目录（否则提示词仍在指路原件）
+        for real, name in sorted(alias_mapping.items(), key=lambda x: len(x[0]), reverse=True):
+            mapped = mapped.replace(f"@{real}", f"@./{name}").replace(real, f"./{name}")
         lines = ["# 统一工作区说明", "", "本工作区通过符号链接聚合多个代码库，可在同一会话中跨库查看和修改代码。", "", "## 代码库目录结构", ""]
+        sandbox_of = {name: real for real, name in alias_mapping.items()}
         for name, real in link_mapping.items():
-            lines.append(f"- **`./{name}/`** → 真实路径: `{real}`")
+            if name in sandbox_of:
+                # **不写原始路径**：写出来等于给执行器指了一条绕过副本的路（它会照着写文件）。
+                # 追溯原始路径请查 GET /api/requirements/{id}/build-sandbox。
+                lines.append(f"- **`./{name}/`** → 隔离副本（git worktree）：`{real}`")
+            else:
+                lines.append(f"- **`./{name}/`** → 真实路径: `{real}`")
         notes = ["1. 通过上述目录名访问各代码库文件。", "2. 所有修改直接反映到真实路径（符号链接透传）。", "3. 多库联动时保持接口定义、数据结构一致。"]
+        sandboxed = any(cb.get("sandboxed") for cb in codebases if isinstance(cb, dict))
+        if sandboxed:
+            notes[1] = ("2. 目录是 **git worktree 隔离副本**：改动只落在副本，**不会**立即影响原检出；"
+                        "人工确认构建后才快进合入原分支。")
+            notes[2] = ("3. 多库联动时保持接口定义、数据结构一致；隔离副本以构建开始时的 HEAD 为基线，"
+                        "原仓库未提交的改动物理上不在副本里。")
         if stage_prompt and stage_prompt.strip():
             notes.append("4. 「阶段执行要求」是本阶段的指令（支持用户自定义），优先遵循。")
         lines += ["", "## 注意事项", *notes, "", "---", ""]
@@ -69,6 +91,38 @@ class RunnersWorkspaceMixin:
         lines += ["# 开发任务", "", mapped]
         (workspace_dir / "CLAUDE.md").write_text("\n".join(lines), encoding="utf-8")
         return str(workspace_dir), link_mapping
+
+    async def _prepare_build_sandbox(self, requirement_id: str, codebases: List[dict],
+                                     codebase_id: str = None):
+        """为构建准备 git worktree 隔离副本。
+
+        返回 `(供工作区使用的 codebases, 降级清单)`：已隔离的条目 `local_path` 指向副本，
+        并带 `sandboxed=True` / `real_local_path`（原件路径，供提示与排障）。
+
+        设计取舍：这里只做「副本 + 快照」，不做容器 / 资源限额。降级（非 git / 游离 HEAD /
+        git 不可用）**不阻断构建**，但把原因原样返回给调用方展示——「以为隔离了其实没有」
+        比不隔离更危险。任何异常都按降级处理：隔离是增强项，不该让构建跑不起来。
+        """
+        from ..build_sandbox import prepare_for_build, sandbox_enabled
+
+        plain = [{**cb, "sandboxed": False} for cb in codebases]
+        if not sandbox_enabled():
+            return plain, []
+        try:
+            sb = await asyncio.to_thread(prepare_for_build, requirement_id, codebases, codebase_id)
+        except Exception as e:  # noqa: BLE001 —— 隔离失败必须降级而非阻断
+            logger.warning(f"创建构建隔离副本失败（降级为直接改真实目录）: {e}")
+            return plain, []
+        boxes = sb.get("sandboxes") or {}
+        out = []
+        for cb in codebases:
+            meta = boxes.get(cb.get("id") or "")
+            if meta:
+                out.append({**cb, "real_local_path": cb.get("local_path"),
+                            "local_path": meta["path"], "sandboxed": True})
+            else:
+                out.append({**cb, "sandboxed": False})
+        return out, sb.get("skipped") or []
 
     def _cleanup_workspace(self, workspace_path):
         try:

@@ -57,7 +57,7 @@ export function ThoughtPanel({ thought, running, autoOpen }: { thought: string; 
       >
         <Sparkles className="h-3.5 w-3.5 text-violet-400" />
         思考过程{running ? "" : "（本次运行）"}
-        <span className="ml-auto flex items-center gap-1 text-[10px] font-normal text-muted-foreground">
+        <span className="ml-auto flex items-center gap-1 text-[11px] font-normal text-muted-foreground">
           {running ? "实时" : "可回看"} · {thought.length} 字
           <span className="text-muted-foreground group-open:hidden">▸ 展开</span>
           <span className="text-muted-foreground hidden group-open:inline">▾ 收起</span>
@@ -71,7 +71,7 @@ export function ThoughtPanel({ thought, running, autoOpen }: { thought: string; 
             const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
             setFollow(dist < 48);   // 距底 <48px 视为贴底，恢复自动滚动
           }}
-          className="text-[11.5px] leading-5 font-mono whitespace-pre-wrap text-slate-300 max-h-[220px] overflow-auto thin-scroll bg-slate-950 p-4"
+          className="text-[12px] leading-5 font-mono whitespace-pre-wrap text-slate-300 max-h-[220px] overflow-auto thin-scroll bg-slate-950 p-4"
         >
 {thought}
         </pre>
@@ -80,7 +80,7 @@ export function ThoughtPanel({ thought, running, autoOpen }: { thought: string; 
           <button
             onClick={jumpToBottom}
             title="回到最新思考输出"
-            className="absolute bottom-2 right-2 z-10 flex items-center gap-1 rounded-full bg-brand px-2.5 py-1 text-[10.5px] font-medium text-white shadow-lg hover:bg-brand/90"
+            className="absolute bottom-2 right-2 z-10 flex items-center gap-1 rounded-full bg-brand px-2.5 py-1 text-[11px] font-medium text-white shadow-lg hover:bg-brand/90"
           >
             <ArrowDown className="h-3 w-3" /> 回到底部
           </button>

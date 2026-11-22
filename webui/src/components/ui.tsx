@@ -19,7 +19,7 @@ import {
 
 // ---------- Button ----------
 type BtnVariant = "primary" | "outline" | "ghost" | "destructive" | "ok";
-type BtnSize = "sm" | "md" | "icon";
+type BtnSize = "xs" | "sm" | "md" | "icon";
 
 const BTN_VARIANT: Record<BtnVariant, string> = {
   // 圆角统一由 Button 基类给出，variant 只负责配色，避免主按钮与次按钮形状不一致
@@ -29,7 +29,10 @@ const BTN_VARIANT: Record<BtnVariant, string> = {
   destructive: "bg-bad text-white hover:opacity-90 shadow-sm",
   ok: "bg-ok text-white hover:opacity-90 shadow-sm",
 };
+// 高度三档语义：md=36 主操作、sm=32 次操作、xs=24 密集行内（表格/摘要条/chip 容器内）。
+// 组件里手写的裸 button 若处于行内密集场景，优先用 xs 而不是再叠一套 py 计算。
 const BTN_SIZE: Record<BtnSize, string> = {
+  xs: "h-6 min-w-6 px-2 text-[11px] rounded-md",
   sm: "h-8 min-w-8 px-3 text-xs",
   md: "h-9 px-4 text-sm",
   // 图标按钮放大到 36px，接近 44px 触控目标下限，同时不撑破密集工具栏

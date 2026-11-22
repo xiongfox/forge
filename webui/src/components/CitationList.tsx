@@ -65,13 +65,13 @@ export function CitationList({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span className="text-[12px] font-medium text-foreground truncate">{r.name}</span>
-                <span className="text-[10px] px-1 rounded bg-brand/10 text-brand">
+                <span className="text-[11px] px-1 rounded bg-brand/10 text-brand">
                   {r.kind === "url" ? "外部链接" : "本地文件"}
                 </span>
                 {r.kind === "url" && (
                   <span
                     className={
-                      "text-[10px] px-1 rounded " +
+                      "text-[11px] px-1 rounded " +
                       (snap?.status === "ok"
                         ? "bg-green-100 text-green-700"
                         : snap?.status === "failed"
@@ -102,7 +102,7 @@ export function CitationList({
               )}
               {r.description && <p className="text-[11px] text-muted-foreground">{r.description}</p>}
               {snap?.status === "failed" && (
-                <p className="text-[10.5px] text-bad break-all">{snap.error}</p>
+                <p className="text-[11px] text-bad break-all">{snap.error}</p>
               )}
             </div>
             {r.kind === "url" && (

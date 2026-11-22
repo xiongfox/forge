@@ -102,6 +102,8 @@ class ForgeDBCore:
             db = await self._get_client()
             await db.query("DEFINE TABLE IF NOT EXISTS requirements SCHEMALESS;")
             await db.query("DEFINE TABLE IF NOT EXISTS stage_states SCHEMALESS;")
+            # P0-4 / M1-2：阶段运行埋点（一次运行一行，按 attempt_no 覆盖写三次）
+            await db.query("DEFINE TABLE IF NOT EXISTS stage_runs SCHEMALESS;")
             # 需求 ↔ 代码库绑定（git 地址 / 分支 / 本地路径），一个需求可绑多个代码库
             await db.query("DEFINE TABLE IF NOT EXISTS requirement_codebases SCHEMALESS;")
             # 管理员阶段模板（仅内置阶段的内容字段：prompt/验收/skill/role；
@@ -116,7 +118,7 @@ class ForgeDBCore:
             await db.query("DEFINE TABLE IF NOT EXISTS requirement_custom_stages SCHEMALESS;")
             # 评审配置（review 阶段：本地代码地址 / 分支 / 时间范围），record id: review_configs:<mid>
             await db.query("DEFINE TABLE IF NOT EXISTS review_configs SCHEMALESS;")
-            # 评审范围确认状态（build 结束后，4 个评审范围要素需用户确认后方可运行评审），
+            # 评审范围确认状态（上游确认后，4 个评审范围要素需用户确认后方可运行评审），
             # record id: review_scope_states:<mid>，字段：confirmed / signature / snapshot / confirmed_at
             await db.query("DEFINE TABLE IF NOT EXISTS review_scope_states SCHEMALESS;")
             # 评审发现（从评审报告抽取的「静态审查问题清单」结构化条目 + 逐条采纳修复状态），
@@ -132,7 +134,29 @@ class ForgeDBCore:
             # 会话量增长后线性退化。加普通索引（token 由 32 字节随机生成，冲突概率
             # 可忽略，无需 UNIQUE——UNIQUE 还会给登录写入增加额外检查开销）。
             await db.query("DEFINE INDEX IF NOT EXISTS idx_session_token ON sessions FIELDS token;")
-            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions 表就绪")
+            # 控制面 / 执行面分离：节点身份、任务队列、运行事件、门禁结论
+            # （agent_nodes 只存令牌哈希，明文令牌不落库：库被读走也拿不到可用凭据）
+            await db.query("DEFINE TABLE IF NOT EXISTS agent_nodes SCHEMALESS;")
+            await db.query("DEFINE INDEX IF NOT EXISTS idx_agent_token ON agent_nodes FIELDS token_hash;")
+            await db.query("DEFINE TABLE IF NOT EXISTS agent_tasks SCHEMALESS;")
+            # 认领路径每个拉取周期都要按 status 过滤：无索引 = 全表扫，任务量上来后拉取变慢
+            await db.query("DEFINE INDEX IF NOT EXISTS idx_task_status ON agent_tasks FIELDS status;")
+            await db.query("DEFINE TABLE IF NOT EXISTS run_events SCHEMALESS;")
+            await db.query("DEFINE TABLE IF NOT EXISTS gate_results SCHEMALESS;")
+            # 阶段产出的不可变版本链：`draft_content` 是指针，这里是历史。
+            # 多人共享同一需求后，「谁在什么时候覆盖了谁」只能靠这条链回答。
+            await db.query("DEFINE TABLE IF NOT EXISTS stage_doc_revisions SCHEMALESS;")
+            # 按 (需求, 阶段) 列举版本是文档头 / 变更记录的必经路径，无索引会全表扫
+            await db.query(
+                "DEFINE INDEX IF NOT EXISTS idx_rev_stage ON stage_doc_revisions "
+                "FIELDS requirement_id, stage_id;")
+            # 需求级互斥锁：同一需求同一时刻只允许一次执行（跨节点并发必须落库，
+            # 进程内 asyncio.Lock 在多节点下直接失效）
+            await db.query("DEFINE TABLE IF NOT EXISTS requirement_locks SCHEMALESS;")
+            await db.query(
+                "DEFINE INDEX IF NOT EXISTS idx_lock_req ON requirement_locks "
+                "FIELDS requirement_id;")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks 表就绪")
             self._schema_ready = True
         except Exception as e:
             logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")

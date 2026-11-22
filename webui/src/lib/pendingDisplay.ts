@@ -224,9 +224,16 @@ export function segmentPending(content: string): ContentSegment[] {
       }
       const data = regroupPending(body);
       if (data.groups.length === 0) {
-        // 无 checkbox（如表格清单 / 纯说明）：保持原样，作为普通 markdown 渲染，不抽成交互区
-        buf.push(lines[i]);
-        buf.push(...body);
+        // 无 checkbox（如表格清单 / 纯说明）：保持原样，作为普通 markdown 渲染，不抽成交互区。
+        // 但**彻底空白的章节**（只剩标题 + 空行 / 分隔线）直接丢弃：历史产出里「待确认事项」
+        // 的条目已被确认迁走（或后端 separate_confirmed 清理过），残留的空标题没有任何信息量，
+        // 渲染出来只会让用户以为「还有一章待确认却什么都没有」。
+        // 分隔线（--- / *** / ___）也算填充物——模型常把章节用横线隔开，它不是内容。
+        const isFiller = (l: string) => !l.trim() || /^\s*(?:[-*_]\s*){3,}$/.test(l);
+        if (!body.every(isFiller)) {
+          buf.push(lines[i]);
+          buf.push(...body);
+        }
       } else {
         segs.push({ kind: "pending-section", mode, heading: lines[i], preamble: data.preamble, groups: data.groups });
       }

@@ -8,9 +8,11 @@ from typing import (
     Dict,
     List,
 )
-from ..stage_config import LEDGER_STAGE_ID
+from ..stage_config import (LEDGER_MODE_OFF, LEDGER_MODE_REQUIRE,
+                            LEDGER_STAGE_ID)
 
 from .common import (
+    PHASE_PROVISIONAL,
     STATUS_CONFLICT,
     _direction,
 )
@@ -111,20 +113,31 @@ class LedgerGateMixin:
 
         三道开关（任一不满足即放行）：
           1) 全局 `sdlc.policies.interaction_ledger.enabled` / `.gate`；
-          2) 阶段级 `require_ledger_confirmed`（sdlc.yaml 各 stage 字段）；
+          2) 阶段级参与模式 `ledger_mode`（流程编排可配置，见 StageConfigMixin.ledger_mode）：
+             只有 `require` 才拦，`consume`（只读对齐）/ `off`（不涉及）一律放行；
           3) 需求确实绑定了 ≥2 个系统（单库需求零感知）。
         research 阶段不检查（台账由 research 沉淀，鸡生蛋问题）。
+
+        **时序闸门（provisional）**：只要还有绑定系统没完成来源阶段（research）确认，台账就
+        没有定稿——此时拦的是「系统还没调研完」，而不是「条目没确认」。两者必须分开报
+        （`blocked_by: ledger_provisional` vs `interaction_ledger`）：前者的动作是去把那几个
+        系统调研完，后者才是逐条确认契约。不区分会让用户在一个**不可能判断对错**的时刻
+        被要求裁决单侧编造的契约（实测 C-1/C-3 就是这样被反复卡住、又被反复跳过的）。
         """
-        empty = {"ok": True, "items": [], "entries": [], "cleared": False}
+        empty = {"ok": True, "items": [], "entries": [], "cleared": False,
+                 "provisional": False, "pending_systems": [], "source_stage": ""}
         if not self.ledger_enabled() or not self.ledger_gate_enabled():
             return empty
         # 传入有效定义：自定义阶段不在 catalog 里，只读 catalog 会让台账门禁
         # 对其静默绕过，且无法通过任何 API 补回。
         eff_stage = await self.effective_stage(requirement_id, stage_id)
-        if not self.ledger_require_confirmed(stage_id, stage=eff_stage):
+        if self.ledger_mode(stage_id, stage=eff_stage) != LEDGER_MODE_REQUIRE:
             return empty
         if not await self.is_multi_codebase(requirement_id):
             return empty
+        bindings = await self.ledger_bindings(requirement_id)
+        phase = await self.ledger_phase(requirement_id, bindings=bindings)
+        provisional = phase["phase"] == PHASE_PROVISIONAL
         items = await self.ledger_unclosed_items(requirement_id, codebase_id)
         if not items:
             # 台账被清空且尚未重建：条目为空 → 未闭环列表也为空。此时若直接放行，
@@ -134,20 +147,44 @@ class LedgerGateMixin:
                 return {
                     "ok": False,
                     "cleared": True,
+                    "provisional": provisional,
+                    "pending_systems": phase["pending_systems"],
+                    "source_stage": phase.get("source_stage") or "",
                     "items": [],
                     "entries": [],
                     "reason": "跨系统交互契约台账已被清空且尚未重建：请先重跑各系统 "
                               "Research，再点「重新归并」或「重建台账」，否则下游拿不到契约",
                 }
-            return empty
+            if not provisional:
+                return {**empty, "provisional": False,
+                        "pending_systems": phase["pending_systems"],
+                        "source_stage": phase.get("source_stage") or ""}
+            # 未定稿但**一条可交付契约都没有**（从未入账 / 重置需求后尚未重建 / 条目全悬空）：
+            # 此时没有任何「单侧说法」需要保护，拦下来只会让 plan / design 顶着一个空台账
+            # 无从运行——「已重置」不该等于「被永久拦住」。判据用可行动条目（悬空条目按口径
+            # 本就不拦门禁），候选池不参与（候选按设计不拦门禁）。
+            bound_ids = {b.get("id") for b in bindings if b.get("id")}
+            live = [e for e in self.entries_with_status(st)
+                    if _ledger_entry_actionable(e, bound_ids)]
+            if not live:
+                return {**empty, "provisional": True,
+                        "pending_systems": phase["pending_systems"],
+                        "source_stage": phase.get("source_stage") or ""}
         return {
             "ok": False,
             "cleared": False,
+            "provisional": provisional,
+            "pending_systems": phase["pending_systems"],
+            "source_stage": phase.get("source_stage") or "",
             "items": items,
             "entries": [{"id": i.get("entry_id"), "iface": i.get("iface"),
                          "status": i.get("status"),
                          "direction_ok": i.get("direction_ok", True),
                          "evidence_ok": i.get("evidence_ok", True)} for i in items],
+            "reason": ("" if not provisional else
+                       "以下系统尚未完成" + (phase.get("source_stage") or "research")
+                       + "调研，台账当前只有单侧依据、未定稿："
+                       + "、".join(s.get("name") or s.get("id") or "" for s in phase["pending_systems"])),
         }
 
     async def check_research_interaction_format(self, requirement_id: str,
@@ -170,6 +207,12 @@ class LedgerGateMixin:
             return empty
         if not await self.is_multi_codebase(requirement_id):
             return empty
+        # 来源阶段在流程编排里被设为「不涉及契约台账」：台账根本不会入账，
+        # 再强制它交付交互专章只是白拦一次确认。
+        src_stage_id = self.ledger_source_stage()
+        src_stage = await self.effective_stage(requirement_id, src_stage_id)
+        if self.ledger_mode(src_stage_id, stage=src_stage) == LEDGER_MODE_OFF:
+            return empty
         bindings = await self.ledger_bindings(requirement_id)
         src = next((b for b in bindings if (b.get("id") or "") == codebase_id), None)
         if src is None:
@@ -187,13 +230,22 @@ class LedgerGateMixin:
 
     async def render_interaction_ledger(self, requirement_id: str,
                                         codebase_id: str = None,
-                                        stage_id: str = None) -> str:
+                                        stage_id: str = None,
+                                        stage: Dict[str, Any] = None) -> str:
         """`{interaction_ledger}` 占位符的实际渲染值；台账为空 / 未启用 / 无系统 → 空串。
 
-        会过滤掉对端未绑定的悬空条目（见 `_ledger_entry_actionable`）。
+        阶段参与模式为 `off`（不涉及契约台账）时恒返回空串：提示词里那一节必须真的为空，
+        否则「流程编排里关掉了」只是 UI 上关了，模型照样读着一份它不该背的契约。
+        `stage` 可传有效管道里的阶段定义（run_stage 已持有），避免再读一次库。
         """
         if not self.ledger_enabled():
             return ""
+        if stage_id:
+            eff_stage = stage
+            if eff_stage is None:
+                eff_stage = await self.effective_stage(requirement_id, stage_id)
+            if self.ledger_mode(stage_id, stage=eff_stage) == LEDGER_MODE_OFF:
+                return ""
         entries = await self.get_ledger_entries(requirement_id)
         bound = {b.get("id") for b in (await self.ledger_bindings(requirement_id)) if b.get("id")}
         return render_ledger_projection(entries, codebase_id=codebase_id,

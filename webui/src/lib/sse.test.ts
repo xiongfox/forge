@@ -174,8 +174,53 @@ describe("connectStageRun · SSE 生命周期（A6）", () => {
     expect(h.onChunk.mock.calls.map((c) => c[0]).join("")).toBe("新事件");
   });
 
-  it("断线重连从已消费 cursor 续订，不把上一段正文重复派发", async () => {
+  // 回归：两类 409 曾被视为同一件事（一律「改订阅续看」）。跨用户 / 跨节点占用时
+  // 本机根本没有会话，去订阅只会 404 静默 —— 表现为「点了运行什么也没发生」。
+  it("409 = 需求被占用 → 上报 onLocked 并停手，绝不去订阅本机不存在的会话", async () => {
+    const body = {
+      detail: {
+        code: "requirement_locked",
+        message: "该需求正在执行：张三 于 2026-11-19 14:00:00 发起「product_design」，当前在 MacBook-A。",
+        holder: { requirement_id: "r1", holder_task_id: "t1", holder_user: "u1", status: "active" },
+      },
+    };
     const fetchMock = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => body } as unknown as Response);
+    vi.stubGlobal("fetch", fetchMock);
+    const h = makeHandlers();
+    const onLocked = vi.fn();
+
+    await connectStageRun({
+      stage: "product_design", requirementId: "r1", handlers: { ...h, onLocked },
+    });
+
+    expect(onLocked).toHaveBeenCalledTimes(1);
+    expect(onLocked.mock.calls[0][0].message).toContain("张三");
+    expect(onLocked.mock.calls[0][0].holder.holder_user).toBe("u1");
+    // 只有那一次 POST：没有再发 GET /stream，也没有把它当运行失败
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(h.onError).not.toHaveBeenCalled();
+  });
+
+  it("409 = 本机同阶段已在跑（code=stage_running）→ 仍改走订阅续看", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false, status: 409,
+        json: async () => ({ detail: { code: "stage_running", message: "正在运行中" } }),
+      } as unknown as Response)
+      .mockResolvedValueOnce(streamResponse([{ content: "补发" }, { done: true }]));
+    vi.stubGlobal("fetch", fetchMock);
+    const h = makeHandlers();
+    const onLocked = vi.fn();
+
+    await connectStageRun({ stage: "research", requirementId: "r1", handlers: { ...h, onLocked } });
+
+    expect(onLocked).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/stream?");
+  });
+
+  it("断线重连从已消费 cursor 续订，不把上一段正文重复派发", async () => {    const fetchMock = vi.fn()
       .mockResolvedValueOnce(streamResponse([{ content: "A" }, { content: "B" }]))
       .mockResolvedValueOnce({
         ok: true, status: 200, json: async () => ({ running: true }),

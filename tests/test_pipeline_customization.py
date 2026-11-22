@@ -124,6 +124,31 @@ async def test_default_pipeline_equals_catalog_order():
     assert (await orch.effective_pipeline())["order"] == CATALOG_ORDER
 
 
+async def test_roles_override_merges_into_effective_stage():
+    """执行角色覆盖（阶段模板播种写入）合并进生效阶段定义；空列表 = 未设置，不覆盖。
+
+    运行侧 resolve_persona / 提示词渲染读 effective 阶段 dict 的 roles——合并点
+    只在 effective_pipeline 一处（单一判据源），不得在 runners / render 各判一套。
+    """
+    orch, pdb = make_orch()
+    base_roles = list(orch.stages["research"].get("roles") or [])
+    new_roles = ["general_doc_writer"] if base_roles != ["general_doc_writer"] else ["product_designer"]
+
+    await pdb.save_stage_override(REQ, "research", {"roles": new_roles})
+    eff = await orch.effective_pipeline(REQ)
+    assert eff["stages"]["research"]["roles"] == new_roles
+
+    # 空列表 = 未设置 → 沿用 catalog 默认
+    await pdb.save_stage_override(REQ, "research", {"roles": []})
+    eff = await orch.effective_pipeline(REQ)
+    assert eff["stages"]["research"]["roles"] == base_roles
+
+    # 清除覆盖 → 恢复 catalog 默认
+    await pdb.save_stage_override(REQ, "research", {"roles": None})
+    eff = await orch.effective_pipeline(REQ)
+    assert eff["stages"]["research"]["roles"] == base_roles
+
+
 async def test_order_override_reorders_and_restores():
     """需求级 order 覆盖可改变顺序；清除覆盖后恢复原序。"""
     orch, pdb = make_orch()
@@ -247,6 +272,70 @@ def test_validate_custom_stage_fields():
     ok, err, _ = orch.validate_custom_stage(
         compliance_def(provider="not_registered"), REQ, provider_names={"ollama"})
     assert not ok and "注册表" in err
+
+
+def test_validate_custom_doc_stage_normalizes_roles_on_write():
+    """doc 阶段落库即写入合法 role，不再把 [] 存下去等运行期兜底。"""
+    from forge.doc_roles import DEFAULT_DOC_ROLE
+
+    orch, _ = make_orch()
+    # UI 已下线 roles 输入 → 请求体不带 roles
+    ok, err, d = orch.validate_custom_stage(compliance_def(), REQ)
+    assert ok, err
+    assert d["roles"] == [DEFAULT_DOC_ROLE]
+
+    # 显式给了空 roles 同样收敛
+    ok, err, d = orch.validate_custom_stage(compliance_def(roles=[]), REQ)
+    assert ok, err
+    assert d["roles"] == [DEFAULT_DOC_ROLE]
+
+    # 给了合法角色则保留
+    ok, err, d = orch.validate_custom_stage(
+        compliance_def(roles=["requirement_researcher"]), REQ)
+    assert ok, err
+    assert d["roles"] == ["requirement_researcher"]
+
+
+def test_validate_custom_multi_doc_roles_not_touched():
+    """multi_doc 的 roles 不参与执行（角色来自 phases[].role），前移不得误伤。"""
+    orch, _ = make_orch()
+    phases = [{"role": "compliance_checker", "prompt": "逐条核对 {requirement_content}"}]
+    ok, err, d = orch.validate_custom_stage(
+        compliance_def(kind="multi_doc", roles=[], phases=phases), REQ)
+    assert ok, err
+    # 仍是空：multi_doc 不写默认 doc 角色
+    assert d["roles"] == []
+    assert d["phases"][0]["role"] == "compliance_checker"
+
+
+def test_validate_custom_doc_persona_override():
+    """doc 阶段人格覆盖：strip + 保留内部换行；空白视为未设置；过长拒绝。"""
+    from forge.pipeline_service import PERSONA_OVERRIDE_MAX_CHARS
+
+    orch, _ = make_orch()
+    ok, err, d = orch.validate_custom_stage(
+        compliance_def(persona_override="  你是专属助手\n第 2 行  "), REQ)
+    assert ok, err
+    assert d["persona_override"] == "你是专属助手\n第 2 行"
+
+    # 纯空白 → 不落库
+    ok, _, d = orch.validate_custom_stage(compliance_def(persona_override="   "), REQ)
+    assert ok and "persona_override" not in d
+
+    # 过长 → 拒绝
+    ok, err, _ = orch.validate_custom_stage(
+        compliance_def(persona_override="x" * (PERSONA_OVERRIDE_MAX_CHARS + 1)), REQ)
+    assert not ok and "人格过长" in err
+
+
+def test_validate_multi_doc_drops_persona_override():
+    """multi_doc / shell 不消费人格覆盖，落库前清掉避免误导。"""
+    orch, _ = make_orch()
+    phases = [{"role": "compliance_checker", "prompt": "逐条核对 {requirement_content}"}]
+    ok, err, d = orch.validate_custom_stage(
+        compliance_def(kind="multi_doc", phases=phases, persona_override="不应保留"), REQ)
+    assert ok, err
+    assert "persona_override" not in d
 
 
 def test_dependency_cycle_detected():
@@ -577,3 +666,45 @@ async def test_build_upstream_design_follows_effective_pipeline():
     assert await orch._build_upstream_design(REQ, disabled) == "规划定稿"
     # 无已确认上游 → 空串（调用方转成可见错误，不静默跑）
     assert await orch._build_upstream_design(REQ, {"input_doc_types": []}) == ""
+
+
+async def test_phase_roles_override_binds_agent_not_task():
+    """子阶段角色绑定（multi_doc）：生效为 phases[].agent（换人设不换任务）。
+
+    - role 保留原值：提示词存储键 / {phase.*} 占位符锚点 / 依赖图键不变；
+    - agent = 绑定的新角色，运行侧 run_agent_stream 读它作人设；
+    - catalog 共享引用不得被污染（浅拷贝合并的正确性底线）。
+    """
+    orch, pdb = make_orch()
+    stage = orch.stages["design"]
+    assert stage.get("phases"), "design 应为 multi_doc（有子阶段）"
+    first = stage["phases"][0]
+    key = first["role"]
+    new_agent = "general_doc_writer" if key != "general_doc_writer" else "product_designer"
+
+    await pdb.save_stage_override(REQ, "design", {"phase_roles": {key: new_agent}})
+    eff = await orch.effective_pipeline(REQ)
+    eff_stage = eff["stages"]["design"]
+    bound = next(ph for ph in eff_stage["phases"] if ph["role"] == key)
+    assert bound["agent"] == new_agent, "人设写入 agent"
+    assert bound["role"] == key, "role（提示词键）不变"
+    # 未绑定的子阶段不带 agent
+    others = [ph for ph in eff_stage["phases"] if ph["role"] != key]
+    assert all("agent" not in ph for ph in others)
+
+    # catalog 不被污染：原 stages 里同一子阶段仍无 agent，role 依旧
+    assert "agent" not in first
+    assert first["role"] == key
+
+    # 空绑定 / 清除覆盖 → 恢复 catalog 原样（无 agent 字段）
+    await pdb.save_stage_override(REQ, "design", {"phase_roles": {}})
+    eff = await orch.effective_pipeline(REQ)
+    assert all("agent" not in ph for ph in eff["stages"]["design"]["phases"])
+    await pdb.save_stage_override(REQ, "design", {"phase_roles": None})
+    eff = await orch.effective_pipeline(REQ)
+    assert all("agent" not in ph for ph in eff["stages"]["design"]["phases"])
+
+    # doc 阶段无 phases：phase_roles 覆盖是 no-op
+    await pdb.save_stage_override(REQ, "research", {"phase_roles": {"main": "product_designer"}})
+    eff = await orch.effective_pipeline(REQ)
+    assert "phases" not in eff["stages"]["research"]

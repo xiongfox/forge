@@ -13,6 +13,7 @@ from typing import (
 )
 
 from .common import (
+    _FILE_EXT_METH,
     _ARROW_RE,
     _CATEGORY_RE,
     _FLOW_RE,
@@ -21,6 +22,7 @@ from .common import (
     _IFACE_RPC_CLASS_RE,
     _IFACE_RPC_METHOD_RE,
     _IFACE_TOPIC_RE,
+    _NON_HOST_CLS_RE,
     _NODE_RE,
     _split_top,
 )
@@ -193,6 +195,117 @@ def _derive_iface_code(iface: str) -> str:
     if not token:
         token = re.sub(r"[^A-Za-z0-9]", "", core) or "X"
     return token[:6].upper()
+
+# 路径归一前先剥掉「网关 / 版本 / 参数」这三类不改变端点身份的成分：
+# `/api/v1/pay/pos`、`/pay/pos`、`/pay/pos/{orderId}` 指的都是同一个 POS 支付端点。
+_GENERIC_PATH_SEGS = frozenset({
+    "api", "apis", "rest", "openapi", "open", "internal", "gateway", "gw",
+    "service", "services", "rpc", "web", "app", "gatewayapi",
+})
+
+_PATH_VAR_SEG_RE = re.compile(r"^(?:\{.*\}|:.*|\$.*|\[.*\]|<.*>)$")
+
+_VERSION_SEG_RE = re.compile(r"^v\d+$")
+
+def _path_key(path: str) -> Tuple[str, ...]:
+    """REST 路径归一：小写、去查询串、参数段记 `*`、剥网关/版本前缀。"""
+    segs: List[str] = []
+    for raw in re.split(r"[?#]", path or "")[0].split("/"):
+        s = raw.strip().lower()
+        if not s:
+            continue
+        segs.append("*" if _PATH_VAR_SEG_RE.match(s) else s)
+    while segs and (segs[0] in _GENERIC_PATH_SEGS or _VERSION_SEG_RE.match(segs[0])):
+        segs.pop(0)
+    return tuple(segs)
+
+def _paths_compatible(a: Tuple[str, ...], b: Tuple[str, ...]) -> bool:
+    """两个归一化路径是否可能指同一端点。
+
+    容忍三种正常写法差异：网关前缀写没写（`/jy-oms/pay/pos` vs `/pay/pos`）、
+    尾部参数段写没写（`/pay/pos` vs `/pay/pos/{orderId}`）、参数名不同（记作 `*`）。
+    只有**确证不同**（如 `/pay/pos` vs `/trade/sync`）才返回 False。
+    """
+    def _trim_vars(segs: Tuple[str, ...]) -> Tuple[str, ...]:
+        s = list(segs)
+        while s and s[-1] == "*":
+            s.pop()
+        return tuple(s)
+
+    a2, b2 = _trim_vars(a), _trim_vars(b)
+    if not a2 or not b2 or a2 == b2:
+        return True
+    short, long_ = (a2, b2) if len(a2) <= len(b2) else (b2, a2)
+    tail = long_[-len(short):]
+    # 逐段比，`*` 视为通配——参数段位置一致但名字不同（{orderId} / :id）不算不同端点
+    return all(x == y or "*" in (x, y) for x, y in zip(short, tail))
+
+def iface_identity(text: str) -> Tuple[str, str]:
+    """接口身份 `(kind, key)`，kind ∈ `rest` / `mq` / `rpc` / 空串（识别不出）。
+
+    与 `_extract_iface` 共用同一组正则与优先级（REST → MQ → RPC），保证「归并」与
+    「疑似重复」两处对同一段文字的口径一致；区别是这里额外给出**可比对的归一化键**：
+    REST 走路径、MQ 走 topic 名、RPC 走 `类.方法`（全小写、抹平分隔符）。
+
+    存在意义：`suspect_duplicates` 原先只看特征词重叠，于是「同一系统对 + 同一方向 +
+    都带 mchId/outTradeNo」就能把 `POST /pay/pos` 和 `POST /trade/sync` 判成疑似同一条
+    交互——两个端点的请求连接根本不同，这是明确的「不是同一条」证据，必须能判出来。
+    """
+    t = text or ""
+    m = _IFACE_REST_VERB_PATH_RE.search(t)
+    path = (m.group(1) if m else "") or ""
+    if not path:
+        mp = _IFACE_REST_PATH_RE.search(t)
+        path = (mp.group(0) if mp else "") or ""
+    if path:
+        return "rest", "/".join(_path_key(path))
+    m = _IFACE_TOPIC_RE.search(t)
+    if m:
+        return "mq", re.sub(r"[^a-z0-9]", "", (m.group(1) or "").lower())
+    m = _IFACE_RPC_METHOD_RE.search(t)
+    if m:
+        cls, _, meth = (m.group(1) or "").partition(".")
+        # `XxxRequest.pay()` / `XxxHandler.java` 都不是「哪个端点」——前者是 SDK 请求类的
+        # 用法，后者是文件名。当成接口身份只会把它们判成「代码中不存在」（实测 4 条误判）。
+        if _NON_HOST_CLS_RE.search(cls) or meth.lower() in _FILE_EXT_METH:
+            return "", ""
+        return "rpc", (m.group(1) or "").lower()
+    m = _IFACE_RPC_CLASS_RE.search(t)
+    if m:
+        return "rpc", re.sub(r"[^a-z0-9]", "", (m.group(1) or "").lower())
+    return "", ""
+
+def ifaces_compatible(a: str, b: str) -> bool:
+    """两段接口描述是否**可能**指同一条交互；False 只用于「确证不同」。
+
+    判定顺序（先松后严，宁可放过也不错杀——漏一条提示的代价远小于把两条不同契约
+    说成重复）：
+      - 任一识别不出身份 → True（无从比较）；
+      - 同步调用（REST/RPC）与消息（MQ）互比 → False（一次调用与一条消息不是一个对象）；
+      - REST ↔ REST：归一化路径不同且不构成前后缀 → False；
+      - MQ ↔ MQ：topic 名不同 → False；
+      - RPC ↔ RPC：类不同，或同类不同方法（两边都写全时） → False；
+      - REST ↔ RPC：同一端点的两种写法（`/pay/pos` 与 `PosPayController.posPay`），
+        键不可比 → True。
+    """
+    ka, va = iface_identity(a)
+    kb, vb = iface_identity(b)
+    if not ka or not kb:
+        return True
+    if (ka == "mq") != (kb == "mq"):
+        return False
+    if ka != kb:
+        return True
+    if ka == "rest":
+        return _paths_compatible(tuple(x for x in va.split("/") if x),
+                                 tuple(x for x in vb.split("/") if x))
+    if ka == "mq":
+        return va == vb
+    ca, _, ma = va.partition(".")
+    cb, _, mb = vb.partition(".")
+    if ca != cb:
+        return False
+    return not (ma and mb and ma != mb)
 
 def _is_category_only(text: str) -> bool:
     return (bool(text) and len(text) <= 14

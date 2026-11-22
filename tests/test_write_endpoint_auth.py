@@ -4,6 +4,11 @@
 背景：server.py 的全局 `auth_middleware` 已对所有 /api 请求强制登录（401），因此本门禁
 不检查「是否登录」，只检查「写操作是否做了恰当的二次授权」——admin 专属配置 /
 需求级协作可见性。漏加会导致任意已登录用户改全局配置或越权改他人需求。
+
+`_require_node`（agent 通道）同样算合格守卫：它校验的是「节点令牌 → 库里的节点记录」，
+比用户会话更严格（令牌哈希比对、吊销即时失效），且节点端点根本不接受用户会话。
+把它排除在外会让 `/api/agent/node/*` 这类端点被迫写成「先判 admin」——那反而错，
+因为执行节点不是人，也不该有管理员权限。
 """
 
 import ast
@@ -46,7 +51,7 @@ def _calls_guard(func_node):
         if isinstance(n, ast.Call):
             f = n.func
             name = f.attr if isinstance(f, ast.Attribute) else (f.id if isinstance(f, ast.Name) else None)
-            if name in ("_require_admin", "_require_requirement_access"):
+            if name in ("_require_admin", "_require_requirement_access", "_require_node"):
                 return True
     return False
 

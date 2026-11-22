@@ -219,7 +219,6 @@ async def test_concurrent_runs_keep_reflection_isolated(wired):
     orch._run_doc = fake_run_doc
     orch._reflect_on_acceptance = fake_reflect
     orch._probe_proxy = lambda: True
-    orch._realized_verdict = lambda *a, **k: asyncio.sleep(0, result=None)
     orch.default_provider = "ollama"
     orch.llm = type("L", (), {"default_provider": "ollama"})()
 
@@ -269,6 +268,28 @@ async def test_session_marked_error_when_run_produced_nothing():
     assert all(e.get("type") != "run_failed" for e in session.events)
 
 
+async def test_session_keeps_structured_failure_reason():
+    """P0-1 / M1-1：run_failed 带结构化 failure_reason 时须保留在会话上。
+
+    M1-2 的 stage_runs 埋点与「按 reason 分流统计」（拦截率≠失败率）依赖这个字段。
+    """
+    from forge.stage_run_manager import StageRunManager
+
+    class FatalOrch:
+        async def run_stage(self, stage, requirement_id, **kw):
+            yield {"type": "run_failed", "reason": "上游模型服务不可达（text）",
+                   "failure_reason": "upstream_error", "stage": stage}
+
+    mgr = StageRunManager()
+    mgr.orchestrator = FatalOrch()
+    session, existing = await mgr.start(REQ, "research")
+    assert existing is None
+    assert await _wait_terminal(session) == "error"
+    assert session.failure_reason == "upstream_error"
+    # 展示文案仍进 error（用户可见）
+    assert "不可达" in (session.error or "")
+
+
 async def test_session_stays_done_when_run_produced_output():
     from forge.stage_run_manager import StageRunManager
 
@@ -281,3 +302,65 @@ async def test_session_stays_done_when_run_produced_output():
     session, _ = await mgr.start(REQ, "research")
     assert await _wait_terminal(session) == "done"
     assert session.error is None
+
+
+async def test_run_manager_writes_stage_run_on_success(tmp_path):
+    """P0-4 / M1-2：_run 成功后必须落 stage_runs 终态记录（接线回归）。
+
+    单测 StageRunStore 与 compute_run_stats 不能证明 _run 真的调用了埋点——
+    这里注入真实文件 store，验证接线、attempt_no 覆盖写、终态字段齐全。
+    """
+    import asyncio
+    from forge.stage_run_manager import StageRunManager
+    from forge.store.runs_store import StageRunStore
+
+    class OkOrch:
+        async def run_stage(self, stage, requirement_id, **kw):
+            yield "正文"
+
+    store = StageRunStore(state_dir=str(tmp_path))
+    mgr = StageRunManager()
+    mgr.orchestrator = OkOrch()
+    mgr.run_store = store
+    session, _ = await mgr.start(REQ, "research", provider="vllm", model="chat-nothink")
+    assert await _wait_terminal(session) == "done"
+    # 等埋点协程落盘（_record_run 是 await 的，但 _mark 的 finished_at 用 ensure_future）
+    await asyncio.sleep(0.05)
+
+    rec = await store.get_run(session.attempt_no)
+    assert rec is not None, "成功后未落 stage_runs 记录"
+    assert rec["status"] == "done"
+    assert rec["outcome"] == "success"
+    assert rec["planned_provider"] == "vllm"
+    assert rec["planned_model"] == "chat-nothink"
+    assert "served_by.actual" in rec["pending_fields"]  # 未采集字段显式标注
+    # 三次覆盖写只留一行
+    assert len(list(tmp_path.glob("*.json"))) == 1
+
+
+async def test_run_manager_writes_failed_with_reason(tmp_path):
+    """P0-4 / M1-2：run_failed → stage_runs failed + 结构化 reason。"""
+    import asyncio
+    from forge.stage_run_manager import StageRunManager
+    from forge.store.runs_store import StageRunStore
+
+    class FatalOrch:
+        async def run_stage(self, stage, requirement_id, **kw):
+            yield {"type": "run_failed", "reason": "超时",
+                   "failure_reason": "timeout", "stage": stage}
+
+    store = StageRunStore(state_dir=str(tmp_path))
+    mgr = StageRunManager()
+    mgr.orchestrator = FatalOrch()
+    mgr.run_store = store
+    session, _ = await mgr.start(REQ, "research")
+    assert await _wait_terminal(session) == "error"
+    await asyncio.sleep(0.05)
+
+    rec = await store.get_run(session.attempt_no)
+    assert rec["outcome"] == "failed"
+    assert rec["failure_reason"] == "timeout"
+
+    stats = await store.stats(REQ)
+    assert stats["failed"] == 1
+    assert stats["failure_rate"] == 1.0  # 唯一终态是 failed，分母=1

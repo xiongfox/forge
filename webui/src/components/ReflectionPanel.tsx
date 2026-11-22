@@ -1,4 +1,4 @@
-import { cn } from "../lib/utils";
+import { cn, fmtDate } from "../lib/utils";
 import type { StageReflection } from "../lib/api";
 import { CheckCircle2, XCircle, Sparkles, ScanSearch, AlertTriangle, Hammer } from "lucide-react";
 
@@ -150,7 +150,7 @@ export function ReflectionPanel({
     <div className="rounded-lg border border-border bg-card p-3 space-y-2.5">
       {/* 标题 + 整体判定徽章 + 满足计数 */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-1.5 text-[12.5px] font-bold text-muted-foreground">
+        <div className="flex items-center gap-1.5 text-[13px] font-bold text-muted-foreground">
           <ScanSearch className="h-4 w-4 text-brand" />
           验收反思
         </div>
@@ -164,7 +164,7 @@ export function ReflectionPanel({
           {meta.label}
         </span>
         {items.length > 0 && (
-          <span className="text-[11.5px] text-muted-foreground">
+          <span className="text-[12px] text-muted-foreground">
             满足 {items.length - eff.unmet}/{items.length} 条验收标准
             {eff.unmet > 0 && `，${eff.unmet} 条待完善`}
           </span>
@@ -198,14 +198,14 @@ export function ReflectionPanel({
 
       {/* 一句话整体结论 */}
       {eff.summary && (
-        <p className="text-[12.5px] leading-relaxed text-muted-foreground">{eff.summary}</p>
+        <p className="text-[13px] leading-relaxed text-muted-foreground">{eff.summary}</p>
       )}
 
       {/* 逐条验收标准判定 */}
       {items.length > 0 && (
         <ul className="space-y-1.5">
           {items.map((it, i) => (
-            <li key={i} className="flex gap-2 text-[12.5px] leading-relaxed">
+            <li key={i} className="flex gap-2 text-[13px] leading-relaxed">
               {it.met ? (
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
               ) : (
@@ -220,7 +220,7 @@ export function ReflectionPanel({
                 {it.source && SOURCE_META[it.source] && (
                   <span
                     className={cn(
-                      "ml-1.5 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ring-1 align-middle",
+                      "ml-1.5 inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold ring-1 align-middle",
                       SOURCE_META[it.source].cls
                     )}
                     title={
@@ -271,13 +271,13 @@ export function ReflectionPanel({
               验收裁判
               <code className="rounded bg-muted px-1 py-px">{reviewerLabel}</code>
               {reviewerExec && (
-                <span className="inline-flex items-center rounded px-1 py-0.5 text-[10px] text-foreground/70 bg-muted/70 ring-1 ring-border">
+                <span className="inline-flex items-center rounded px-1 py-0.5 text-[11px] text-foreground/70 bg-muted/70 ring-1 ring-border">
                   {reviewerExec}
                 </span>
               )}
               {reviewerDegraded && (
                 <span
-                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-amber-700 bg-amber-50 ring-1 ring-amber-200"
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-semibold text-amber-700 bg-amber-50 ring-1 ring-amber-200"
                   title="验收执行器启动失败（CLI 未安装 / 预算超限 / 代理不可达），已自动降级为自研同模型重跑；结论有效，但执行方式与配置不一致"
                 >
                   <AlertTriangle className="h-3 w-3" />
@@ -285,7 +285,7 @@ export function ReflectionPanel({
                 </span>
               )}
               {reviewerIndependent === true && (
-                <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200">
+                <span className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-semibold text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200">
                   <CheckCircle2 className="h-3 w-3" />
                   独立裁判
                 </span>
@@ -297,7 +297,7 @@ export function ReflectionPanel({
                 <span className="inline-flex flex-wrap items-center gap-1">
                   <span
                     title="本轮验收由与生成相同的模型判定，结论可能存在自评偏差；下方「模型方案」可调整下一轮的配置"
-                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium text-muted-foreground bg-muted ring-1 ring-border"
+                    className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-medium text-muted-foreground bg-muted ring-1 ring-border"
                   >
                     本轮为同模型自评
                   </span>
@@ -305,7 +305,7 @@ export function ReflectionPanel({
                     <button
                       type="button"
                       onClick={onEditModelPlan}
-                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold text-info-text hover:bg-info-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] font-semibold text-info-text hover:bg-info-soft focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
                       title="展开本阶段的「模型方案」配置，调整下一轮的验收模型"
                     >
                       去修改 ↗
@@ -316,7 +316,7 @@ export function ReflectionPanel({
             </span>
           )}
           {reviewerLabel && reflection.generated_at && <span> · </span>}
-          {reflection.generated_at && <span>{new Date(reflection.generated_at).toLocaleString("zh-CN")}</span>}
+          {reflection.generated_at && <span>{fmtDate(reflection.generated_at)}</span>}
           {reflection.revalidated_at && (
             <span className="text-emerald-600 dark:text-emerald-400">
               · 决策确认后已重验未达标项

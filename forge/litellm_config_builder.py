@@ -7,13 +7,13 @@
   - 上游密钥只在 model_list 的 litellm_params.api_key 里（服务端、按模型路由），
     不再随请求体下发（F5）；本地代理不做自身授权（无 master_key），与上游密钥解耦（F3）。
   - 云厂商（category=cloud）若未配置密钥则跳过其路由条目，避免永不生效的占位配置（F6）。
-  - 统一 ${ENV} 插值（仅本处 + llm_client._expand_env 两套逻辑一致，F10）。
+  - 统一 ${ENV} 插值收口到 env_expand.expand_env（本模块与 llm_client 共用一份，F10）。
 
 别名方案（同时服务两条路径）：
   - 自研(self) 路径：请求模型名 = "<provider>/<model>"（如 ollama/chat），由 forge
     侧路由时使用；代理按此别名查 model_list → 转发上游。
   - 执行器(shell, claude) 路径：Claude Code 向 /v1/messages 发的模型名是「裸别名」
-    （如 chat / qwen2.5-72b-instruct），故 claude_cli 供应商的模型条目用裸别名登记；
+    （如 chat / sonnet），故 claude_cli 供应商的模型条目用裸别名登记；
     其真实后端通过「全局模型→后端索引」解析（见 _build_backend_registry）。
 """
 
@@ -24,8 +24,19 @@ from typing import Dict, List, Optional
 
 import yaml
 
+from .env_expand import expand_env
+
 # providers.yaml 相对本文件 (forge/) 的路径
 DEFAULT_PROVIDERS_PATH = Path(__file__).parent.parent / "config" / "providers.yaml"
+
+# 代理侧重试默认值（P1-0 / M0-1）：litellm 1.106.0 未设 litellm.num_retries 时回落到
+# openai.DEFAULT_MAX_RETRIES=2 —— 每次 forge 请求会打 3 次上游。对本地/长文档后端而言，
+# 超时重试会把僵尸请求翻倍（Ollama NUM_PARALLEL=1 下直接堵死队列），且失败 token 不记账。
+# 因此默认 0：所有派生路由（自研 namespaced / 执行器裸名 / 档位回退）都拿到 num_retries=0；
+# provider 可在 providers.yaml 显式配 proxy_num_retries 覆盖（仅当需要恢复重试时）。
+# 注意：litellm 尊重 per-deployment 的 num_retries=0（router.py:5096 优先取 kwargs/部署值，
+# :5781 对 0 显式 opt-out），故写在 model_list 的 litellm_params 是有效回路。
+DEFAULT_PROXY_NUM_RETRIES = 0
 
 # LLM 代理配置文件：本机 LLM 配置的「保存处」（看板「LLM 配置页」/ api/litellm-config
 # 直接读写此文件）。通用设置（如 dangerously_permit_weak_or_unset_master_key）统一从此处读取，
@@ -34,18 +45,8 @@ LITELLM_CONFIG_PATH = Path(__file__).parent.parent / "config" / "litellm_config.
 
 
 def _expand_env(val: str) -> str:
-    """支持 ${VAR} 与 ${VAR:-默认值} 插值，与 llm_client._expand_env 行为一致（F10）。"""
-    if not isinstance(val, str):
-        return val
-
-    def repl(m: "re.Match") -> str:
-        expr = m.group(1)
-        if ":-" in expr:
-            var, default = expr.split(":-", 1)
-            return os.environ.get(var, default)
-        return os.environ.get(expr, "")
-
-    return re.sub(r"\$\{([^}]+)\}", repl, val)
+    """兼容别名：实现已收口到 `forge/env_expand.py`（F10，与 llm_client 共用一份）。"""
+    return expand_env(val)
 
 
 def _load_providers(providers_path: Path):
@@ -85,6 +86,15 @@ def _normalize(name: str, p: dict) -> dict:
         "small_fast_model": p.get("small_fast_model", ""),
         "model_aliases": p.get("model_aliases", {}) or {},
         "models": p.get("models", []) or [],
+        # 调用参数透传（生成 model_list 时写入 litellm_params）：
+        # timeout → request_timeout（缺省时代理用 600s 硬超时，本地大模型反思会超）；
+        # proxy_num_retries → num_retries（本地模型超时后僵尸请求堵死 Ollama 队列，须 0）。
+        "timeout": p.get("timeout"),
+        # 缺省落 0（而非 None）：确保未显式配置的供应商也拿到 num_retries=0，
+        # 避免 litellm 默认重试 2 次（每次请求 3 次上游）。显式配置值仍优先。
+        "proxy_num_retries": (p.get("proxy_num_retries")
+                              if p.get("proxy_num_retries") is not None
+                              else DEFAULT_PROXY_NUM_RETRIES),
     }
 
 
@@ -132,6 +142,13 @@ def _build_backend_registry(providers: Dict[str, dict],
                 "real_model": real,
                 "api_base": p["provider_url"],
                 "api_key": p.get("upstream_api_key", ""),
+                # 调用参数（request_timeout / num_retries）：执行器裸名路由经此透传，
+                # 与自研分支的 lp_tuning 同源（都来自 providers.yaml 供应商块）。
+                "call_tuning": {
+                    **({"request_timeout": p["timeout"]} if p.get("timeout") else {}),
+                    **({"num_retries": p["proxy_num_retries"]}
+                       if p.get("proxy_num_retries") is not None else {}),
+                },
             }
     return reg
 
@@ -170,17 +187,26 @@ def build_model_list(providers: Dict[str, dict],
                     )
                     continue
                 lp = {"model": f"{backend['litellm_provider']}/{backend['real_model']}",
-                      "api_base": backend["api_base"], "drop_params": True}
+                      "api_base": backend["api_base"], "drop_params": True,
+                      **(backend.get("call_tuning") or {})}
                 if backend.get("api_key"):
                     lp["api_key"] = backend["api_key"]
                 model_list.append({"model_name": m, "litellm_params": lp})
         else:
             # 自研(openai)路径：namespaced 别名 <provider>/<model> → 真实后端。
             has_backend = bool(p.get("provider_url"))
+            # 供应商级调用参数透传：timeout → LiteLLM request_timeout（不透传时代理用
+            # 默认 600s 硬超时——本地大模型反思含思考输出实测会超）；proxy_num_retries
+            # → num_retries（本地模型超时后 Ollama 仍会把僵尸请求跑完堵死队列，必须 0）。
+            lp_tuning: dict = {}
+            if p.get("timeout"):
+                lp_tuning["request_timeout"] = p["timeout"]
+            if p.get("proxy_num_retries") is not None:
+                lp_tuning["num_retries"] = p["proxy_num_retries"]
             for m in models:
                 real = (p.get("model_aliases") or {}).get(m, m)
                 prefix = p["litellm_provider"]
-                lp = {"model": f"{prefix}/{real}", "drop_params": True}
+                lp = {"model": f"{prefix}/{real}", "drop_params": True, **lp_tuning}
                 if has_backend:
                     lp["api_base"] = p["provider_url"]
                 # 上游密钥：云厂商空密钥 → 跳过（F6），不再登记永不生效的占位路由。
@@ -204,6 +230,7 @@ def build_model_list(providers: Dict[str, dict],
                     "model": f"{lan_primary['litellm_provider']}/{lan_primary['real_model']}",
                     "api_base": lan_primary["api_base"],
                     "drop_params": True,
+                    **(lan_primary.get("call_tuning") or {}),
                     **({"api_key": lan_primary["api_key"]} if lan_primary.get("api_key") else {}),
                 },
             })
@@ -234,7 +261,7 @@ def validate_api_bases(model_list: List[dict],
         warnings.append(
             f"上游地址 {base!r} 仍是占位符或未配置，受影响路由：{preview}。"
             "请在 config/providers.yaml 填真实上游地址（开源基线用 .env 的 "
-            "FORGE_LAN_GATEWAY_URL 注入）或在「供应商维护」中修改，并重启代理；"
+            "FORGE_LAN_GATEWAY_URL 注入）或在「供应商维护」中修改并保存（代理会自动重载）；"
             "否则落到该地址的路由都会返回 500 Connection error。"
         )
     return warnings
@@ -294,12 +321,18 @@ def write_runtime_config(out_path: Path, providers_path: Path = None,
     cfg = build_config(providers_path, allow_client_side=allow_client_side)
     header = (
         "# 本文件由 litellm_config_builder 自动生成（源：config/providers.yaml）。\n"
-        "# 不要手工编辑 —— 改供应商/模型请改 providers.yaml 后重启代理。\n"
+        "# 不要手工编辑 —— 改供应商/模型请改 providers.yaml（代理监听本文件自动重载）。\n"
         "# 路由事实单一来源：providers.yaml。\n"
     )
     body = {k: v for k, v in cfg.items() if not k.startswith("_")}
     text = header + yaml.safe_dump(body, sort_keys=False, allow_unicode=True, default_flow_style=False)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    # 幂等：内容未变则不落盘。代理以 --reload 监听本文件，uvicorn 的 spawn worker
+    # 重启时会重新执行 run_litellm.py → 再次调用本函数；若无条件 write_text，mtime
+    # 每次都被刷新，watchdog 会再次触发 reload，形成无限重载循环。内容相同即跳过，
+    # 只有 providers.yaml 真正变化（API 保存配置后）才写盘、才触发一次 reload。
+    if out_path.exists() and out_path.read_text(encoding="utf-8") == text:
+        return cfg
     out_path.write_text(text, encoding="utf-8")
     os.chmod(out_path, 0o600)
     return cfg

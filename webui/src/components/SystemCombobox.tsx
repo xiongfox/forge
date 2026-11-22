@@ -34,7 +34,7 @@ export function SystemCombobox({
   const isExternal = !!trimmed && !options.some((o) => o.trim() === trimmed);
   return (
     <label className="block space-y-1">
-      <span className="text-[11.5px] font-semibold text-amber-900">{label}</span>
+      <span className="text-[12px] font-semibold text-amber-900">{label}</span>
       <span className="relative block">
         <input
           list={listId}
@@ -52,7 +52,7 @@ export function SystemCombobox({
         </datalist>
       </span>
       <span
-        className={`block text-[10.5px] ${isExternal ? "text-amber-700" : "text-muted-foreground"}`}
+        className={`block text-[11px] ${isExternal ? "text-amber-700" : "text-muted-foreground"}`}
       >
         {isExternal
           ? "列表外名称按外部系统记录：方向可保存，但不参与门禁"

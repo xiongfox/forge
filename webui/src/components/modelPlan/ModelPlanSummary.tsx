@@ -1,4 +1,5 @@
 import { Loader2, Sparkles } from "lucide-react";
+import { Button } from "../ui";
 
 /**
  * 「模型方案」默认态：一行 36px 只读摘要，把两行 8 个 select 的信息压成
@@ -37,16 +38,16 @@ export function ModelPlanSummary({
       <span className="text-fg-3" aria-hidden="true">·</span>
       <span className="inline-flex items-center gap-1">
         <span className="font-semibold text-info-text">执行</span>
-        <code className="rounded bg-muted px-1 py-px text-[10.5px] text-foreground/80">{execText}</code>
+        <code className="rounded bg-muted px-1 py-px text-[11px] text-foreground/80">{execText}</code>
       </span>
       <span className="text-fg-3" aria-hidden="true">·</span>
       <span className="inline-flex items-center gap-1">
         <span className="font-semibold text-emerald-700 dark:text-emerald-400">验收</span>
-        <code className="rounded bg-muted px-1 py-px text-[10.5px] text-foreground/80">{reviewText}</code>
+        <code className="rounded bg-muted px-1 py-px text-[11px] text-foreground/80">{reviewText}</code>
       </span>
       {hasReviewer && (
         <span
-          className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-fg-2 ring-1 ring-border"
+          className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-fg-2 ring-1 ring-border"
           title={independent
             ? "裁判模型与执行模型不同源，判定更可信"
             : "按当前配置，下一轮验收将与生成共用同一模型，可能存在自评偏差；展开配置可换模型"}
@@ -56,20 +57,23 @@ export function ModelPlanSummary({
         </span>
       )}
       {busy && (
-        <span role="status" className="inline-flex items-center gap-1 text-[10px] text-info-text">
+        <span role="status" className="inline-flex items-center gap-1 text-[11px] text-info-text">
           <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
           保存中
         </span>
       )}
-      <button
-        type="button"
+      {/* 行内密集档（Button xs=24px）：摘要条整体只有 36px，摘要按钮不能占满行高。
+          ghost 的弱化色与旧的 foreground/70 视觉相当；焦点环由全局 :focus-visible 兜底。 */}
+      <Button
+        size="xs"
+        variant="ghost"
+        className="ml-auto font-medium"
         onClick={onToggle}
         aria-expanded={open}
         aria-controls={configId}
-        className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-foreground/70 hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
       >
         {open ? "收起配置 ⌃" : "展开配置 ⌄"}
-      </button>
+      </Button>
     </div>
   );
 }

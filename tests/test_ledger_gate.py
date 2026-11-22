@@ -76,25 +76,27 @@ async def test_projection_visible_to_peer_after_ingest_and_confirm(seeded):
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
     await orch.sync_ledger_from_research(REQ, CB_PAY)
     entries = await orch.get_ledger_entries(REQ)
-    # 干净条目（deduct/cancel/refund）方向 + 代码依据齐全 → 自动确认，对端立即可见
-    confirmed_ids = {e["id"] for e in entries if e["status"] == "confirmed"}
-    assert len(confirmed_ids) == 3
-    assert all(e["id"] in confirmed_ids
-               for e in entries if e["iface"] != "topic: order.paid")
-    # 争议条目（topic: order.paid）未确认 → 不投影到对端，避免把未拍板契约当事实
-    conflict = next(e for e in entries if e["iface"] == "topic: order.paid")
-    assert conflict["status"] == "conflict"
+    by_iface = {e["iface"]: e for e in entries}
+    # 只有「双方代码都佐证」的契约能直接投影：deduct / cancel 两侧路径都在各自仓库命中
+    assert by_iface["POST /api/pay/deduct"]["status"] == "confirmed"
+    assert by_iface["POST /api/pay/cancel"]["status"] == "confirmed"
     text = await orch.render_interaction_ledger(REQ, CB_PAY, "plan")
-    assert f"**[{conflict['id']}]**" not in text
-    for cid in confirmed_ids:
-        assert f"**[{cid}]**" in text
-    # 裁决争议条目（版本 +1、状态已确认）后 → 对端也看得到
+    assert f"**[{by_iface['POST /api/pay/deduct']['id']}]**" in text
+    assert f"**[{by_iface['POST /api/pay/cancel']['id']}]**" in text
+    # 单侧证据（refund 只给支付侧路径）与争议条目未闭环 → 不投影
+    for iface in ("POST /api/pay/refund", "topic: order.paid"):
+        assert f"**[{by_iface[iface]['id']}]**" not in text
+
+    # 人工确认（单侧契约由被调方「支付系统」确认；争议由订单系统裁决）后 → 对端可见
     await orch.confirm_interaction_entry(
-        REQ, conflict["id"],
+        REQ, by_iface["POST /api/pay/refund"]["id"], codebase_id=CB_PAY)
+    await orch.confirm_interaction_entry(
+        REQ, by_iface["topic: order.paid"]["id"],
         resolution="支付侧补齐 tradeNo，按 tradeNo 去重，至少一次投递",
         codebase_id=CB_ORDER)
     text2 = await orch.render_interaction_ledger(REQ, CB_PAY, "plan")
-    assert f"**[{conflict['id']}]**" in text2
+    for iface in by_iface:
+        assert f"**[{by_iface[iface]['id']}]**" in text2
 
 
 # ---------------------------------------------------------------------------
@@ -105,10 +107,14 @@ async def test_gate_blocks_unclosed_then_allows_after_confirm(seeded):
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
     await orch.sync_ledger_from_research(REQ, CB_PAY)
 
-    # 干净条目（deduct/cancel/refund）方向 + 代码依据齐全 → 自动确认，不拦门禁；
-    # 仅争议条目（topic: order.paid，两侧描述不一致）归被调方（订单系统）拦截。
+    # 双方都报过且两侧代码都能佐证 → 自动闭环（deduct / cancel）；单侧证据的停在待确认，
+    # 并按「契约归被调方」路由：refund 的被调方是支付系统。
     entries = await orch.get_ledger_entries(REQ)
-    conflict = next(e for e in entries if e["iface"] == "topic: order.paid")
+    by_iface = {e["iface"]: e for e in entries}
+    conflict = by_iface["topic: order.paid"]
+    assert by_iface["POST /api/pay/deduct"]["status"] == "confirmed"
+    assert by_iface["POST /api/pay/cancel"]["status"] == "confirmed"
+    assert by_iface["POST /api/pay/refund"]["status"] == "draft"
     assert conflict["status"] == "conflict"
 
     gate_order = await orch.check_ledger_gate(REQ, "plan", CB_ORDER)
@@ -120,10 +126,17 @@ async def test_gate_blocks_unclosed_then_allows_after_confirm(seeded):
     assert all(e["status"] == "conflict" for e in gate_order["entries"])
     # 未闭环项同时以「待确认事项」形态给出，供前端复用同一套卡片
     assert all(it["stage"] == "interaction_ledger" for it in gate_order["items"])
-    # 对照：支付系统作为被调方的条目均为干净（已自动确认）→ 放行，不会误拦调用方
+
+    # 支付系统是被调方 → refund 由它确认；未确认前必须拦住它（旧口径会静默放行）
+    gate_pay = await orch.check_ledger_gate(REQ, "plan", CB_PAY)
+    assert gate_pay["ok"] is False
+    assert {e["iface"] for e in gate_pay["entries"]} == {"POST /api/pay/refund"}
+
+    # 确认后 → 两侧分别放行
+    await orch.confirm_interaction_entry(
+        REQ, by_iface["POST /api/pay/refund"]["id"], codebase_id=CB_PAY)
     assert (await orch.check_ledger_gate(REQ, "plan", CB_PAY))["ok"] is True
 
-    # 裁决争议条目后 → 订单系统也放行
     await orch.confirm_interaction_entry(
         REQ, conflict["id"],
         resolution="支付侧补齐 tradeNo，按 tradeNo 去重，至少一次投递",

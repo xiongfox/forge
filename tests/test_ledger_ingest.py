@@ -17,6 +17,7 @@ import pytest
 from forge.stage_gate import UpstreamPendingError
 from forge.stage_ledger import (
     LEDGER_TABLE_HEADER,
+    contract_missing,
     parse_ledger_rows,
     render_ledger_doc,
     render_ledger_projection,
@@ -45,29 +46,42 @@ def _ifaces(entries):
 async def test_ingest_merges_consistent_flags_conflict_and_adds(seeded):
     orch = seeded
     first = await orch.sync_ledger_from_research(REQ, CB_ORDER)
+    # 订单系统的 4 行里 3 行是它的出向调用（deduct / cancel / refund）；order.paid 的方向
+    # 是支付系统 → 订单系统，属于「对端调我」——P1 起由支付侧申报，本侧只留候选线索。
     assert first["added"] == 3 and first["conflict"] == 0
 
     second = await orch.sync_ledger_from_research(REQ, CB_PAY)
     entries = await orch.get_ledger_entries(REQ)
     by_iface = {e["iface"]: e for e in entries}
 
-    # 四条交互一条不丢：两侧共有的两条 + 各自独有的一条 + 另一侧独有的一条
+    # 四条正式契约：各自申报的出向调用（订单 3 条 + 支付 1 条）。
+    # 两侧都写同一交互时按方向归并成一条，不会变成「A→B、B→A」两份。
     assert _ifaces(entries) == {
         "POST /api/pay/deduct", "topic: order.paid",
         "POST /api/pay/cancel", "POST /api/pay/refund",
     }
-    # 一致归并：两侧描述相同且契约完整（方向 + 证据齐全）→ 自动确认，不误判争议
+    # 一致归并：两侧描述相同，且两侧代码都能佐证（order-core / pay-core 各在其仓库存在）
+    # → 自动确认，不误判争议
     assert by_iface["POST /api/pay/deduct"]["status"] == "confirmed"
     assert by_iface["POST /api/pay/deduct"]["version"] == 1
+    assert (by_iface["POST /api/pay/deduct"]["evidence_sides"].keys()
+            == {CB_ORDER, CB_PAY})
     # 差异 → 争议：detail 保留双方描述，版本 +1
     conflict = by_iface["topic: order.paid"]
     assert conflict["status"] == "conflict"
     assert conflict["version"] == 2
     assert "|||" in conflict["detail"]
     assert "未携带 tradeNo" in conflict["detail"]
-    # 各自新增（契约完整）→ 同样自动确认
+    # cancel 这一行在「契约要点」里同时给了订单侧（PayClient）与支付侧（PayCancelController）
+    # 的真实路径，两侧仓库都命中 → 满足「双方代码佐证」，自动确认（与“谁做的调研”无关）
     assert by_iface["POST /api/pay/cancel"]["status"] == "confirmed"
-    assert by_iface["POST /api/pay/refund"]["status"] == "confirmed"
+    assert (by_iface["POST /api/pay/cancel"]["evidence_sides"].keys()
+            == {CB_ORDER, CB_PAY})
+    # refund 只给了订单侧路径、支付侧没申报 → 单侧证据，停在待确认（不承认单侧自证），
+    # 缺口写得出来：缺的是「支付系统侧代码依据」。
+    assert by_iface["POST /api/pay/refund"]["status"] == "draft"
+    missing = contract_missing(by_iface["POST /api/pay/refund"])
+    assert any("支付系统" in m and "代码依据" in m for m in missing)
     assert second["added"] == 1 and second["conflict"] == 1
 
     # ID 规则：自增唯一键 C-N（依赖/链路关系由 flow + caller/callee 表达，不编码进 ID）
@@ -84,7 +98,7 @@ async def test_ingest_is_idempotent(seeded):
     assert again["skipped"] == "unchanged"
     state2 = await orch.get_ledger_state(REQ)
     assert state1["revision"] == state2["revision"]
-    # 水位线不变、条目数不变
+    # 水位线不变、条目数不变（3 条出向契约；order.paid 是入向候选，不计入 entries）
     assert len(state1["entries"]) == len(state2["entries"]) == 3
 
 
@@ -95,21 +109,28 @@ async def test_removed_entry_reingest_keeps_unique_ids():
     orch.state.put("research", CB_ORDER, RESEARCH_ORDER, status="confirmed")
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
     state = await orch.get_ledger_state(REQ)
-    removed = next(e for e in state["entries"] if e["iface"] == "topic: order.paid")
+    removed = next(e for e in state["entries"] if e["iface"] == "POST /api/pay/cancel")
     # 人为删掉一条（模拟历史数据修正）
     state["entries"] = [e for e in state["entries"] if e["id"] != removed["id"]]
     await orch._save_ledger_state(REQ, state)
-    orch.state.put("research", CB_PAY, RESEARCH_PAY, status="confirmed")
-    await orch.sync_ledger_from_research(REQ, CB_PAY)
+    # 内容微调触发重解析（水位线变了才会重新入账）
+    orch.state.put("research", CB_ORDER, RESEARCH_ORDER + "\n（复核无变化）", status="confirmed")
+    await orch.sync_ledger_from_research(REQ, CB_ORDER)
     entries = await orch.get_ledger_entries(REQ)
     ids = [e["id"] for e in entries]
     # 存活条目 ID 唯一且均为合法 C-N
     assert len(ids) == len(set(ids))
     assert all(eid.startswith("C-") and eid[2:].isdigit() for eid in ids)
-    # 被删条目重新入账 → 契约内容重新出现（自增下 ID 可能变化，但内容稳定）
-    assert "topic: order.paid" in _ifaces(entries)
-    # PAY 独有条目照常入账
-    assert "POST /api/pay/refund" in _ifaces(entries)
+    # 被删条目重新入账 → 契约内容重新出现（自增不回收 → ID 变新）
+    assert "POST /api/pay/cancel" in _ifaces(entries)
+    assert next(e for e in entries
+                if e["iface"] == "POST /api/pay/cancel")["id"] != removed["id"]
+    # 对端入账不会把入向线索顶成契约：order.paid 由支付侧申报，本侧那条只作佐证。
+    orch.state.put("research", CB_PAY, RESEARCH_PAY, status="confirmed")
+    await orch.sync_ledger_from_research(REQ, CB_PAY)
+    paid = [e for e in await orch.get_ledger_entries(REQ)
+            if e["iface"] == "topic: order.paid"]
+    assert len(paid) == 1
 
 
 async def test_reingest_fixes_stale_peer_when_direction_completes():
@@ -260,6 +281,7 @@ async def test_confirm_stage_triggers_ingest(orch):
     orch.state.put("research", CB_ORDER, compliant, status="draft")
     await orch.confirm_stage(REQ, "research", codebase_id=CB_ORDER)
     entries = await orch.get_ledger_entries(REQ)
+    # 只有订单系统确认过：3 条出向契约（deduct / cancel / refund）；order.paid 是入向
     assert len(entries) == 3
     assert (await orch.get_ledger_state(REQ))["revision"] == 1
 

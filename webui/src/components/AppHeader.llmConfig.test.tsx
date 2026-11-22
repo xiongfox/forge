@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { AppHeader } from "./AppHeader";
 import { ProviderDialog } from "./ProviderDialog";
 import { api, type User } from "../lib/api";
@@ -58,5 +58,196 @@ describe("LLM 配置弹窗的空清单兜底", () => {
     expect(getProvider).not.toHaveBeenCalled();
     // 空态自动处于新增模式，且不会展示点了无反应的「取消新增」
     expect(screen.queryByText("取消新增")).toBeNull();
+  });
+});
+
+// 窗口大小 / 输出上限：LLM 配置页必须可见、可改、可清空。
+// 之前这两个值只能手改 providers.yaml，界面完全看不到，用户按过期的 32768 排查了很久。
+describe("LLM 配置弹窗的窗口预算字段", () => {
+  const info = {
+    name: "vllm", label: "vllm", category: "lan", type: "openai",
+    default_model: "chat", has_api_key: true, models: ["chat"],
+    context_limit: 262144, max_tokens: 32000,
+  };
+  const detail = {
+    ...info,
+    base_url: "http://127.0.0.1:4000", proxy_url: "http://127.0.0.1:4000",
+    provider_url: "http://192.0.2.10:4000/v1", route: "proxy",
+    api_key_masked: "sk-****",
+  };
+
+  it("展示当前窗口，并在修改后随保存提交", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    const save = vi.spyOn(api, "saveProvider").mockResolvedValue({ ok: true } as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    const win = (await screen.findByPlaceholderText("如 262144；留空 = 不启用预检")) as HTMLInputElement;
+    expect(win.value).toBe("262144");
+    expect((screen.getByPlaceholderText("如 32000；留空 = 用默认值") as HTMLInputElement).value).toBe("32000");
+    // 列表里窗口一眼可见（256k 而非一长串数字）
+    expect(screen.getByText("256k")).toBeInTheDocument();
+
+    fireEvent.change(win, { target: { value: "131072" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(save).toHaveBeenCalledWith("vllm", expect.objectContaining({ context_limit: 131072 }));
+  });
+
+  it("清空窗口输入 → 提交 0（后端整行删除，回到不预检）", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    const save = vi.spyOn(api, "saveProvider").mockResolvedValue({ ok: true } as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    const win = await screen.findByPlaceholderText("如 262144；留空 = 不启用预检");
+    fireEvent.change(win, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(save).toHaveBeenCalledWith("vllm", expect.objectContaining({ context_limit: 0 }));
+  });
+
+  it("非数字输入被拦下，不发保存请求", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    const save = vi.spyOn(api, "saveProvider").mockResolvedValue({ ok: true } as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    const win = await screen.findByPlaceholderText("如 262144；留空 = 不启用预检");
+    fireEvent.change(win, { target: { value: "三十二k" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(save).not.toHaveBeenCalled();
+    expect(screen.getByText(/窗口大小 \/ 输出上限必须是正整数/)).toBeInTheDocument();
+  });
+});
+
+// 执行器后端（claude_cli）预算区块：此前它的 context_limit / max_output_tokens
+// 只能在 yaml 里改，被供应商列表过滤掉后页面上完全够不着。这里守住可见 + 可存 + 可清。
+describe("LLM 配置弹窗的执行器后端预算区块", () => {
+  const execInfo = {
+    name: "claude_litellm", label: "Claude CLI（执行器后端）", category: "executor",
+    type: "claude_cli", default_model: "chat", has_api_key: true, models: ["chat"],
+    context_limit: 262144, max_output_tokens: 16000,
+  };
+  const supplierInfo = {
+    name: "vllm", label: "vllm", category: "lan", type: "openai",
+    default_model: "chat", has_api_key: true, models: ["chat"],
+    context_limit: 262144, max_tokens: 32000,
+  };
+
+  function renderExec(onChanged = vi.fn()) {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 2, error: "" });
+    // 执行器后端区块不用详情接口（值已在列表里），确保没有误发请求
+    const getProvider = vi.spyOn(api, "getProvider").mockRejectedValue(new Error("不应拉执行器详情"));
+    const save = vi.spyOn(api, "saveProvider").mockResolvedValue({ ok: true } as any);
+    render(
+      <ProviderDialog
+        providers={[supplierInfo as any, execInfo as any]}
+        current="vllm"
+        onSaved={vi.fn()}
+        onChanged={onChanged}
+      />
+    );
+    return { save, getProvider, onChanged };
+  }
+
+  it("展示执行器后端并随保存提交两个预算字段", async () => {
+    const { save, getProvider, onChanged } = renderExec();
+    expect(await screen.findByText("执行器后端预算（1）")).toBeInTheDocument();
+    expect(screen.getByText("Claude CLI（执行器后端）")).toBeInTheDocument();
+    const ctx = screen.getByPlaceholderText("如 262144；留空 = 不启用预检") as HTMLInputElement;
+    const out = screen.getByPlaceholderText("如 16000；留空 = 用默认值") as HTMLInputElement;
+    expect(ctx.value).toBe("262144");
+    expect(out.value).toBe("16000");
+    // 供应商详情照常拉 vllm，但执行器后端的值已随列表下发，不额外拉详情
+    expect(getProvider).not.toHaveBeenCalledWith("claude_litellm");
+
+    fireEvent.change(ctx, { target: { value: "131072" } });
+    fireEvent.change(out, { target: { value: "8000" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存预算" }));
+    expect(save).toHaveBeenCalledWith("claude_litellm", expect.objectContaining({
+      context_limit: 131072, max_output_tokens: 8000,
+    }));
+    await waitFor(() => expect(onChanged).toHaveBeenCalled());
+  });
+
+  it("清空输出上限 → 提交 0（后端整行删除）", async () => {
+    const { save } = renderExec();
+    const out = (await screen.findByPlaceholderText("如 16000；留空 = 用默认值")) as HTMLInputElement;
+    fireEvent.change(out, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存预算" }));
+    expect(save).toHaveBeenCalledWith("claude_litellm", expect.objectContaining({ max_output_tokens: 0 }));
+  });
+
+  it("没有改动时保存按钮禁用", async () => {
+    renderExec();
+    await screen.findByText("执行器后端预算（1）");
+    expect(screen.getByRole("button", { name: "保存预算" })).toBeDisabled();
+  });
+});
+
+// 上游网关手工探测：LLM 配置页「探测网关」按钮 → 探针 API → 结果常驻展示。
+describe("LLM 配置弹窗的上游网关探测", () => {
+  const providers = [
+    {
+      name: "vllm", label: "vllm", category: "lan", type: "openai",
+      default_model: "chat", has_api_key: true, models: ["chat"],
+    },
+    {
+      name: "deepseek", label: "DeepSeek", category: "cloud", type: "openai",
+      default_model: "deepseek-chat", has_api_key: true, models: ["deepseek-chat"],
+    },
+  ];
+  const detail = {
+    ...providers[0], base_url: "http://127.0.0.1:4000", proxy_url: "http://127.0.0.1:4000",
+    provider_url: "http://192.0.2.10:4000/v1", route: "proxy", api_key_masked: "sk-****",
+  };
+
+  function renderDialog() {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    render(<ProviderDialog providers={providers as any} current="vllm" onSaved={vi.fn()} />);
+  }
+
+  it("探测成功 → 展示就绪 / 延迟 / 目标地址", async () => {
+    const probe = vi.spyOn(api, "probeProvider").mockResolvedValue({
+      ok: true, reason: "ok", hint: "上游网关就绪（地址、鉴权、模型推理均正常）。",
+      status: 200, latency_ms: 81, target: "http://192.0.2.10:4000/v1", label: "vllm",
+    });
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));
+    expect(await screen.findByText("上游网关就绪")).toBeInTheDocument();
+    expect(screen.getByText(/81ms/)).toBeInTheDocument();
+    expect(screen.getByText(/192\.168\.110\.210/)).toBeInTheDocument();
+    expect(probe).toHaveBeenCalledWith("vllm");
+  });
+
+  it("探测失败 → 展示不可用与可操作原因，不回显密钥", async () => {
+    vi.spyOn(api, "probeProvider").mockResolvedValue({
+      ok: false, reason: "no_db_connection", hint: "上游网关返回 no_db_connection：通常是密钥无效或未生效。",
+      status: 400, latency_ms: 42, target: "http://192.0.2.10:4000/v1", label: "vllm",
+    });
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));
+    expect(await screen.findByText("上游网关不可用")).toBeInTheDocument();
+    expect(screen.getByText(/no_db_connection：通常是密钥无效/)).toBeInTheDocument();
+  });
+
+  it("探测接口抛错 → 展示错误文案且不崩", async () => {
+    vi.spyOn(api, "probeProvider").mockRejectedValue(new Error("探测上游网关失败 500"));
+    renderDialog();
+    fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));
+    expect(await screen.findByText("探测上游网关失败 500")).toBeInTheDocument();
+  });
+
+  it("探测当前选中供应商：点列表切到 DeepSeek 后探测的是 deepseek", async () => {
+    const probe = vi.spyOn(api, "probeProvider").mockResolvedValue({
+      ok: true, reason: "ok", hint: "就绪", status: 200, latency_ms: 30,
+      target: "https://api.deepseek.com/v1", label: "DeepSeek",
+    });
+    renderDialog();
+    // 列表里点 DeepSeek 行（其 label 文案）切换到该供应商
+    fireEvent.click(await screen.findByText("DeepSeek"));
+    fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));
+    expect(await screen.findByText("上游网关就绪")).toBeInTheDocument();
+    expect(probe).toHaveBeenCalledWith("deepseek");
   });
 });

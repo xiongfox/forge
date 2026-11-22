@@ -27,9 +27,11 @@ from .direction import (
 )
 from .entries import (
     _map_columns,
+    iface_check_required_of,
     parse_interaction_entries,
 )
-from .evidence import verify_evidence
+from .endpoints import NEW_IFACE_HINT_RE, iface_shape_issue
+from .evidence import fabricated_evidence, planning_in_research, suggest_paths
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,7 @@ _GAP_VERDICT_WORDS = ("缺口", "缺失", "未实现", "需新增", "需新建",
 # 否定式表述不算违规：「（当前无缺口）」「不存在缺失」说的正是「没问题」，按关键词一刀切会误伤。
 _NEGATED_GAP_RE = re.compile(r"(无|不存在|没有|零)[^，。;；、]{0,4}(缺口|缺失)")
 _SCOPE_ESCAPE_WORDS = ("未验证", "待对端调研确认", "待确认")
+
 # 这些章节里提对端系统 + 缺口词是合理的：交互章必须写对端交互，待确认/已确认章是对既往
 # 结论的镜像，不参与「越界判定」扫描。
 _SCOPE_SKIP_HEADING_RE = re.compile(
@@ -227,32 +230,108 @@ def inspect_research_interaction(text: str,
                           "`证据：<相对路径>:<类名/方法>`，字段必须取自 DTO / 请求体定义或校验逻辑，"
                           "不得凭需求文档推测（若证据已在台账中确认补齐，则视为已满足）")
 
+    # 【职责边界】调研阶段不做规划（2026-11-20）：交互表里出现「需新建 / 需改造 /
+    # 新增（代码中尚无，待实现）」等规划内容，本身就是阶段错位——规划由 Plan / Design
+    # 完成，不属调研产出。纯文本判据（planning_in_research），不依赖代码库、不看对端豁免。
+    planning = []
+    for e in parsed:
+        marks = planning_in_research(e.get("evidence") or [])
+        if marks:
+            planning.append((e, marks))
+    if planning:
+        sample = "；".join(
+            f"「{e.get('iface')}」→ {'、'.join(m[:3])}" for e, m in planning[:3])
+        issues.append(
+            "以下交互在需求调研阶段写了规划内容（需新建 / 需改造 / 新增待实现等），"
+            "不符合「调研只记录现状事实」的要求：" + sample + ("等" if len(planning) > 3 else "")
+            + "。请删除这些规划性交互及具体类名 / 路径；要新建 / 改造什么接口、类、路径"
+              "属于规划，由 Plan / Design 阶段完成。对端未调研系统只标「待对端调研确认」，"
+              "不写具体接口与路径")
+
     # 证据「真实性」校验：写了证据 ≠ 证据真实。实测模型会给出仓库里根本不存在的路径
     # （2026-11-15：`com/x/order/...` 这种编造包名），假契约入账比无证据更危险——
     # 下游会照着不存在的接口施工。对端侧证据允许无法核实，但必须显式标注待对端调研确认。
+    # 臆造判据走 evidence.fabricated_evidence 唯一来源（台账入账准入也调它，避免口径漂移）；
+    # 报错时附带 suggest_paths 给出的真实路径候选，让人工能直接对照改，而不是只被告知「错」。
     if require_evidence and parsed and bindings:
         fake = []
         for e in parsed:
             ev = e.get("evidence") or []
             if not ev:
                 continue
-            rec = verify_evidence(ev, bindings)
-            if not rec["checked"]:
+            # 已判「阶段错位·规划内容」的条目不再重复报臆造，避免一条交互出两条提示。
+            if planning_in_research(ev):
                 continue
-            # 只在这条交互**一条可核实路径都没有**时判臆造：按系统推进时对端代码本就没注入，
-            # 「本侧真实证据 + 对端待确认路径」是合规写法，不能一并打成编造。
-            if rec["missing"] and rec["found"] == 0:
-                if "待对端调研确认" in (e.get("detail") or ""):
-                    continue
-                fake.append((e, rec["missing"]))
+            exempt = ("待对端调研确认" in (e.get("detail") or "")
+                      or bool(e.get("peer_unresearched")))
+            missing = fabricated_evidence(ev, bindings, peer_unresearched=exempt)
+            if missing:
+                fake.append((e, missing))
         if fake:
-            sample = "；".join(
-                f"「{e.get('iface')}」→ {'、'.join(m[:2])}" for e, m in fake[:3])
+            sample_parts = []
+            for e, miss in fake[:3]:
+                sugg = suggest_paths(miss, bindings)
+                brief = "、".join(
+                    m + (f"（疑似：{sugg[m][0]}）" if m in sugg else "") for m in miss[:2])
+                sample_parts.append(f"「{e.get('iface')}」→ {brief}")
             issues.append(
-                f"以下交互的代码证据在绑定代码库中找不到，无法核实（疑似臆造）：{sample}"
+                f"以下交互的代码证据在绑定代码库中找不到，无法核实（疑似臆造）："
+                + "；".join(sample_parts)
                 + ("等" if len(fake) > 3 else "")
-                + "。请改为仓库内真实存在的相对路径；若该证据属于本次未调研的对端系统，"
+                + "。请改为仓库内真实存在的相对路径（括号内为代码库中最接近的路径，仅供参考核对）；"
+                  "若该证据属于本次未调研的对端系统，"
                   "请在「契约要点」写明「待对端调研确认」，并从证据中删掉具体路径")
+
+    # 接口「形态一致性」规约（2026-11-20）：阶段产出写的接口，形态必须与写法自洽——
+    # REST = 请求路径 + 提供该路径的被调方 Controller 类（或本侧调用点 Client）；
+    # RPC = 接口类.方法（不套 HTTP 路径）；MQ = topic + 生产/消费类。纯文本判据
+    # （endpoints.iface_shape_issue），与存在性校验互补：存在性管「查不查得到」，形态管
+    # 「写法对不对」。已判形态混搭的条目不再重复报「疑似杜撰」。
+    # 适用范围与被调方可核性绑定：接口由外部系统提供时，本侧只有调用代码，写不出对方的
+    # Controller 类——与存在性校验同一判据（`iface_check_required_of`），不另立口径。
+    shape_bad = []
+    bound_ids = {(b.get("id") or "") for b in (bindings or [])}
+    for e in parsed:
+        if not iface_check_required_of(e, bound_ids):
+            continue
+        reason = iface_shape_issue(e.get("iface") or "")
+        if reason:
+            shape_bad.append((e, reason))
+    if shape_bad:
+        sample = "；".join(f"「{e.get('iface')}」" for e, _ in shape_bad[:3])
+        issues.append(
+            "以下接口写法形态不一致（请求路径括号里注了 RPC 服务类）：" + sample
+            + ("等" if len(shape_bad) > 3 else "")
+            + "。接口/事件列须按真实形态写：REST 接口写「请求路径 + 提供该路径的被调方 "
+              "Controller 类」（如 `POST /api/order/detail（OrderDetailController）`），"
+              "也可写本侧调用点（如 `（OrderClient.detail）`）；"
+              "RPC 接口写「接口类.方法」（如 `IOrderBackendRpcService.queryOrderDetails()`），"
+              "不得套 HTTP 路径；MQ 写 `topic: TOPIC（Producer/Consumer 类）`。"
+              "不得按类名推测一个像样的 URL，类名与方法须在绑定代码库中真实存在"
+        )
+    shape_bad_ifaces = {id(e) for e, _ in shape_bad}
+
+    # 接口「存在性」校验：证据真 ≠ 接口真（实测 C-3 声明 `POST /notify/yeshang`，证据类
+    # `AbstractNotifyHandler` 真实存在，但支付系统里根本没有这个映射——那是按 channelId
+    # 分发的内部处理器，全仓唯一 /notify 路由是 `/web/tPay/notify/tool`）。
+    # 这类虚构 URL 一旦进台账，下游会照着不存在的端点写客户端。
+    if parsed:
+        fake_iface = [e for e in parsed
+                      if e.get("iface_verified") is False
+                      and iface_check_required_of(e)
+                      and not NEW_IFACE_HINT_RE.search(e.get("detail") or "")
+                      and id(e) not in shape_bad_ifaces]
+        if fake_iface:
+            sample = "；".join(f"「{e.get('iface')}」" for e in fake_iface[:3])
+            issues.append(
+                f"以下接口在绑定代码库中找不到（疑似杜撰）：{sample}"
+                + ("等" if len(fake_iface) > 3 else "")
+                + "。接口/事件列必须写代码里真实存在的映射——注意类级 `@RequestMapping` 前缀要与"
+                  "方法级路径**拼接**（`@RequestMapping(\"/pos\")` + `@RequestMapping(\"/pay\")`"
+                  " 的真路径是 `/pos/pay`，不是 `/pay/pos`）、topic 名要取自 "
+                  "`@KafkaListener` / 配置项，或给真实的方法签名；不得按类名推测一个像样的 URL。"
+                  "本表只记录现状真实存在的交互；本次要新增 / 改造的接口不属调研产出，"
+                  "不要写进本表（由 Plan / Design 阶段定义）")
 
     # 未调研系统不得判缺口：本门禁只在「按系统推进」时调用，上下文只注入了 source 一个系统，
     # 因此 bindings 里除 source 外的系统都是「本次没看到代码」的。对它们下缺口结论属无依据推测。

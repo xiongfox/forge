@@ -126,4 +126,62 @@ describe("fmtShortDate 紧凑时间", () => {
   });
 });
 
+describe("Sidebar 筛选计数对称", () => {
+  it("0 值筛选也渲染计数，四个胶囊口径一致；「待处理」已从筛选中移除", () => {
+    renderSidebar([req("r1", "唯一需求")]); // 无已完成
+    const chip = (label: string, n: number) =>
+      screen.getByRole("button", { name: new RegExp(`^${label}\\s*${n}$`) });
+    expect(chip("全部", 1)).toBeInTheDocument();
+    expect(chip("未开始", 1)).toBeInTheDocument();
+    expect(chip("进行中", 0)).toBeInTheDocument();
+    expect(chip("已完成", 0)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^待处理/ })).not.toBeInTheDocument();
+  });
+
+  it("筛选计数与首页概览同源：需重跑 / 已驳回计入「进行中」", () => {
+    renderSidebar([
+      req("r1", "需重跑需求", { stale_count: 2 }),
+      req("r2", "驳回需求", { last_status: "rejected" }),
+    ]);
+    const chip = (label: string, n: number) =>
+      screen.getByRole("button", { name: new RegExp(`^${label}\\s*${n}$`) });
+    expect(chip("全部", 2)).toBeInTheDocument();
+    // 异常需求同样未收口，与顶栏 / 首页概览的「进行中」口径一致
+    expect(chip("进行中", 2)).toBeInTheDocument();
+    expect(chip("未开始", 0)).toBeInTheDocument();
+  });
+
+  it("选中需求时给出「返回工作台概览」入口（首页看板必须可达）", () => {
+    const onBack = vi.fn();
+    renderSidebar([req("r1", "唯一需求")], { onBackToOverview: onBack });
+    const btn = screen.getByRole("button", { name: "返回工作台概览" });
+    fireEvent.click(btn);
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
+
+  it("未选中时不给概览入口（避免与首页重复）", () => {
+    renderSidebar([req("r1", "唯一需求")], { selectedId: null });
+    expect(screen.queryByRole("button", { name: "返回工作台概览" })).toBeNull();
+  });
+});
+
+describe("Sidebar 窄屏抽屉", () => {
+  it("overlay 模式下展开态为 fixed 浮层，不占 300px 常驻列", () => {
+    const { container } = renderSidebar([req("r1", "抽屉需求")], { overlay: true });
+    const aside = container.querySelector("aside");
+    expect(aside).not.toBeNull();
+    expect(aside!.className).toContain("fixed");
+    expect(aside!.className).toContain("z-50");
+    expect(aside!.className).not.toContain("shrink-0");
+  });
+
+  it("默认模式仍是 shrink-0 常驻列（桌面无回归）", () => {
+    const { container } = renderSidebar([req("r1", "桌面需求")]);
+    const aside = container.querySelector("aside");
+    expect(aside!.className).toContain("w-[300px]");
+    expect(aside!.className).toContain("shrink-0");
+    expect(aside!.className).not.toContain("fixed");
+  });
+});
+
 function dayKey(d: Date) { return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; }

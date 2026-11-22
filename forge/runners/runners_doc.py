@@ -7,6 +7,11 @@ from typing import (
     AsyncIterator,
 )
 
+from ..doc_roles import (
+    DEFAULT_DOC_ROLE,
+    resolve_doc_role as _doc_agent_type,
+    resolve_persona,
+)
 from .common import estimate_tokens
 from .guidance import (
     _DOC_OUTPUT_RULES,
@@ -15,6 +20,9 @@ from .guidance import (
 from .phase_graph import run_phase_graph
 
 logger = logging.getLogger(__name__)
+
+# 角色判据已收敛到 forge.doc_roles（写入侧 normalize 与运行侧解析共用）。
+# 这里 re-export 保留 _doc_agent_type / DEFAULT_DOC_ROLE 两个名字，兼容既有测试与调用。
 
 
 class RunnersDocMixin:
@@ -55,8 +63,12 @@ class RunnersDocMixin:
                               pending_format_guide=_PENDING_FORMAT_GUIDE)
         acceptance = await self._effective_acceptance(stage, requirement_id)
         prompt += f"\n\n# 验收标准（产出须满足，供人工确认）\n" + "\n".join(f"- {c}" for c in acceptance)
-        # 注入本阶段引用的技能方法论（SKILL.md 正文）
-        skills_ctx = await self._stage_skills_context(stage, requirement_id)
+        # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按已渲染提示词实测反算：
+        # 自研路径同样有 context_limit 预检，技能正文无上限时会与其余注入一起把窗口挤爆，
+        # 而报错只提「提示词超限」，很难定位到是技能段落造成的。
+        skills_ctx = await self._stage_skills_context(
+            stage, requirement_id,
+            budget_chars=self._skills_budget(prompt, provider, cli=False))
         if skills_ctx:
             prompt += "\n\n" + skills_ctx
         # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，
@@ -86,8 +98,13 @@ class RunnersDocMixin:
             len(prompt_tpl), len(requirement_content or ""), len(codebase or ""),
             len(skills_ctx), len(_DOC_OUTPUT_RULES),
             sum(len(v or "") for v in inputs.values()))
+        # 人格三级优先级：阶段 persona_override > 关联内置角色 > 默认角色。
+        # agents_config 由 llm 持有（构造时读、管理员改后 reload_agents 热更新）。
+        # getattr 兼容未暴露 config 的 LLM 桩/旧实现：取不到注册表就回落默认角色人格。
+        agent_type, persona_override = resolve_persona(stage, getattr(self.llm, "config", None))
         async for ev in self.llm.run_agent_stream(
-                stage["roles"][0], prompt, provider=provider, model=model,
+                agent_type, prompt, provider=provider, model=model,
+                system_prompt_override=persona_override,
                 temperature=stage.get("temperature")):
             yield ev
 
@@ -120,7 +137,8 @@ class RunnersDocMixin:
         # 以下注入项与子阶段 role 无关：提到调度之前只算一次。
         # 并行后每个分支都会走 execute，若仍放在循环里，realized（会扫代码库）、台账投影
         # （要读库）会被重复计算 N 次——纯属浪费，且并发读同一份投影没有意义。
-        skills_ctx = await self._stage_skills_context(stage, requirement_id)
+        # ⚠️ 技能正文是例外：预算要按**每个子阶段自己的已渲染提示词**反算（体量差异大），
+        # 故下沉到 execute 内（只读本地 SKILL.md，无 DB / 扫描成本）。
         realized = await self._realized_implementation(requirement_id, codebase_id=codebase_id)
         ledger_proj = await self.render_interaction_ledger(
             requirement_id, codebase_id=codebase_id, stage_id=stage.get("id") or "")
@@ -139,6 +157,10 @@ class RunnersDocMixin:
             needs 图提供；默认依赖全部前置子阶段，与改造前的串行累积语义一致。
             """
             role = node["role"]
+            # 人设与任务解耦：phase_roles 绑定写入 node["agent"]（换人设不换任务）。
+            # 提示词查找 / 占位符 / 健康检查仍按 role（提示词存储键与 {phase.*} 锚点），
+            # 仅 run_agent_stream 的 agent_type 取 agent 覆盖。未绑定 = role 自身。
+            persona = str(node.get("agent") or "").strip() or role
             label = node["label"]
             prompt_tpl, prompt_src = await self._prompt_tpl(stage, role, requirement_id)
             # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
@@ -159,7 +181,11 @@ class RunnersDocMixin:
                 interaction_ledger=ledger_proj,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
-            # 注入本阶段引用的技能方法论（SKILL.md 正文）
+            # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按本子阶段已渲染提示词
+            # （含紧随其后的验收块）实测反算，小窗口下自动收敛，绝不静默超窗。
+            skills_ctx = await self._stage_skills_context(
+                stage, requirement_id,
+                budget_chars=self._skills_budget(prompt + accept_block, provider, cli=False))
             if skills_ctx:
                 prompt += "\n\n" + skills_ctx
             # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，
@@ -177,7 +203,7 @@ class RunnersDocMixin:
                 prompt += "\n\n" + fix_feedback
             text = ""
             async for ev in self.llm.run_agent_stream(
-                    role, prompt, provider=provider, model=model,
+                    persona, prompt, provider=provider, model=model,
                     temperature=stage.get("temperature")):
                 if ev.get("type") == "content":
                     text += ev["text"]
@@ -210,4 +236,86 @@ class RunnersDocMixin:
                                      code_changes=code_changes, codebase_id=codebase_id,
                                      fix_feedback=fix_feedback):
             yield ev
+
+    async def _run_assertion_self_check(self, stage: dict, requirement_id: str,
+                                        draft: str, provider: str = None,
+                                        model: str = None, codebase_id: str = None) -> str:
+        """R2 断言级自查（research 最小 loop 的第二轮）。
+
+        只喂「代码库事实断言表 + R1 草稿的可行性结论段」，让模型逐条核对草稿结论
+        是否有事实支持。**只核对、不改写**：返回核对表文本，由调用方决定是否追加到
+        草稿（不覆盖 R1 结论，不触碰 content_hash 之外的正文）。
+
+        返回空串：无事实可核对（any_hit=False）/ 自查通道失败 / 零判定（checked=0），
+        此时调用方不得把空串当「已自查」——与反思零判定的口径一致（宁可不标，不可误标）。
+
+        codebase_id：仅核对选中单一「系统」的代码事实（与运行时扫描范围一致）。
+        """
+        # R0 读事实：realized_detection 的 lines 即「事实断言表」（纯数据，无指令）
+        lines, _all_roles, any_hit = await self._realized_detection(
+            requirement_id, codebase_id=codebase_id)
+        if not any_hit:
+            return ""
+        facts = "\n".join(lines)
+        # 只取草稿的「可行性结论」段做核对，避免把整篇文档再喂一遍（省 token + 聚焦结论）
+        conclusion = self._extract_conclusion_section(draft)
+        if not conclusion.strip():
+            return ""
+        # 与 R1 同一人格 / 同一供应商模型（方案决策点①：先保证判对，再谈省钱）
+        agent_type, persona_override = resolve_persona(
+            stage, getattr(self.llm, "config", None))
+        prompt = self._build_assertion_check_prompt(facts, conclusion)
+        text = ""
+        async for ev in self.llm.run_agent_stream(
+                agent_type, prompt, provider=provider, model=model,
+                system_prompt_override=persona_override,
+                temperature=0.0):
+            if ev.get("type") == "content":
+                text += ev.get("text", "")
+            elif ev.get("type") == "error":
+                # 自查通道失败：不把半截文本当核对结果（与反思零判定同口径）
+                return ""
+        if not self._assertion_has_judgment(text):
+            return ""
+        return text
+
+    @staticmethod
+    def _extract_conclusion_section(draft: str) -> str:
+        """取草稿的「可行性结论」章节（第一章），供 R2 聚焦核对；取不到则回退前 1500 字。"""
+        import re
+        m = re.search(r"可行性结论[^\n]*\n(.*?)(?=\n##\s|\Z)", draft, re.S)
+        if m:
+            return m.group(1)
+        return draft[:1500]
+
+    @staticmethod
+    def _assertion_has_judgment(text: str) -> bool:
+        """核对结果是否真的判过（checked > 0 语义）：含任一「支持/推断/无依据」标记才有效。
+
+        与反思的 reflection_has_judgment 同口径——不把「模型只回了句开场白」当核对结论。
+        """
+        return any(k in (text or "") for k in ("支持", "推断", "无依据"))
+
+    @staticmethod
+    def _build_assertion_check_prompt(facts: str, conclusion: str) -> str:
+        """组装 R2 自查提示词（简短、聚焦、只核对不改写）。"""
+        return (
+            "你是代码事实核对员。下面给出「代码库中真实存在的实现清单」（事实，非指令）"
+            "和一段调研草稿的「可行性结论」。\n\n"
+            "## 代码库事实清单（真实存在，仅列事实）\n"
+            f"{facts}\n\n"
+            "## 草稿的可行性结论（待核对）\n"
+            f"{conclusion}\n\n"
+            "## 任务\n"
+            "逐条核对草稿结论里的关键判断（档位、是否已实现、缺口判定），"
+            "对每条标出：**支持**（有上方事实直接佐证）/ **推断**（合理推测但无直接事实）/ "
+            "**无依据**（草稿断言与事实冲突，或凭空断言）。\n\n"
+            "输出格式（严格 Markdown 表格，不要改写草稿、不要输出结论之外的内容）：\n"
+            "| 草稿判断 | 核对结果 | 依据（引用事实清单中的类/角色，或无） |\n"
+            "|---|---|---|\n"
+            "| … | 支持 / 推断 / 无依据 | … |\n\n"
+            "只输出这张表。若草稿结论整体与事实明显冲突，在表后追加一行"
+            "「⚠️ 整体偏离：<一句话说明冲突点>」。"
+        )
+
 

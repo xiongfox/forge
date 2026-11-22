@@ -199,3 +199,21 @@ def test_normalize_time_iso_passthrough():
 
 def test_normalize_time_empty():
     assert cr._normalize_time("", is_end=True) == ""
+
+
+# ---------- 评审范围事项的可见性判据（无 build 阶段的流程不许死锁） ----------
+
+def test_review_scope_visible_when_upstream_confirmed():
+    """上游已全部确认 → 4 项范围事项该出现在看板（用户才有地方确认它们）。"""
+    from forge.review.scope import review_scope_visible
+
+    assert review_scope_visible([]) is True
+    assert review_scope_visible(None) is True
+
+
+def test_review_scope_hidden_while_upstream_unconfirmed():
+    """上游未确认 → 不暴露范围确认入口（评审是对上游产出的代码做审查）。"""
+    from forge.review.scope import review_scope_visible
+
+    assert review_scope_visible(["build"]) is False
+    assert review_scope_visible(["design", "build"]) is False

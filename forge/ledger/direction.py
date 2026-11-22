@@ -25,6 +25,7 @@ from .common import (
     _SELF_ALIASES,
     _match_binding_name,
     _strip_name_noise,
+    binding_display_name,
 )
 from .flow import (
     FlowDef,
@@ -64,7 +65,7 @@ def _resolve_chain_node(raw: str, bindings: List[Dict[str, Any]],
     if b is None and normalize_decision_text(name) in _SELF_ALIASES and source.get("name"):
         b = source
     if b is not None:
-        return {"name": b.get("name") or name, "id": b.get("id") or "", "resolved": True}
+        return {"name": binding_display_name(b), "id": b.get("id") or "", "resolved": True}
     short = (name or raw or "?").strip()
     if len(short) > _PSEUDO_NAME_MAX:
         short = short[:_PSEUDO_NAME_MAX]
@@ -212,7 +213,9 @@ def parse_declared_direction(detail: str, source: Optional[Dict[str, Any]] = Non
         if b is None and normalize_decision_text(name) in _SELF_ALIASES and source.get("name"):
             b = source
         if b is not None:
-            out[role] = b.get("name") or name
+            # 名称一律取绑定信息（name 优先、空则仓库名），**不采 research 原文**：
+            # 模型写「支付平台」「支付中心」会让同一系统在台账里有多个名字。
+            out[role] = binding_display_name(b)
             out[role + "_id"] = b.get("id") or ""
         else:
             # 未绑定系统（外部三方等）→ 确定性伪节点：让外部直调也能落地为合法方向

@@ -15,6 +15,25 @@ REVIEW_STAGE_ID = "review"
 _SCOPE_ITEM_KINDS = ("branch", "local_path", "time_range", "keywords")
 
 
+def review_scope_visible(upstream_missing: List[str] = None) -> bool:
+    """看板是否该展示「评审范围 4 要素」= 本系统的上游是否已全部确认。
+
+    为什么要有这个函数（2026-11-17，真实死锁）：判据原本写死在 `api/stages.py` 里——
+    `build_status == "confirmed"`。自定义流程可以**没有 build 阶段**（`f50f55f4` 就是
+    `research → review` 两阶段），`build_status` 于是恒为 None：
+
+      1. 4 个范围事项永不注入看板 → 评审卡片上根本没有任何地方能确认它们；
+      2. 运行门禁（前端 handleRun + 后端 run_stage）照样按「4 项须已确认」拦人；
+      3. 用户点「运行」只得到一句「评审范围尚未确认：请先确认 4 项」，而那 4 项无处可见。
+
+    诉求本身（「评审是对上游产出的代码做审查，上游没确认就不该露出范围确认入口」）是对的，
+    错的只是拿某个具体阶段 id 当判据。改用「上游门禁已放行」表达同一件事：默认流程里 review
+    的上游就是 build（等价），无 build / 停用 build 的流程下自然放开。
+    """
+    return not (upstream_missing or [])
+
+
+
 def review_scope_signature(collecteds: List[Dict[str, Any]]) -> str:
     """评审范围签名：由「本地路径 + 分支 + 时间窗 + 关键词」稳定派生。
 
@@ -37,7 +56,8 @@ def review_scope_signature(collecteds: List[Dict[str, Any]]) -> str:
 def build_review_scope_items(collecteds: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """把评审范围解析结果转成「待确认事项」，与其它阶段的待确认事项**同构**。
 
-    build 结束后，review 阶段把 4 个范围要素作为自身待确认事项展示给用户：
+    上游（默认流程里是 build，自定义流程可能是别的）确认后，review 阶段把 4 个范围要素
+    作为自身待确认事项展示给用户：
       1. 代码分支            2. 本地代码库地址
       3. 代码时间范围        4. 提交记录匹配关键字
     每个事项都带「建议值」（自动解析结果，用户可直接采纳），时间范围 / 关键字

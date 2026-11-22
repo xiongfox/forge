@@ -78,7 +78,7 @@ def test_compliant_research_passes(orch):
     res = inspect_research_interaction(RESEARCH_ORDER, src, BINDINGS)
     assert res["ok"] is True, res["issues"]
     assert res["chapter"] is True and res["header"] is True
-    assert res["entries"] == 3
+    assert res["entries"] == 4
     assert res["issues"] == []
 
 
@@ -179,6 +179,7 @@ def test_confirm_stage_passes_compliant_research(orch):
     res = asyncio.run(orch.confirm_stage(REQ, "research", codebase_id=CB_ORDER))
     assert res["status"] == "confirmed"
     entries = asyncio.run(orch.get_ledger_entries(REQ))
+    # 订单系统 3 条出向契约（deduct / cancel / refund）；order.paid 是入向，等支付侧申报
     assert len(entries) == 3
 
 

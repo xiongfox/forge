@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { InteractionLedgerPanel } from "./InteractionLedgerPanel";
-import type { InteractionLedger, LedgerEntry } from "../lib/api";
+import type { InteractionLedger, LedgerEntry, StageInfo } from "../lib/api";
 
 /**
  * 台账行内「编辑」入口：用户要求「对跨系统契约进行编辑修改后（内容修改、删除不正确的
@@ -54,7 +54,11 @@ function ledger(entries: LedgerEntry[]): InteractionLedger {
   };
 }
 
-function mount(entries: LedgerEntry[], onEditEntry = vi.fn(async () => true)) {
+function mount(
+  entries: LedgerEntry[],
+  onEditEntry = vi.fn(async () => true),
+  stages?: StageInfo[],
+) {
   const handlers = {
     onConfirm: vi.fn(),
     onReingest: vi.fn(),
@@ -65,12 +69,29 @@ function mount(entries: LedgerEntry[], onEditEntry = vi.fn(async () => true)) {
     onResolveEntry: vi.fn(async () => true),
     onMergeEntry: vi.fn(async () => true),
     onEditEntry,
+    onRejudge: vi.fn(),
   };
-  render(<InteractionLedgerPanel data={ledger(entries)} {...handlers} />);
+  render(<InteractionLedgerPanel data={ledger(entries)} stages={stages} {...handlers} />);
   return { ...handlers, onEditEntry };
 }
 
 describe("InteractionLedgerPanel 条目编辑", () => {
+  it("长契约要点默认 3 行截断，可按条目展开 / 收起全文", () => {
+    const longDetail = `字段：${"orderNo/amount/payChannel/".repeat(12)}；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时重试；证据：pay-api/PayDeductReq.java`;
+    mount([entry({ detail: longDetail })]);
+
+    const expand = screen.getByRole("button", { name: /展开全文/ });
+    const content = expand.previousElementSibling as HTMLElement;
+    expect(content.className).toContain("line-clamp-3");
+
+    fireEvent.click(expand);
+    const collapse = screen.getByRole("button", { name: "收起" });
+    expect((collapse.previousElementSibling as HTMLElement).className).not.toContain("line-clamp-3");
+
+    fireEvent.click(collapse);
+    expect(screen.getByRole("button", { name: /展开全文/ })).toBeTruthy();
+  });
+
   it("已确认条目也有编辑入口，且打开的是纯编辑器而非补正/裁决", () => {
     mount([entry()]);
     const btn = screen.getByTitle(/编辑契约内容/);
@@ -107,5 +128,61 @@ describe("InteractionLedgerPanel 条目编辑", () => {
     mount([entry({ status: "draft", evidence: [], detail: "字段：orderNo/amount" })]);
     expect(screen.getByText("补正")).toBeTruthy();
     expect(screen.getByTitle(/编辑契约内容/)).toBeTruthy();
+  });
+});
+
+/**
+ * 「多代码库验收标准」是参考性长条款，默认铺开会挤掉条目表首屏，故默认收起。
+ * 这里锁住：折叠态只留带条数的标题 + 可展开语义；点击后才渲染条款正文。
+ */
+describe("InteractionLedgerPanel 多代码库验收标准默认收起", () => {
+  const clause = "绑定多个代码库时，方案须对齐已确认的跨系统契约条目";
+  const stages = [
+    { id: "plan", name: "规划 · Plan", acceptance: [clause, "有可行性结论"] },
+  ] as StageInfo[];
+
+  it("默认收起：标题带条款数、正文不铺开；点击后展开且 aria-expanded 同步", () => {
+    mount([entry()], undefined, stages);
+
+    const toggle = screen.getByTitle("展开多代码库验收标准");
+    expect(toggle.textContent).toContain("多代码库验收标准（1 条");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText(clause)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.getAttribute("title")).toBe("收起多代码库验收标准");
+    expect(screen.getByText(clause)).toBeTruthy();
+  });
+
+  it("没有多库条款时不渲染该折叠区块", () => {
+    mount([entry()], undefined, [
+      { id: "plan", name: "规划 · Plan", acceptance: ["有可行性结论"] },
+    ] as StageInfo[]);
+    expect(screen.queryByText(/多代码库验收标准/)).toBeNull();
+  });
+});
+
+/**
+ * 存量校准入口：旧口径（只要产出方一侧有代码依据就自动确认）遗留的「已确认」条目，
+ * 后端下发 rejudge_needed，前端须给出可点的校准入口并标出该条待校准。
+ * 不显示入口的话，用户只能靠 curl 调接口才能把历史数据拉回新口径。
+ */
+describe("InteractionLedgerPanel 存量校准入口", () => {
+  it("有旧口径确认条目时出现校准按钮，点击触发 onRejudge", () => {
+    const { onRejudge } = mount([
+      entry({ id: "C-1", rejudge_needed: true, confidence: "single_side" }),
+      entry({ id: "C-2", rejudge_needed: false, confidence: "both_sides_code" }),
+    ]);
+    const btn = screen.getByRole("button", { name: /校准 1 条旧口径确认/ });
+    fireEvent.click(btn);
+    expect(onRejudge).toHaveBeenCalledTimes(1);
+    // 条目级也要标出来，否则用户不知道该改哪条
+    expect(screen.getByText("旧口径自动确认·待校准")).toBeTruthy();
+  });
+
+  it("没有旧口径条目时不出现校准按钮", () => {
+    mount([entry({ id: "C-1", rejudge_needed: false, confidence: "both_sides_code" })]);
+    expect(screen.queryByRole("button", { name: /旧口径确认/ })).toBeNull();
   });
 });

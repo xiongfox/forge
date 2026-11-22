@@ -31,7 +31,7 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL

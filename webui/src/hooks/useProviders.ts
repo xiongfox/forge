@@ -1,5 +1,11 @@
 import { useCallback, useRef, useState } from "react";
-import { api, type ExecutorInfo, type ProviderInfo, type RequirementSummary } from "../lib/api";
+import {
+  api,
+  type ExecutorInfo,
+  type ExecutorModels,
+  type ProviderInfo,
+  type RequirementSummary,
+} from "../lib/api";
 
 /**
  * 过滤「可用模型名」：LLM 配置（providers.yaml）里各供应商的 models 清单本身就是裸模型名
@@ -41,6 +47,12 @@ export function useProviders(deps: ProvidersDeps) {
   // 原来前端写死 `self / claude` 两项，每加一个执行器都要改前端，且无法提示「未安装」。
   const [executors, setExecutors] = useState<ExecutorInfo[]>([]);
   const [selfLabel, setSelfLabel] = useState("自研（内置模型）");
+  // 各执行器的**内建模型**清单（懒加载：选中某个 CLI 时才去探测，见 loadExecutorModels）。
+  // 与 modelsByProvider 完全不同：那是 LiteLLM 供应商目录，这里是 CLI 自己的模型 ID。
+  const [executorModels, setExecutorModels] = useState<Record<string, ExecutorModels>>({});
+  const executorModelsRef = useRef<Record<string, ExecutorModels>>({});
+  // 同一次探测可能被执行侧 + 验收侧两个下拉同时触发，用 in-flight 表合并成一次请求
+  const executorModelsInflight = useRef<Record<string, Promise<ExecutorModels | null>>>({});
 
   // provider 通过 ref 读取，避免把 provider 放进依赖导致 effect 反复重建
   // （依赖链: setState → render → 重建 → 再请求）
@@ -92,9 +104,40 @@ export function useProviders(deps: ProvidersDeps) {
     }
   }, [push]);
 
+  /**
+   * 加载某执行器的内建模型清单（结果按 执行器 id 缓存）。
+   *
+   * 为什么懒加载而不是启动时全拉：5 个执行器里 codebuddy 要 fork 一次 `--help`、
+   * trae 要跑 `models --json`，全拉会让首屏多等 1~2s，而这些清单只有用户真的
+   * 把某阶段切到执行器模式时才用得上。失败返回 null（下拉退化成「手填 / 默认」），
+   * 绝不因为探测失败阻塞卡片渲染。
+   */
+  const loadExecutorModels = useCallback(async (
+    cli: string, refresh = false,
+  ): Promise<ExecutorModels | null> => {
+    if (!cli) return null;
+    if (!refresh) {
+      const cached = executorModelsRef.current[cli];
+      if (cached) return cached;
+      const pending = executorModelsInflight.current[cli];
+      if (pending) return pending;
+    }
+    const p = api.listExecutorModels(cli, refresh)
+      .then((d) => {
+        executorModelsRef.current = { ...executorModelsRef.current, [cli]: d };
+        setExecutorModels(executorModelsRef.current);
+        return d;
+      })
+      .catch(() => null)
+      .finally(() => { delete executorModelsInflight.current[cli]; });
+    executorModelsInflight.current[cli] = p;
+    return p;
+  }, []);
+
   return {
     providers, setProviders,
     executors, setExecutors, selfLabel,
+    executorModels, loadExecutorModels,
     defaultProvider, setDefaultProvider,
     provider, setProvider,
     model, setModel,

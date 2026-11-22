@@ -61,12 +61,12 @@ export function ReviewFindingsPanel(props: {
         return (
           <div key={f.id} className="rounded-lg border border-border bg-card p-3 space-y-2">
             <div className="flex flex-wrap items-center gap-2">
-              <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[10.5px] font-bold", sm.cls)}>{sm.label}</span>
-              <span className="inline-flex items-center rounded-full border border-border bg-muted px-2 py-0.5 text-[10.5px] font-bold text-muted-foreground">{f.category}</span>
+              <span className={cn("inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-bold", sm.cls)}>{sm.label}</span>
+              <span className="inline-flex items-center rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-bold text-muted-foreground">{f.category}</span>
               {f.file && <code className="text-[11px] text-brand truncate max-w-[60%]" title={f.file}>{f.file}</code>}
               {f.line && <span className="text-[11px] text-muted-foreground">{f.line}</span>}
             </div>
-            <div className="text-[12.5px] leading-6 text-foreground/90"><span className="font-bold text-foreground/70">问题：</span>{f.description}</div>
+            <div className="text-[13px] leading-6 text-foreground/90"><span className="font-bold text-foreground/70">问题：</span>{f.description}</div>
             {f.impact && <div className="text-[12px] leading-6 text-muted-foreground"><span className="font-bold">影响：</span>{f.impact}</div>}
             <div className="text-[12px] leading-6 text-foreground/90"><span className="font-bold text-foreground/70">建议：</span>{f.suggestion}</div>
 
@@ -78,7 +78,7 @@ export function ReviewFindingsPanel(props: {
                   className="text-[11px] text-brand hover:underline"
                 >{fixOpen ? "收起修复过程" : "展开修复过程"}</button>
                 {fixOpen && (
-                  <pre className="max-h-[260px] overflow-auto thin-scroll whitespace-pre-wrap rounded-md bg-slate-950 text-slate-100 text-[11.5px] leading-5 p-3 border border-border">{fixLog || "（等待输出…）"}</pre>
+                  <pre className="max-h-[260px] overflow-auto thin-scroll whitespace-pre-wrap rounded-md bg-slate-950 text-slate-100 text-[12px] leading-5 p-3 border border-border">{fixLog || "（等待输出…）"}</pre>
                 )}
               </div>
             )}
@@ -87,7 +87,7 @@ export function ReviewFindingsPanel(props: {
             {fixed && (
               <div className="space-y-1">
                 {scopeBad && (
-                  <div className="rounded-md bg-red-50 border border-red-300 px-2.5 py-1.5 text-[11.5px] text-red-700">
+                  <div className="rounded-md bg-red-50 border border-red-300 px-2.5 py-1.5 text-[12px] text-red-700">
                     ⚠️ 范围校验：修复改动了发现文件之外的文件，请复核：{(f.fix_extra_files || []).join("、")}
                   </div>
                 )}
@@ -96,7 +96,7 @@ export function ReviewFindingsPanel(props: {
                   className="text-[11px] text-brand hover:underline"
                 >{fixOpen ? "收起修复结果" : "查看修复结果（diff）"}</button>
                 {fixOpen && (
-                  <pre className="max-h-[300px] overflow-auto thin-scroll whitespace-pre-wrap rounded-md bg-slate-950 text-slate-100 text-[11.5px] leading-5 p-3 border border-border">{f.fix_diff || "（无 diff 文本，可能是新增文件或未捕获）"}</pre>
+                  <pre className="max-h-[300px] overflow-auto thin-scroll whitespace-pre-wrap rounded-md bg-slate-950 text-slate-100 text-[12px] leading-5 p-3 border border-border">{f.fix_diff || "（无 diff 文本，可能是新增文件或未捕获）"}</pre>
                 )}
               </div>
             )}

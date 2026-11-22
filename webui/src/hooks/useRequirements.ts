@@ -54,7 +54,9 @@ export function useRequirements() {
         const full = await api.getRequirement(selectedId);
         if (cancelled) return;
         setRequirements((prev) =>
-          prev.map((r) => (r.id === selectedId ? { ...r, content: full.content } : r))
+          prev.map((r) => (r.id === selectedId
+            ? { ...r, content: full.content, clarification: full.clarification }
+            : r))
         );
       } catch { /* ignore */ }
     })();

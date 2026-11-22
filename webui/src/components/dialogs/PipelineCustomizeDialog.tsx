@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowDown, ArrowUp, CircleMinus, CirclePlus, Copy, GitBranch, GitMerge, Link2,
-  MoreVertical, Pencil, Play, Plus, RotateCcw, Trash2, Unlink,
+  MoreVertical, Pencil, Play, Plus, RotateCcw, ScrollText, Trash2, Unlink,
 } from "lucide-react";
 import {
   Badge, Button, Callout, Modal, Spinner, StatusBadge, ShareScopeBadge,
@@ -10,6 +10,7 @@ import {
 import {
   api,
   type CustomStageDef,
+  type LedgerMode,
   type PipelineConfig,
   type PipelineStageConfig,
   type ProviderInfo,
@@ -85,6 +86,35 @@ const RUN_STATUS_TONE: Record<string, StatusTone> = {
   idle: "pending",
 };
 
+/**
+ * 契约台账参与模式：**本面板可配**（用户诉求：不是所有阶段都需要契约台账）。
+ *
+ * - off      不涉及：不注入投影、不做门禁、契约修订也不标脏本阶段；
+ * - consume  只读对齐（默认）：把已确认契约写进提示词，但未闭环不拦运行 / 确认；
+ * - require  强制对齐：投影 + 未闭环（含未定稿）拦截，适合「方案必须对齐契约」的阶段。
+ *
+ * 后端解析优先级：需求覆盖（本面板写入）> 阶段定义 ledger_mode > 旧字段
+ * require_ledger_confirmed > 全局 consumers 白名单 > 默认 consume。
+ */
+const LEDGER_MODES: LedgerMode[] = ["off", "consume", "require"];
+const LEDGER_MODE_TEXT: Record<LedgerMode, { label: string; desc: string; cls: string }> = {
+  off: {
+    label: "不涉及",
+    desc: "不注入契约、不做门禁；契约修订也不会把它标成需重跑",
+    cls: "text-fg-3 border-border",
+  },
+  consume: {
+    label: "只读对齐",
+    desc: "注入已确认契约，但未闭环不拦运行 / 确认",
+    cls: "text-info-text border-info-line bg-info-soft/40",
+  },
+  require: {
+    label: "强制对齐",
+    desc: "注入 + 未闭环时拦截运行 / 确认，须先把台账收干净",
+    cls: "text-brand border-brand/40 bg-brand/5",
+  },
+};
+
 export function PipelineCustomizeDialog({
   open, onClose, requirementId, requirementName, providers, onChanged, push, currentUser,
   codebaseId, canRun,
@@ -124,6 +154,8 @@ export function PipelineCustomizeDialog({
   const [groupBusy, setGroupBusy] = useState(false);
   // 正在编辑上游的阶段 id（null = 未展开依赖面板）
   const [needsEdit, setNeedsEdit] = useState<string | null>(null);
+  // 正在编辑「契约台账参与模式」的阶段 id（null = 未展开）
+  const [ledgerEdit, setLedgerEdit] = useState<string | null>(null);
   // 卡片「⋯」次级操作菜单：用 fixed 定位避开 Modal 的 overflow-auto 裁剪
   const [menuFor, setMenuFor] = useState<{ id: string; x: number; y: number } | null>(null);
   // 轮询令牌：面板关闭 / 再次运行都会递增，旧轮询看到不一致即自行退出
@@ -218,6 +250,13 @@ export function PipelineCustomizeDialog({
   const labelsById: Record<string, string> = Object.fromEntries(
     (cfg?.stages || []).map((s) => [s.id, s.label || s.name]));
 
+  // 契约台账全局口径：全局关闭时阶段级配置不会生效，面板只展示不可点（避免「配了没用」）。
+  const ledgerMeta = cfg?.ledger;
+  const ledgerEnabled = ledgerMeta?.enabled ?? false;
+  const ledgerSource = ledgerMeta?.source_stage || "";
+  const ledgerModeOf = (s: PipelineStageConfig): LedgerMode =>
+    (s.ledger_mode || (ledgerEnabled ? "consume" : "off")) as LedgerMode;
+
   // 自定义阶段的编辑 / 删除严格限定创建人（管理员也不放行）；legacy 空 created_by 视为任意人可改。
   // 后端 update_custom_stage / delete_custom_stage 以 403 强制该归属，前端仅做显隐，避免展示不可用的操作。
   const canEdit = (s: PipelineStageConfig): boolean =>
@@ -250,6 +289,18 @@ export function PipelineCustomizeDialog({
   const saveNeeds = (s: PipelineStageConfig, needs: string[] | null, msg?: string) =>
     void run(() => api.setStageNeeds(requirementId, s.id, needs),
       msg ?? `「${s.label || s.name}」的依赖已更新`);
+
+  /**
+   * 保存阶段的「契约台账参与模式」。
+   *
+   * `null` = 恢复默认（跟随阶段定义 / 全局口径）。这条改动只影响本阶段：台账本体、
+   * 其它阶段的门禁、已有条目都不变，所以不需要重算依赖 / stale。
+   */
+  const saveLedgerMode = (s: PipelineStageConfig, mode: LedgerMode | null) =>
+    void run(() => api.setStageLedgerMode(requirementId, s.id, mode),
+      mode
+        ? `「${s.label || s.name}」契约台账：${LEDGER_MODE_TEXT[mode].label}`
+        : `「${s.label || s.name}」契约台账已恢复默认`);
 
   /**
    * DAG 守卫：检查「把 up 设为 down 的上游」会不会成环。
@@ -608,6 +659,84 @@ export function PipelineCustomizeDialog({
     );
   };
 
+  /**
+   * 契约台账参与模式编辑面板（一行三选一）。
+   *
+   * 与上游编辑同一交互：行内展开、选完即写、不弹窗。说明文字写清「关掉之后会发生什么」，
+   * 因为这三档的差别恰恰不在 UI 上，而在提示词注入与确认门禁里。
+   */
+  const renderLedgerEditor = (s: PipelineStageConfig) => {
+    const cur = ledgerModeOf(s);
+    return (
+      <div className="rounded-lg border border-brand/30 bg-background p-2.5 space-y-2">
+        <div className="text-[11px] text-muted-foreground leading-relaxed">
+          选择「{s.label || s.name}」参与<b>跨系统契约台账</b>的方式。
+          台账是需求级共享产物：这里只改本阶段读不读契约、要不要被它拦住，
+          不影响台账本体与其它阶段。
+          {s.id === ledgerSource && (
+            <span className="text-fg-2"> 该阶段是台账来源：设为「不涉及」后本需求不再从它的调研产出里入账。</span>
+          )}
+        </div>
+        {/* 三档竖排：面板嵌在两列网格的一行里（宽度约 300px），横排三列会把说明
+            挤成竖条，读不出「关掉之后到底少了什么」。 */}
+        <div className="space-y-1">
+          {LEDGER_MODES.map((m) => {
+            const on = cur === m;
+            return (
+              <button
+                key={m}
+                type="button"
+                disabled={busy}
+                onClick={() => saveLedgerMode(s, m)}
+                className={cn(
+                  "flex w-full items-start gap-2 rounded-lg border px-2 py-1.5 text-left transition",
+                  on
+                    ? "border-brand bg-brand/10"
+                    : "border-border bg-card hover:border-brand/40 hover:bg-muted/50",
+                )}
+              >
+                <span
+                  aria-hidden
+                  className={cn(
+                    "mt-[5px] h-2.5 w-2.5 shrink-0 rounded-full border",
+                    on ? "border-brand bg-brand" : "border-border bg-transparent",
+                  )}
+                />
+                <span className="min-w-0">
+                  <span className="flex items-center gap-1">
+                    <span className={cn("text-[12px] font-medium",
+                      on ? "text-brand" : "text-foreground")}>
+                      {LEDGER_MODE_TEXT[m].label}
+                    </span>
+                    {on && <span className="text-[11px] text-brand">当前</span>}
+                  </span>
+                  <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+                    {LEDGER_MODE_TEXT[m].desc}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-fg-3">
+            {s.ledger_mode_declared
+              ? `本需求已单独配置（当前：${LEDGER_MODE_TEXT[cur].label}）`
+              : "跟随默认口径（阶段定义 / 全局白名单）"}
+          </span>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="ghost" disabled={busy || !s.ledger_mode_declared}
+              title="清除本需求的覆盖，回到阶段定义 / 全局默认"
+              onClick={() => saveLedgerMode(s, null)}>
+              跟随默认
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setLedgerEdit(null)}>收起</Button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   const renderRow = (s: PipelineStageConfig, index: number, isActive: boolean,
                      opts?: { seq?: string; inGroup?: boolean }) => {
     // 上游只来自显式 DAG 声明；没有声明就是没有依赖（独立节点）
@@ -665,6 +794,34 @@ export function PipelineCustomizeDialog({
             {upNames.length ? "（已编排）" : "（独立节点）"}
             {s.parallel && s.parallel_group && labelsById[s.parallel_group]
               ? ` · 与「${labelsById[s.parallel_group]}」同层` : ""}
+          </button>
+        )}
+        {/* 契约台账参与度：与「上游」并列的第二个可点配置项。
+            不是所有阶段都需要契约台账——构建 / 评审 / 测试常常只是按契约执行与复核，
+            强制对齐只会让确认动作反复卡在台账面板上。 */}
+        {isActive && (
+          <button
+            type="button"
+            disabled={!ledgerEnabled}
+            className={cn(
+              "mt-0.5 flex max-w-full items-center gap-1 text-left text-[11px] transition-colors",
+              !ledgerEnabled
+                ? "cursor-default text-fg-3"
+                : ledgerModeOf(s) === "off"
+                  ? "text-fg-3 hover:text-foreground"
+                  : "font-medium text-brand hover:underline",
+            )}
+            title={ledgerEnabled
+              ? "配置本阶段是否参与跨系统契约台账：不涉及 / 只读对齐 / 强制对齐"
+              : "契约台账已在全局关闭（sdlc.yaml → interaction_ledger.enabled），阶段级配置暂不生效"}
+            onClick={() => setLedgerEdit(ledgerEdit === s.id ? null : s.id)}
+          >
+            <ScrollText className="h-3 w-3 shrink-0" />
+            {!ledgerEnabled
+              ? "契约台账：全局未启用"
+              : s.id === ledgerSource
+                ? `契约台账：来源阶段 · ${LEDGER_MODE_TEXT[ledgerModeOf(s)].label}`
+                : `契约台账：${LEDGER_MODE_TEXT[ledgerModeOf(s)].label}`}
           </button>
         )}
         {/* 次要信息：执行器 / 模型 / 创建者。长模型名靠 title 查全名，不再挤掉上游。 */}
@@ -764,6 +921,7 @@ export function PipelineCustomizeDialog({
       )}
     </div>
     {isActive && needsEdit === s.id && renderNeedsEditor(s)}
+    {isActive && ledgerEdit === s.id && renderLedgerEditor(s)}
     </div>
     );
   };
@@ -796,6 +954,18 @@ export function PipelineCustomizeDialog({
                 <GitBranch className="h-4 w-4 text-brand" /> 生效流程（{active.length} 个阶段
                 {laneCount > 0 ? ` · ${laneCount} 段可并行` : ""}）
                 <Badge tone="brand" title="流程必须是有向无环图（DAG）：连线只建立「前序 → 后继」依赖，不允许成环">DAG</Badge>
+                {/* 台账全局口径：一眼看清「这套流程到底有没有契约约束」，
+                    关闭时下方的阶段级开关会自动显示为不可点，避免「配了不生效」。 */}
+                <Badge
+                  tone={ledgerEnabled ? "brand" : "neutral"}
+                  title={ledgerEnabled
+                    ? `跨系统契约台账已启用：来源阶段「${labelsById[ledgerSource] || ledgerSource || "首个阶段"}」。`
+                      + "每个阶段可在行内选择 不涉及 / 只读对齐 / 强制对齐"
+                    : "跨系统契约台账已在 config/sdlc.yaml（interaction_ledger.enabled）关闭，阶段级配置暂不生效"}
+                >
+                  <ScrollText className="mr-1 h-3 w-3" />
+                  契约台账{ledgerEnabled ? "" : " · 全局关闭"}
+                </Badge>
                 <span className="font-normal text-[11px] text-fg-3">· 初始互不依赖，连线后才产生依赖</span>
               </div>
               <div className="flex items-center gap-1.5 flex-wrap">

@@ -29,8 +29,8 @@ import shutil
 import tempfile
 from datetime import datetime
 
-from .cli_executors import get_executor
-from typing import Dict, Any, List, AsyncIterator
+from .cli_executors import get_executor, uses_gateway
+from typing import Dict, Any, List, Optional, AsyncIterator
 
 from .stage_constants import _PENDING_HEADING_RE, _CONFIRMED_HEADING_RE
 from .stage_config import LEDGER_STAGE_ID
@@ -60,6 +60,65 @@ _OVERALL_LABEL = {
     "fail": "未满足",
     "unknown": "未知",
 }
+
+
+def reflection_has_judgment(data: Dict[str, Any]) -> bool:
+    """这份反思是否**真的判过**至少一条验收标准 —— 全系统唯一判据。
+
+    「有结论」不等于「判过」：模型可能给 overall=unknown 且 items=[]（执行器只回叙述、
+    把外层包装字段当结论），也可能给 overall=fail 却没有任何条目依据。两者都不能当作
+    一次有效的重新判定——否则会把旧结论覆盖成空，还顺手清掉「反思过期」标记，用户看到
+    「已重新反思」但卡片毫无变化（2026-11-21 现场）。
+
+    判据只看条目数（`checked` 随 items 派生），不掺 overall——条目为空时结论没有依据，
+    放行与拦截都失去意义。
+    """
+    try:
+        checked = int((data or {}).get("checked") or 0)
+    except (TypeError, ValueError):
+        checked = 0
+    if checked <= 0:
+        checked = len((data or {}).get("items") or [])
+    return checked > 0
+
+
+# 裁判通道层面的失败特征（CLI 警告 / 网关连不上 / 上游 5xx）。与「模型没按格式答」
+# 是两类问题：前者要人去看代理与上游，后者只需重跑或换通道。
+_CHANNEL_FAILURE_MARKERS = (
+    "[claude-code:", "Connection error", "InternalServerError", "APIConnectionError",
+    "unrecognized_model", "No connected db", "no_db_connection",
+)
+
+
+def reflection_channel_failed(data: Dict[str, Any]) -> bool:
+    """本轮零判定是否由**通道不可用**造成（而非产出内容）。"""
+    raw = ((data or {}).get("narrative") or (data or {}).get("summary") or "")
+    return any(mark in raw for mark in _CHANNEL_FAILURE_MARKERS)
+
+
+def reflection_empty_hint(data: Dict[str, Any]) -> str:
+    """零判定时的可操作说明（首句自足，后续附通道原文摘录）。
+
+    文案按「首句即结论 + 怎么做」写：前端提示条只有一行位置，整段会被截断，
+    把最关键的动作放在第一句才不会变成「报了个错但没说怎么办」。
+    """
+    raw = ((data or {}).get("narrative") or (data or {}).get("summary") or "").strip()
+    channel_down = reflection_channel_failed(data)
+    excerpt = ("通道原文摘录：" + raw[:600]) if raw else "通道未返回任何文本。"
+    if channel_down:
+        return (
+            "验收裁判通道调用失败，本轮没有产生任何判定（**不是产出内容的问题**）："
+            "请检查 LiteLLM 代理（默认 127.0.0.1:4000）与上游网关是否可达，"
+            "或把验收方案临时改为自研通道后重试。已保留上一轮结论、不清除「反思已过期」标记。\n"
+            + excerpt
+        )
+    return (
+        "本轮反思没有判定任何一条验收标准（模型未按 JSON 返回 items）："
+        "建议改用自研验收通道或大上下文模型后重试；"
+        "若已人工核对过产出，可在确认对话框填写理由走「带责豁免」。"
+        "已保留上一轮结论、不清除「反思已过期」标记。\n"
+        + excerpt
+    )
 
 # 独立评审纪律（strict_evidence 开启时追加到 system prompt）。
 #
@@ -256,10 +315,10 @@ class StageReflectionMixin:
             键会覆盖真正的阶段执行子进程项，让「停止」误杀 / 误清。
         仅 yield 正文字符串（dict 事件由本方法内部转投 events）。
         """
-        # 验收方案可能选的是 native 执行器（workbuddy / qoder / trae / dsh）：
+        # 验收方案可能选的是 native 执行器（codebuddy / trae / dsh）：
         # 这类 CLI 自带账号与模型配置，不需要也不应该解析 claude_cli 代理后端。
         ex = get_executor(shell_cli)
-        if ex.requires_proxy:
+        if uses_gateway(ex):
             _cli_provider_name, cli_provider = self._resolve_cli_backend(provider_name)
         else:
             cli_provider = {}
@@ -312,6 +371,34 @@ class StageReflectionMixin:
             "或把验收方案的执行器改回「自研」。"
         )
 
+    async def _collect_self_stream(self, prompt: str, sys_prompt: str,
+                                   provider: str, model: str,
+                                   events: List[dict] = None) -> str:
+        """走自研通道（/chat/completions）收一次反思正文。
+
+        三处共用：常规自研判定、执行器起不来后的降级、执行器零判定后的降级。
+        单点实现，避免三份循环各自演化出不同的事件处理口径（曾出现 error 事件
+        一处转 notice、一处直塞，前端表现不一致）。thought 事件忽略——反思的
+        思考过程无需展示，也不得混进 raw。
+        """
+        raw = ""
+        async for ev in self.llm.run_agent_stream(
+                "quality_reviewer", prompt,
+                provider=provider, model=model,
+                system_prompt_override=sys_prompt, temperature=0):
+            et = ev.get("type", "content")
+            if et == "content":
+                raw += ev.get("text", "")
+            elif et == "usage":
+                if events is not None:
+                    events.append(ev)
+            elif et == "error":
+                # 反思调用层面的网关 / 体量预检错误：降级提示，不影响产出保存
+                if events is not None:
+                    events.append({"type": "notice",
+                                   "text": f"\n⚠️ 反思调用返回错误（不影响产出保存）：{ev.get('text', '')}\n"})
+        return raw
+
     async def _run_reflection_llm(
         self,
         stage: dict,
@@ -350,6 +437,12 @@ class StageReflectionMixin:
             strict = True
         raw = ""
         sys_prompt = _reflection_system_prompt(strict)
+        # qwen3 系思考型模型：反思是「逐条对照验收标准打分」的结构化判定，思考输出
+        # （数千 tokens）让单次调用长达 5-10 分钟、直接顶破代理超时（实测 600s × 5 连败）。
+        # /no_think 是 qwen3 官方软开关，放 system 即关闭思考；其它模型当普通文本，
+        # 语义无影响，故仅 qwen3 系追加。详见 providers.yaml ollama.timeout 注释。
+        if "qwen3" in (rv_model or "").lower():
+            sys_prompt += "\n/no_think"
         rv_exec_mode = (reviewer_meta.get("execution_mode") or "self")
         if rv_exec_mode == "shell":
             # 验收方案选了执行器：用外部 CLI 做一次单轮判定。CLI 没有独立 system 通道，
@@ -382,34 +475,56 @@ class StageReflectionMixin:
                 reviewer_meta["model"] = rv_model
                 reviewer_meta["execution_mode"] = "self"
                 reviewer_meta["shell_cli"] = None
-                raw = ""
-                async for ev in self.llm.run_agent_stream(
-                        "quality_reviewer", prompt,
-                        provider=rv_provider, model=rv_model,
-                        system_prompt_override=sys_prompt, temperature=0):
-                    _et = ev.get("type", "content")
-                    if _et == "content":
-                        raw += ev.get("text", "")
-                    elif _et in ("usage", "error") and events is not None:
-                        events.append(ev)
+                raw = await self._collect_self_stream(
+                    prompt, sys_prompt, rv_provider, rv_model, events)
         else:
-            async for ev in self.llm.run_agent_stream(
-                    "quality_reviewer", prompt,
-                    provider=rv_provider, model=rv_model,
-                    system_prompt_override=sys_prompt, temperature=0):
-                et = ev.get("type", "content")
-                if et == "content":
-                    raw += ev.get("text", "")
-                elif et == "usage":
-                    if events is not None:
-                        events.append(ev)
-                elif et == "error":
-                    # 反思调用层面的网关 / 体量预检错误：降级提示，不影响产出保存
-                    if events is not None:
-                        events.append({"type": "notice",
-                                       "text": f"\n⚠️ 反思调用返回错误（不影响产出保存）：{ev.get('text', '')}\n"})
-                # thought 事件忽略：反思的思考过程无需展示
+            raw = await self._collect_self_stream(
+                prompt, sys_prompt, rv_provider, rv_model, events)
         data = self._normalize_reflection(raw, rv_provider, rv_model)
+        # 判据用 reviewer_meta 里**当前生效**的执行方式而不是上面的局部变量：异常降级后
+        # meta 已改成 self，若还按 shell 判，自研重判又零判定时会再降级一次（白跑两轮）。
+        if (not reflection_has_judgment(data)
+                and (reviewer_meta.get("execution_mode") or "") == "shell"
+                and not reflection_channel_failed(data)):
+            # 执行器通道交回了正文、却没有一条判定（只回叙述 / 把外层包装字段当结论）。
+            # 这与「执行器起不来」同性质：不是「判过且通过」，而是「没判」。不降级的话
+            # 用户点「重新反思」永远是空转（2026-11-21 现场）。降级为自研同模型再判一次，
+            # 并把降级事实写进 reviewer，避免把降级结论当成配置里的独立裁判结论。
+            # 通道本身断了（CLI 警告 / 网关 5xx）时不降级：换条通道也是断的，只会白等一轮。
+            logger.warning(
+                "验收执行器未产生条目判定，降级为自研同模型重判（req=%s stage=%s）：%s",
+                requirement_id, stage.get("id"), (data.get("narrative") or "")[:600])
+            if events is not None:
+                events.append({"type": "notice", "text":
+                               f"\n⚠️ 验收执行器（{reviewer_meta.get('shell_cli') or 'claude'}）"
+                               "没有返回可解析的逐条判定，已降级为自研同模型重判一次。\n"})
+            gen = reviewer_meta.get("generator") or {}
+            reviewer_meta["requested"] = {
+                "execution_mode": "shell", "provider": rv_provider, "model": rv_model}
+            reviewer_meta["degraded_to"] = "self"
+            rv_provider = gen.get("provider") or rv_provider
+            rv_model = gen.get("model") or rv_model
+            reviewer_meta["provider"] = rv_provider
+            reviewer_meta["model"] = rv_model
+            reviewer_meta["execution_mode"] = "self"
+            reviewer_meta["shell_cli"] = None
+            raw = await self._collect_self_stream(
+                prompt, sys_prompt, rv_provider, rv_model, events)
+            data = self._normalize_reflection(raw, rv_provider, rv_model)
+        if not reflection_has_judgment(data):
+            # 零判定要在两处留痕：日志给排障，notice 给当事人。否则库里只留
+            # overall=unknown / checked=0，谁都看不出「模型到底回了什么」。
+            logger.warning(
+                "验收反思未产生任何条目判定（req=%s stage=%s model=%s/%s）：%s",
+                requirement_id, stage.get("id"), rv_provider, rv_model,
+                (data.get("narrative") or "")[:800])
+            if events is not None:
+                events.append({"type": "notice", "text":
+                               ("\n❌ 验收裁判通道调用失败，本轮没有产生任何判定（不是产出问题）："
+                                "请检查 LiteLLM 代理与上游网关是否可达。\n")
+                               if reflection_channel_failed(data) else
+                               ("\n⚠️ 本轮反思没有判定任何一条验收标准（模型未按 JSON 返回 "
+                                "items），结论记为「未知」；请重跑，或把验收侧改为自研通道。\n")})
         # 确定性 source 归类：LLM 回填不可靠时，用章节契约 / 交互格式门禁 / 客观验证的
         # 确定性结果给每条未达标项打 source（section_contract/interaction_gate/objective），
         # 其余归 llm。这是 F7 自动修复能否触发的唯一判定依据，必须确定性、不靠 LLM 运气。
@@ -546,6 +661,9 @@ class StageReflectionMixin:
             "评审要求：\n"
             "- 对每条验收标准给出 met（true=满足 / false=未满足）与 comment"
             "（满足的依据，或未满足的缺失点 / 反例，尽量具体）；\n"
+            "- **comment 必须简练**：单条控制在 100 字以内，只说「结论 + 一处可定位依据」。"
+            "不得整段复述产出原文，不得把同一句话换几个连接词反复重写——"
+            "一旦出现重复表述，评审结果会被判为无效并丢弃；\n"
             "- **「业务语言纪律」判定特别说明**：该标准的唯一例外是「代码库现状分析」章节——"
             "允许点名**概念层**的技术栈与框架（如 Java / Spring / XXL-JOB）以及高层模块 / 服务 / "
             "页面概念（如「支付服务」「订单模块」「收银台页面」）。因此判定时：① 仅在「现状分析」"
@@ -629,6 +747,91 @@ class StageReflectionMixin:
         return data
 
     # --------------------------------------------------------------- JSON 容错解析
+    # 复读探针：模型（尤其是本地小模型）在 comment 里卡进循环时，会把同一句话
+    # 翻来覆去重写几十遍直到 max_tokens 截断。以句末标点为界切块，同一个 30 字以上
+    # 的句子出现第 2 次就说明卡循环了——正常评审意见不会把长句原样重写两遍。
+    _REPEAT_MIN_BLOCK = 30
+    _REPEAT_LIMIT = 2
+
+    @classmethod
+    def _collapse_repeats(cls, text: str) -> str:
+        """折叠模型复读：同一长句重复出现时只保留首次，其后截断并标注。
+
+        为什么按句子而不按滑窗：复读是「整句反复重写」，而滑窗片段在第二次出现时的
+        偏移与第一次不同，按片段下标截断会把正文一起砍掉（实测截成空串）。
+        """
+        if not text or len(text) < cls._REPEAT_MIN_BLOCK * cls._REPEAT_LIMIT:
+            return text
+        parts = [p for p in re.split(r"(?<=[。；！？;!?])", text) if p]
+        if len(parts) < cls._REPEAT_LIMIT:
+            return text
+        seen: Dict[str, int] = {}
+        kept: List[str] = []
+        for p in parts:
+            key = p.strip()
+            if len(key) >= cls._REPEAT_MIN_BLOCK:
+                n = seen.get(key, 0) + 1
+                seen[key] = n
+                if n >= cls._REPEAT_LIMIT:
+                    kept.append(f"…（模型在此处陷入重复，已截断；原文 {len(text)} 字）")
+                    break
+            kept.append(p)
+        return "".join(kept)
+
+    @classmethod
+    def _salvage_partial_reflection(cls, raw: str) -> Optional[Dict[str, Any]]:
+        """从**被截断（未闭合）**的反思 JSON 里抢救已完整的部分。
+
+        为什么需要：模型复读到 max_tokens 截断时，JSON 根本不会闭合，
+        `_extract_json_object` 只能返回 None，于是整个反思退化成「解析失败 / 未知」——
+        而 `overall`、`summary` 和前面几条完整的 item 其实早就写完了，全部白扔。
+        实测一条 fail 结论因此变成「未知」，用户看到的是系统故障而不是评审意见。
+
+        只做字段级宽容提取，不做语法修补：criterion / met / comment 各取第一个匹配；
+        最后一条被截断的 item 也保留（comment 取到段落末尾）。
+        """
+        if not raw:
+            return None
+
+        def _unescape(s: str) -> str:
+            try:
+                return json.loads('"' + s + '"')
+            except Exception:
+                return s.replace('\\"', '"').replace("\\n", "\n")
+
+        overall = ""
+        m = re.search(r'"overall"\s*:\s*"(pass|partial|fail|unknown)"', raw or "", re.I)
+        if m:
+            overall = m.group(1).lower()
+        summary = ""
+        m = re.search(r'"summary"\s*:\s*"((?:[^"\\]|\\.)*)"', raw or "")
+        if m:
+            summary = _unescape(m.group(1))
+        items: List[Dict[str, Any]] = []
+        # 以 `{"criterion"` 为切分点：不要求闭合，最后一段可能就是被截断的那条
+        for part in re.split(r'\{\s*"criterion"\s*:\s*"', raw or "")[1:]:
+            m = re.match(r'((?:[^"\\]|\\.)*)"', part)
+            crit = _unescape(m.group(1) if m else part.split('"')[0]).strip()
+            if not crit:
+                continue
+            met = False
+            mm = re.search(r'"met"\s*:\s*(true|false|"true"|"false")', part, re.I)
+            if mm:
+                met = mm.group(1).strip('"').lower() == "true"
+            cm = re.search(r'"comment"\s*:\s*"((?:[^"\\]|\\.)*)"', part)
+            if cm:
+                comment = _unescape(cm.group(1))
+            else:
+                # 被截断的 comment：没有闭合引号，取到该段末尾
+                cm2 = re.search(r'"comment"\s*:\s*"?(.*)$', part, re.S)
+                comment = (cm2.group(1) if cm2 else "").rstrip(' "}],').strip()
+            items.append({"criterion": crit, "met": met,
+                          "comment": cls._collapse_repeats(comment)})
+        if not overall and not items:
+            return None
+        return {"overall": overall, "summary": summary, "items": items,
+                "suggestions": [], "_salvaged": True}
+
     @staticmethod
     def _extract_json_object(raw: str):
         """从模型输出中抽取首个 JSON 对象：容忍 ```json 围栏、前后说明文字、嵌套花括号、
@@ -696,6 +899,12 @@ class StageReflectionMixin:
         model_tag = f"{provider}/{model}" if provider else (model or "")
         base = {"generated_at": datetime.now().isoformat(), "model": model_tag}
         data = self._extract_json_object(raw)
+        salvaged = False
+        if not isinstance(data, dict):
+            # 二次机会：输出被截断（复读到 max_tokens 上限）时 JSON 不闭合，
+            # 但 overall / summary / 前面几条 item 已经写完——不能整份丢掉。
+            data = self._salvage_partial_reflection(raw)
+            salvaged = isinstance(data, dict)
         if not isinstance(data, dict):
             return {
                 **base,
@@ -703,7 +912,7 @@ class StageReflectionMixin:
                 "summary": "反思结果解析失败（模型未返回有效 JSON），保留原始反思文本备查。",
                 "items": [],
                 "suggestions": [],
-                "narrative": (raw or "").strip()[:4000],
+                "narrative": self._collapse_repeats((raw or "").strip())[:4000],
                 "checked": 0,
                 "unmet": 0,
             }
@@ -722,7 +931,8 @@ class StageReflectionMixin:
             items.append({
                 "criterion": crit,
                 "met": self._coerce_met(it.get("met")),
-                "comment": str(it.get("comment") or "").strip(),
+                # 复读折叠：模型卡进循环时 comment 会重复几十遍，界面上全是同一句话
+                "comment": self._collapse_repeats(str(it.get("comment") or "").strip()),
                 "source": src,
             })
         overall = str(data.get("overall") or "").strip().lower()
@@ -736,16 +946,33 @@ class StageReflectionMixin:
                 overall = "fail"
             else:
                 overall = "unknown"
-        suggestions = [str(s).strip() for s in (data.get("suggestions") or []) if str(s).strip()]
-        return {
+        suggestions = [self._collapse_repeats(str(s).strip())
+                       for s in (data.get("suggestions") or []) if str(s).strip()]
+        summary = self._collapse_repeats(str(data.get("summary") or "").strip())
+        if salvaged:
+            # 让「为什么只有 N 条」可见：不是漏判，是模型输出在中途被截断
+            note = (f"（模型输出在评审过程中被截断，已从残缺 JSON 抢救 {len(items)} 条判定；"
+                    f"结论与已完成的条目有效，剩余条目需重跑本次反思补全）")
+            summary = (summary + note) if summary else note
+        result = {
             **base,
             "overall": overall,
-            "summary": str(data.get("summary") or "").strip(),
+            "summary": summary,
             "items": items,
             "suggestions": suggestions,
             "checked": len(items),
             "unmet": sum(1 for i in items if not i["met"]),
         }
+        if not items:
+            # 零判定：模型返回了合法 JSON，却没有一条带 criterion 的判定。这既不是
+            # 「全部通过」，也不是「解析失败」——常见于执行器只回了叙述 / 把外层包装
+            # 字段当成结论。必须把原始输出留下来，否则库里只有 overall=unknown /
+            # checked=0，用户看到「反思成功」却什么都没有，排查时也无从下手。
+            result["narrative"] = self._collapse_repeats((raw or "").strip())[:4000]
+            if not summary:
+                result["summary"] = ("反思未产生任何条目判定（模型输出中没有 criterion 字段），"
+                                     "原始输出已保留备查。")
+        return result
 
     # ----------------------------------------------------- 确定性 source 归类（F7 依据）
     def _classify_reflection_sources(self, stage: dict, full: str,

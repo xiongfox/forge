@@ -31,12 +31,16 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..repo_state import cached_local_state
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import (
     StageStateStore, ForgeDB, record_id_to_str, norm_mid, _sys_suffix,
 )
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
+from ..clarification import (
+    CLARIFY_FIELD, clarification_block, init_clarification,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -190,8 +194,7 @@ async def delete_requirement_doc(requirement_id: str) -> None:
         logger.warning(f"清除需求文档路径失败（{requirement_id}）：{e}")
 
 
-# 前端静态看板（单文件 HTML，与后端同源部署，无需独立前端端口）
-# WEB_DIR 由 index/board 页面路由使用，已迁至 server.py
+# 前端由 webui/（React SPA）提供，构建产物由 server.py 的 SPA_DIR 同源托管。
 
 
 
@@ -210,10 +213,21 @@ class CodebaseBindingReq(BaseModel):
 
 @router.get("/api/requirements/{requirement_id}/codebases")
 async def list_codebases(requirement_id: str):
+    """需求绑定的代码库（附本地实况）。
+
+    `local_state` 是**算出来的**不是存的：路径在不在、是不是 git 仓、检出分支是否等于绑定分支。
+    上一版前端把「local_path 非空」渲染成绿色「本地就绪」，于是绑着 `yas-master_yeshang`、
+    工作区停在 `yas-master_jpy` 时界面照样一片绿——台账拿错分支核验，从头到尾没有痕迹。
+    """
     try:
         cbs = await state.forge_db.list_codebase_bindings(requirement_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取代码库绑定失败: {e}")
+    for cb in cbs:
+        try:
+            cb["local_state"] = cached_local_state(cb.get("local_path") or "", cb.get("branch") or "")
+        except Exception as ex:   # 实况只做提示，算不出来不能连绑定都打不开
+            logger.warning(f"计算代码库本地实况失败（{cb.get('id')}）：{ex}")
     return {"codebases": cbs}
 
 
@@ -514,11 +528,18 @@ def _catalog_prompt_dict(stage: dict) -> Dict[str, str]:
     return {"main": stage.get("prompt", "")}
 
 
+def _default_exec_mode(stage: dict) -> str:
+    """与 prompts_service.effective_mode 同一口径的阶段默认执行模式（播种比对用）。"""
+    return stage.get("execution_mode") or (
+        "shell" if stage.get("kind") == "claude_code" else "self")
+
+
 def _diff_template_vs_catalog(stage: dict, tpl: dict) -> Dict[str, Any]:
-    """比较阶段模板与 sdlc 默认，返回仅含差异的内容字段（prompts / acceptance / skills）。
+    """比较阶段模板与 sdlc 默认，返回仅含差异的字段（内容 + 执行配置）。
 
     只写「与默认不同」的字段——管理员从没改过的阶段不会凭空生成覆盖记录，
-    避免「所有新需求都被标记为已定制」的副作用。
+    避免「所有新需求都被标记为已定制」的副作用。执行配置字段（roles / 执行器 /
+    模型）模板值为空 = 未设置，不播种。
     """
     patch: Dict[str, Any] = {}
     cat_prompts = _catalog_prompt_dict(stage)
@@ -539,8 +560,52 @@ def _diff_template_vs_catalog(stage: dict, tpl: dict) -> Dict[str, Any]:
     tpl_skills = tpl.get("skills")
     if tpl_skills is not None and list(tpl_skills) != cat_skills:
         patch["skills"] = list(tpl_skills)
-    # roles 不再属于模板内容（角色是运行期人设，由 sdlc.yaml 决定），历史记录里的
-    # roles 字段也不播种，避免「同一阶段在不同需求里悄悄换了 agent」。
+    # ---- 执行角色（与执行配置正交；空模板值 = 未设置，不播种）----
+    # 与 catalog 默认比对，差异经 pipeline_service 合并进生效阶段定义。
+    tpl_roles = tpl.get("roles")
+    if isinstance(tpl_roles, (list, tuple)):
+        roles = [str(r).strip() for r in tpl_roles if str(r).strip()]
+        if roles and roles != list(stage.get("roles") or []):
+            patch["roles"] = roles
+    # ---- 子阶段角色绑定（multi_doc；与 catalog phases 声明比对，仅差异播种）----
+    # key = 子阶段 role（提示词键锚点，播种不改键），value = 新角色 id；
+    # 生效时写进 phases[].agent（换人设不换任务），与阶段默认相同的绑定不播种。
+    tpl_phase_roles = tpl.get("phase_roles")
+    if isinstance(tpl_phase_roles, dict) and stage.get("phases"):
+        cat_phase_roles = {str(ph.get("role") or "").strip(): str(ph.get("agent")
+                           or ph.get("role") or "").strip()
+                           for ph in stage["phases"] if str(ph.get("role") or "").strip()}
+        diff_phase = {}
+        for k, v in tpl_phase_roles.items():
+            key = str(k).strip()
+            val = str(v).strip()
+            if key and val and cat_phase_roles.get(key) != val:
+                diff_phase[key] = val
+        if diff_phase:
+            patch["phase_roles"] = diff_phase
+    # ---- 执行配置：执行器 / 模型（与阶段定义字段比对，口径同 effective_llm / effective_mode）----
+    for f, cat_default in (
+        ("execution_mode", _default_exec_mode(stage)),
+        ("shell_cli", stage.get("shell_cli") or ""),
+        ("provider", stage.get("provider") or ""),
+        ("model", stage.get("model") or ""),
+    ):
+        v = (tpl.get(f) or "").strip() if isinstance(tpl.get(f), str) else tpl.get(f)
+        if v and str(v) != str(cat_default):
+            patch[f] = str(v)
+    # ---- 反思验收方案：与阶段 acceptance_llm 声明比对，差异写入需求覆盖层 reviewer_*
+    # 字段名与 effective_reviewer 消费的需求覆盖键一致，播种后即被反思环节读取。
+    al = stage.get("acceptance_llm") or {}
+    al = al if isinstance(al, dict) else {}
+    for field, al_key in (
+        ("reviewer_execution_mode", "execution_mode"),
+        ("reviewer_shell_cli", "shell_cli"),
+        ("reviewer_provider", "provider"),
+        ("reviewer_model", "model"),
+    ):
+        v = (tpl.get(field) or "").strip() if isinstance(tpl.get(field), str) else tpl.get(field)
+        if v and str(v) != str(al.get(al_key) or ""):
+            patch[field] = str(v)
     return patch
 
 
@@ -639,7 +704,10 @@ async def _create_requirement_core(
         uid = f"users:{uid}"
     if uid and uid not in collabs:
         collabs.append(uid)
-    requirement = await db.create_requirement(mid, title, content, collaborators=collabs)
+    requirement = await db.create_requirement(
+        mid, title, content, collaborators=collabs,
+        clarification=init_clarification(title, content),
+    )
     doc_name: Optional[str] = None
     if doc_md is not None:
         try:
@@ -766,7 +834,53 @@ async def update_requirement(requirement_id: str, req: UpdateRequirementReq, req
     return {"success": True, "requirement": requirement}
 
 
-# 正在预取的需求集合（防重入：同一需求同一时刻最多一轮预取任务在跑）
+class UpdateClarificationReq(BaseModel):
+    """澄清提交：answers 为 {key: 文本}；skip=True 表示「跳过澄清」。"""
+    answers: Optional[Dict[str, str]] = None
+    skip: bool = False
+
+
+@router.put("/api/requirements/{requirement_id}/clarification")
+async def update_clarification(requirement_id: str, req: UpdateClarificationReq, request: Request):
+    """提交 / 跳过 intake 澄清。
+
+    - answers：按澄清题 key 作答，后端校验 key 是否在既有 questions 中（防凭空塞 key），
+      只合并、不覆盖未传的已答项；status 由「是否还有未答题」推导，不信任前端。
+    - skip=True：显式跳过，status=skipped（用户确认「就这样，不用澄清」）。
+    澄清结果只落 clarification 字段，绝不写回 content（不污染哈希 / 版本链）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    rec = await db.get_requirement(requirement_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="需求不存在")
+    clar = rec.get(CLARIFY_FIELD)
+    if not isinstance(clar, dict):
+        raise HTTPException(status_code=400, detail="该需求未触发澄清，无需提交")
+    questions = clar.get("questions") or []
+    valid_keys = {q.get("key") for q in questions if q.get("key")}
+    answers = dict(clar.get("answers") or {})
+    if req.skip:
+        next_clar = dict(clar)
+        next_clar["status"] = "skipped"
+        next_clar["answers"] = answers
+    else:
+        incoming = req.answers or {}
+        for k, v in incoming.items():
+            if k not in valid_keys:
+                raise HTTPException(status_code=400, detail=f"未知澄清题：{k}")
+            answers[k] = v
+        # status 由「是否还有未答题」推导（单一来源，不信任前端传值）
+        pending = [q.get("key") for q in questions
+                   if q.get("key") and not str(answers.get(q.get("key"), "")).strip()]
+        next_clar = dict(clar)
+        next_clar["answers"] = answers
+        next_clar["status"] = "answered" if not pending else "pending"
+    requirement = await db.update_requirement(
+        requirement_id, clarification=next_clar)
+    return {"success": True, "requirement": requirement}
+
+
+
 _snapshot_prefetch_inflight: set = set()
 
 

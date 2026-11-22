@@ -22,8 +22,9 @@ from ..stage_constants import (
     _PENDING_CONFIRM_RE,
     _PENDING_DECISION_RE,
     _CONFIRMED_HEADING_RE,
+    input_required,
 )
-from ..stage_ledger import (
+from ..ledger import (
     ledger_entry_id_in_text,
     parse_interaction_table as _parse_interaction_table_impl,
 )
@@ -73,7 +74,10 @@ class PendingExtractMixin:
         章节，未确认项用 `- [ ] 描述` 列出；其后紧跟的子行给出决策辅助信息，可选组合：
           - `- 建议：...`   模型能给出推荐方向时，给出默认方向（用户可直接采纳）；
           - `- 需输入：...` 模型无法替用户决策、需用户另行提供资料时（如标准字典 / 字段映射 /
-                          环境账号），说明「需要用户提供什么」；此类事项在确认入口会渲染输入框；
+                          环境账号），说明「需要用户提供什么」；此类事项在确认入口会渲染输入框。
+                          写成否定式（`无（按现状实现）` / `无需额外资料`）时**不算必填**
+                          （判定见 `stage_constants.input_required`）——否则确认按钮会永久
+                          置灰，用户既确认不掉该项也过不了阶段门禁；
           - `- 影响：...`   说明范围 / 工作量 / 风险；
           - `- 确认：...`   用户此前在「需输入」类事项中实际填入的内容（已闭环项的记录，供审阅）。
         已确认项用 `- [x]`。本函数只抓取未勾选项，返回去重、保持顺序的
@@ -135,7 +139,9 @@ class PendingExtractMixin:
                     continue
                 ni = _PENDING_INPUT_RE.match(line)
                 if ni:
-                    cur["needs_input"] = True
+                    # 否定式「需输入：无（按现状实现）」= 不需要用户提供资料 → 不必填。
+                    # 若一律按必填处理，该事项的确认按钮会永久置灰，阶段门禁死锁。
+                    cur["needs_input"] = input_required(ni.group(1))
                     cur["input_hint"] = ni.group(1).strip()
                     continue
                 cf = _PENDING_CONFIRM_RE.match(line)
@@ -249,7 +255,9 @@ class PendingExtractMixin:
             ni = _PENDING_INPUT_RE.match(line)
             if ni:
                 if cur is not None:
-                    cur["needs_input"] = True
+                    # 与 extract_pending_items 同一口径：否定式「需输入」不算必填，
+                    # 已确认项重跑对齐后重新读取时不能又变回「要输入」。
+                    cur["needs_input"] = input_required(ni.group(1))
                     cur["input_hint"] = ni.group(1).strip()
                 continue
             cf = _PENDING_CONFIRM_RE.match(line)
@@ -333,11 +341,13 @@ class PendingExtractMixin:
 
     async def _filter_stale_ledger_items(self, requirement_id: str,
                                          items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """剔除指向**已不存在**台账条目的待确认项（契约被删 / 台账被清空后自然失效）。
+        """剔除指向**已失效**台账条目的待确认项（契约被删 / 被忽略 / 台账被清空后自然失效）。
 
-        下游文档可能残留 `- [ ] 契约修订：[C-5] …` 而 C-5 已被判为错误契约删除。
-        这类项已无处置对象：留着会让阶段「台账门禁已放行、却永远确认不掉」，
-        点确认也只能得到「台账中不存在条目」。在此动态过滤，与台账保持一致。
+        下游文档可能残留 `- [ ] 契约修订：[C-5] …` 而 C-5 已被判为错误契约删除，或已被人工
+        忽略（`scope=out`：不参与门禁、不投影，也不会再出现在台账文档里）。这类项已无处置
+        对象：留着会让阶段「门禁已放行、却永远确认不掉」，点确认也只能得到「台账中不存在条目」。
+        在此动态过滤，与台账保持一致——文档清理（`purge_ledger_entry_refs`）可能没覆盖到的
+        历史残留，靠这道读侧兜底。
         """
         if not items or not self.ledger_enabled():
             return items
@@ -352,7 +362,10 @@ class PendingExtractMixin:
             entries = await self.get_ledger_entries(requirement_id)
         except Exception:
             return items
-        alive = {(e.get("id") or "").upper() for e in entries}
+        # 只有「范围内」的条目还能被确认：被忽略的条目在面板/门禁/文档里都不可见，
+        # 指向它的待确认项照旧确认不掉，必须一并剔除。
+        alive = {(e.get("id") or "").upper() for e in entries
+                 if (e.get("scope") or "") != "out"}
         out: List[Dict[str, Any]] = []
         for it in items:
             try:
@@ -360,7 +373,7 @@ class PendingExtractMixin:
             except Exception:
                 ref = ""
             if ref and ref.upper() not in alive:
-                logger.info(f"[ledger] 待确认项指向的条目 {ref} 已不存在，动态从清单剔除"
+                logger.info(f"[ledger] 待确认项指向的条目 {ref} 已删除或被忽略，动态从清单剔除"
                             f"（req={requirement_id}）")
                 continue
             out.append(it)

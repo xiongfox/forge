@@ -1,4 +1,4 @@
-"""外部 CLI 执行器运行阶段（claude / workbuddy / qoder / trae / dsh）。
+"""外部 CLI 执行器运行阶段（claude / codebuddy / trae / dsh）。
 
 差异（命令形态 / 环境注入 / 输出解析）全部由 forge/cli_executors.py 的执行器描述符表达，
 本模块只负责「起进程、读流、取正文、超时与取消」这套与具体 CLI 无关的骨架。
@@ -19,7 +19,16 @@ from typing import (
     AsyncIterator,
 )
 from ..stage_constants import SHELL_CLIS
-from ..cli_executors import DEFAULT_SHELL_CLI, get_executor, is_known_cli
+from ..stage_context import StageContextMixin
+from ..executor_guard import build_guard_kwargs
+from ..cli_executors import (
+    DEFAULT_SHELL_CLI,
+    build_dsh_gateway_patch,
+    get_executor,
+    is_known_cli,
+    native_shell_model,
+    uses_gateway,
+)
 from .cli_parsers import (
     extract_final_text,
     parse_stream_event,
@@ -40,6 +49,7 @@ from .common import (
     _phase_scratch_dir,
     estimate_tokens,
 )
+from .cli_parsers import is_tool_permission_denial
 from .guidance import (
     _DOC_OUTPUT_RULES,
     _PENDING_FORMAT_GUIDE,
@@ -49,7 +59,7 @@ from .phase_graph import PhaseFatalError, run_phase_graph
 logger = logging.getLogger(__name__)
 
 
-class RunnersShellMixin:
+class RunnersShellMixin(StageContextMixin):
     """外部 CLI 执行器运行阶段（多种 CLI，按描述符分派形态）。"""
 
     async def _build_upstream_design(self, requirement_id: str, stage: dict,
@@ -79,7 +89,7 @@ class RunnersShellMixin:
           {phase.<role>} 引用前置子阶段产出——与自研 _run_multi_doc 同构；
         - 其余 kind（research/plan 等 doc 阶段）：顶层 prompt 单次执行（edit_files=False）。
         LLM 出口按执行器类型分派：claude 经 LiteLLM 代理（ANTHROPIC_BASE_URL）统一路由；
-        workbuddy / qoder / trae / dsh 自带账号与模型配置，forge 不注入、不覆盖。
+        codebuddy / trae / dsh 自带账号与模型配置，forge 不注入、不覆盖。
 
         code_changes: 评审（review）阶段采集的 git 变更，透传给各子阶段提示词的
             {code_changes} 占位符（与自研 _run_multi_doc 一致）。
@@ -102,7 +112,7 @@ class RunnersShellMixin:
         # ⚠️ 关键：模型（cli_model）一律尊重显式选择（参数 / 需求覆盖 / 阶段模型别名），
         # 即使后端回退也【不】在此清零——用户显式选的模型别名仍由 LiteLLM 统一路由。
         # 仅当完全未指定模型时，_run_shell_stream 才会用后端 default_model。
-        if ex.requires_proxy:
+        if uses_gateway(ex):
             if not cli_provider or cli_provider.get("type") != "claude_cli":
                 # 优先用本阶段配置的 claude_cli 后端；否则回退到全局第一个 claude_cli 类型供应商。
                 # 执行器 shell 模式语义上必须走 claude_cli 后端；provider 字段在 shell 模式下仅作
@@ -136,21 +146,39 @@ class RunnersShellMixin:
                     "并确保 config/providers.yaml 中存在 type: claude_cli 的供应商（经 LiteLLM 代理）。"
                 )
         else:
-            # native 执行器（workbuddy / qoder / trae / dsh）自带账号体系与模型配置，
+            # native 执行器（codebuddy / trae / dsh）自带账号体系与模型配置，
             # **不经 LiteLLM 代理**：不做 claude_cli 后端解析与回退，provider 仅用于
             # 预算估算与展示；模型留空即用 CLI 自身的默认模型。
+            #
+            # 这里的模型名有两套**互不通用**的语义，不能混：
+            #   ov["shell_model"]   CLI 内建模型 ID（deepseek-v4-pro / custom-local:chat），
+            #                       前端「执行器模型」下拉写入，claude-tier 之外的 CLI 才认识；
+            #   cli_model           自研 / 代理路径的模型名（LiteLLM 别名 chat、qwen3:14b），
+            #                       历史阶段配置里可能是它 —— **绝不能透传给 CLI**，
+            #                       codebuddy 会直接以未知模型拒绝，比忽略更糟。
+            # 因此回落顺序刻意不含 cli_model：新字段 > executors.yaml > CLI 自身默认。
             cli_provider = None
-            cli_model = (cli_model or "").strip()
+            _ov = {}
+            if requirement_id:
+                try:
+                    _ov = await self.state.forge_db.get_stage_override(
+                        requirement_id, stage.get("id")) or {}
+                except Exception:
+                    _ov = {}
+            cli_model = native_shell_model(_ov, ex)
 
         # 阶段提示词（与 doc / multi_doc 阶段共用同一套覆盖优先级）
         requirement_content = await self._requirement_content(requirement_id)
-        # 注入预算随模型窗口缩放。执行器路径必须按 cli=True 计算：CLI 固有开销（tools
-        # schema ≈17k tokens）不参与提示词，却真占窗口，不扣就会把仓库素材注入到把窗口撑爆。
+        # 注入预算随模型窗口缩放。执行器路径必须按 cli=True 计算：CLI 固有开销不参与
+        # 提示词，却真占窗口，不扣就会把仓库素材注入到把窗口撑爆。开销按**执行器描述符**
+        # 取（dsh 无工具 schema，6k 而非 Claude 的 17k），否则同一个模型、dsh 拿到的
+        # 上下文比自研路径少一大截，产出质量自然偏低。
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
             filter_ids=[codebase_id] if codebase_id else None,
             repo_budget_chars=self._repo_budget(
-                cli_provider_name if cli_provider else provider, cli=True))
+                cli_provider_name if cli_provider else provider, cli=True,
+                cli_overhead=ex.fixed_overhead_tokens))
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
 
         if is_build:
@@ -195,14 +223,30 @@ class RunnersShellMixin:
                     "未找到带可用本地路径的绑定代码库。请先在「代码库绑定」中为当前需求"
                     "添加代码库并填写本地路径（local_path）。"
                 )
+            # ---- 轻量隔离（git worktree 副本）：执行器只改副本，原检出一行不动 ----
+            # 失败降级（非 git / 游离 HEAD / git 不可用）不阻断构建，但要如实告知——
+            # 「以为隔离了其实没有」比不隔离更危险。
+            valid_for_build, sandbox_skipped = await self._prepare_build_sandbox(
+                requirement_id, valid, codebase_id)
             engineer_config = self.llm.config.get("dev_engineer", {})
             allowed_tools = engineer_config.get("allowed_tools", [])
             workspace_path, link_mapping = self._build_unified_workspace(
-                requirement_id, valid, design, stage_prompt=stage_prompt, codebase_id=codebase_id)
+                requirement_id, valid_for_build, design, stage_prompt=stage_prompt,
+                codebase_id=codebase_id)
             # 把本阶段引用的技能复制到统一工作区的 .claude/skills，使 CLI 像原生技能一样发现并调用
             self._inject_build_skills(workspace_path, await self._effective_skills(stage, requirement_id))
-            if len(valid) == 1:
-                cb = valid[0]
+            sandboxed = [cb for cb in valid_for_build if cb.get("sandboxed")]
+            if sandboxed:
+                yield {"type": "notice", "text": (
+                    "\n🔒 构建隔离：本次在 git worktree 副本中进行（" +
+                    "、".join(cb.get("name") or "" for cb in sandboxed) +
+                    "），原检出不改动；确认构建时才快进合入原分支。\n")}
+            for sk in sandbox_skipped:
+                yield {"type": "notice", "text": (
+                    f"  · {sk.get('name') or sk.get('codebase_id')}: 未隔离"
+                    f"（{sk.get('reason')}），本次会**直接修改真实目录**\n")}
+            if len(valid_for_build) == 1:
+                cb = valid_for_build[0]
                 yield f"\n# 🛠️ Build 正在处理代码库: {cb.get('name', cb.get('path'))}\n\n"
             else:
                 yield f"\n# 🛠️ Build — 统一 Workspace 模式（聚合 {len(link_mapping)} 个代码库）\n\n"
@@ -211,11 +255,20 @@ class RunnersShellMixin:
                 (f"{stage_prompt.strip()}\n\n" if stage_prompt.strip() else "")
                 + "请先阅读当前工作区下的 CLAUDE.md 文件，获取完整开发任务（技术方案）与代码库目录结构，"
                 "然后严格按照其中的技术方案直接完成代码修改，不要只输出方案或总结。"
-                "本工作区通过符号链接映射真实代码库，所有修改会直接写回真实代码库。"
+                + ("本工作区通过符号链接映射**隔离副本**（git worktree），修改不会立即影响原检出，"
+                   "人工确认构建后才会合入原分支。"
+                   if sandboxed else
+                   "本工作区通过符号链接映射真实代码库，所有修改会直接写回真实代码库。")
             )
             # ⚠️ 内联技能方法论正文：build 路径把技能名塞进提示词、并依赖 .claude/skills
             # 目录注入；此处再内联一份正文，确保 CLI 无论以何种方式消费技能都能拿到方法论。
-            skills_ctx = await self._stage_skills_context(stage, requirement_id)
+            # 同样按已渲染提示词的剩余窗口给预算：build 的技能组合最多（5 份），
+            # 不设上限时同样会顶破小窗口，表现为「构建一跑就被预检拦下」。
+            skills_ctx = await self._stage_skills_context(
+                stage, requirement_id,
+                budget_chars=self._skills_budget(
+                    short_prompt, cli_provider_name if cli_provider else provider,
+                    cli=True, cli_overhead=ex.fixed_overhead_tokens))
             if skills_ctx:
                 short_prompt += "\n\n" + skills_ctx
             skill_names = await self._effective_skills(stage, requirement_id)
@@ -243,19 +296,25 @@ class RunnersShellMixin:
             # 「构建产出仅列变更文件」的权威来源。非 git 仓库 / git 不可用则跳过
             # （前端回落为展示构建文档）。仅 kind=claude_code 且执行器直接改码时触发。
             cb_key = codebase_id or ""
+            # 本次 run 的运行态（见 stage_context.RunState）：并发/重跑各自独立，
+            # 读写的永远是「这一次构建」的槽位，不会读到上一轮或另一个需求的结论。
+            run = self.ctx.run
             try:
-                self._build_changes_by_cb[cb_key] = await self._detect_build_changes(valid)
+                # 用 valid_for_build：隔离时这里指向副本，git status 才能看到构建改动
+                # （原检出没被碰过，对它跑 status 恒为空）。
+                run.build_changes[cb_key] = await self._detect_build_changes(valid_for_build)
             except Exception as e:
                 logger.warning(f"构建变更文件检测失败（非致命，前端回落展示文档）: {e}")
-                self._build_changes_by_cb[cb_key] = {"checked": False, "added": [], "modified": [], "deleted": [], "per_repo": []}
+                run.build_changes[cb_key] = {"checked": False, "added": [], "modified": [], "deleted": [], "per_repo": []}
             # ---- 构建结束后自动验证「本地构建/编译通过」：在真实代码库目录执行探测到的构建命令 ----
             # 作为「构建阶段验收标准」的客观证据，喂给运行后反思；失败仅标记违规、不阻断确认。
             # C2 隔离：验证结果按系统槽位写入（不再用实例单例，避免多系统并行 build 交叉覆盖）。
             yield {"type": "notice", "text": "\n🔧 正在对各绑定代码库执行本地构建/编译验证（自动探测命令）…\n"}
             try:
                 bc = await asyncio.to_thread(
-                    self._run_build_verification_sync, valid, self._build_changes_by_cb.get(cb_key))
-                self._build_check_by_cb[cb_key] = bc
+                    self._run_build_verification_sync, valid_for_build,
+                    run.build_changes.get(cb_key))
+                run.build_check[cb_key] = bc
                 for r in bc.get("per_repo", []):
                     if r.get("skipped"):
                         yield {"type": "notice",
@@ -265,7 +324,7 @@ class RunnersShellMixin:
                         yield {"type": "notice", "text": f"  · {r['repo']}: {status}（命令：{r.get('command')}）\n"}
             except Exception as e:
                 logger.warning(f"构建验证执行失败（非致命）: {e}")
-                self._build_check_by_cb[cb_key] = {"checked": False, "per_repo": []}
+                run.build_check[cb_key] = {"checked": False, "per_repo": []}
         elif stage.get("kind") == "multi_doc":
             # ---- multi_doc（design/review/test）执行器：按子阶段串行执行 ----
             # ⚠️ multi_doc 没有顶层 prompt，提示词按 phase role 逐个取（key=role，而非 "main"）。
@@ -286,7 +345,8 @@ class RunnersShellMixin:
                    f"🐚 执行器执行（{shell_cli}）· 仅捕获最终文本产出（不改动任何文件），"
                    "运行过程流不计入最终文档\n"}
             acceptance = await self._effective_acceptance(stage, requirement_id)
-            skills_ctx = await self._stage_skills_context(stage, requirement_id)
+            # 技能正文不再在调度前一次性拼装：各子阶段提示词体量不同，预算须按**本子阶段
+            # 已渲染提示词**实测反算，故下沉到 execute 内（读本地 SKILL.md，成本可忽略）。
             realized = await self._realized_implementation(
                 requirement_id, codebase_id=codebase_id)
             # 重跑时把此前多轮确认过的决策带进上下文（模型据此直接采用、不再重新列为待确认）
@@ -331,7 +391,14 @@ class RunnersShellMixin:
                         requirement_id, filter_ids=[codebase_id] if codebase_id else None),
                     pending_format_guide=_PENDING_FORMAT_GUIDE,
                 )
-                # 注入本阶段引用的技能方法论（SKILL.md 正文），与自研 _run_multi_doc 一致
+                # 注入本阶段引用的技能方法论（SKILL.md 正文），与自研 _run_multi_doc 一致。
+                # 预算按本子阶段已渲染提示词（含随后拼接的验收块）实测反算，小窗口下自动收敛。
+                skills_ctx = await self._stage_skills_context(
+                    stage, requirement_id,
+                    budget_chars=self._skills_budget(
+                        prompt + accept_block,
+                        cli_provider_name if cli_provider else provider, cli=True,
+                        cli_overhead=ex.fixed_overhead_tokens))
                 if skills_ctx:
                     prompt += "\n\n" + skills_ctx
                 # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文
@@ -414,7 +481,14 @@ class RunnersShellMixin:
             # research/plan 在提示词中「披露」关联技能，模型才能按需调用其方法论；此前仅自研 / build /
             # multi_doc 注入，执行器 doc 分支遗漏，导致该阶段即使关联了 skill 也拿不到方法论正文）。
             # doc 阶段不改码、无 .claude/skills 工作区，故只把方法论正文内联进提示词。
-            skills_ctx = await self._stage_skills_context(stage, requirement_id)
+            # 预算按**已渲染提示词**实测反算：技能正文此前无上限（research 内联 12,980 字符），
+            # 小窗口下会与 CLI 17k 固有开销一起把预算挤穿。
+            skills_ctx = await self._stage_skills_context(
+                stage, requirement_id,
+                budget_chars=self._skills_budget(
+                    stage_prompt + _DOC_OUTPUT_RULES,
+                    cli_provider_name if cli_provider else provider, cli=True,
+                    cli_overhead=ex.fixed_overhead_tokens))
             if skills_ctx:
                 stage_prompt += "\n\n" + skills_ctx
             skill_names = await self._effective_skills(stage, requirement_id)
@@ -481,7 +555,7 @@ class RunnersShellMixin:
           claude-* 全名。LiteLLM 别名（如 vllm 运行时的 "chat"）会被 unrecognized_model
           拦截，请求根本不会发到代理——因此 --model 只传档位别名，实际请求名由已注入的
           ANTHROPIC_DEFAULT_SONNET_MODEL（= LiteLLM 别名）在发请求时映射。
-        - `raw`（workbuddy / qoder / trae / dsh）：没有客户端白名单，模型 ID 原样传。
+        - `raw`（codebuddy / trae / dsh）：没有客户端白名单，模型 ID 原样传。
           空字符串表示「用 CLI 自身的默认模型」，此时不追加 --model。
         """
         if not is_known_cli(cli):
@@ -503,12 +577,17 @@ class RunnersShellMixin:
 
     def _build_cli_command(self, cli: str, prompt: str, model: str, allowed_tools,
                            edit_files: bool = False,
-                           final_file: str = None) -> List[str]:
+                           disable_tools: bool = False,
+                           final_file: str = None,
+                           gateway_ctx: dict = None) -> List[str]:
         """构造执行器 CLI 的启动命令（差异全部由执行器描述符表达）。
 
-        各 CLI 的非交互形态并不统一：claude / qoder / workbuddy 用 `-p PROMPT`，
+        各 CLI 的非交互形态并不统一：claude / codebuddy 用 `-p PROMPT`，
         trae 是独立子命令 `exec` 且提示词为位置参数，dsh 是 `--profile headless PROMPT`。
         把提示词放错位置会被 CLI 当成交互式启动、卡住不返回——这是适配层存在的首要原因。
+
+        `gateway_ctx` 由 _run_shell_stream 在网关模式构造（base/model/key 环境变量名/patch 路径），
+        交给描述符的 build_argv 按 gateway_inject 形态注入。
         """
         if not is_known_cli(cli):
             raise RuntimeError(f"不支持的执行器 CLI：{cli}（仅支持 {SHELL_CLIS}）")
@@ -517,7 +596,8 @@ class RunnersShellMixin:
         model = self._normalize_cli_model(cli, model)
         argv = ex.build_argv(exe, prompt, model=model or None,
                              allowed_tools=allowed_tools, edit_files=edit_files,
-                             final_file=final_file)
+                             disable_tools=disable_tools,
+                             final_file=final_file, gateway_ctx=gateway_ctx)
         extra = ex.configured_extra_args()
         if extra:
             # config/executors.yaml 的追加参数：位置参数型执行器必须插在提示词之前，
@@ -541,10 +621,10 @@ class RunnersShellMixin:
 
         - `env_kind=anthropic`（claude）：把 claude_cli 供应商的 base_url / api_key / model
           注入为 ANTHROPIC_*，请求发到 LiteLLM 代理，模型名映射与协议翻译由代理完成；
-        - `env_kind=native`（workbuddy / qoder / trae / dsh）：只继承白名单环境，
-          鉴权与模型由 CLI 自身配置，forge 不介入（不注入、不覆盖）；
-        - `output_mode`：`stream-json` 逐行解析事件 / `text` 直接累积 stdout /
-          `last-message-file` 结束后从落盘文件取最终正文（stdout 仅作过程展示）。
+        - `env_kind=native`（codebuddy / trae / dsh）：默认走网关（见 uses_gateway），
+          端点/模型经各自通道注入；仅显式 use_gateway:false 才完全交给 CLI 自身配置；
+        - `output_mode`：`stream-json` 逐行解析事件（含思考 thought）/ `text` 逐行累积
+          stdout / `last-message-file` 结束后从落盘文件取最终正文（stdout 仅作过程展示）。
         """
         ex = get_executor(cli)
         cli = ex.id
@@ -559,18 +639,19 @@ class RunnersShellMixin:
                 "或在「阶段定制」中补充。"
             )
         base = (cli_provider.get("base_url") or "").rstrip("/")
-        if ex.requires_proxy:
+        if uses_gateway(ex):
             model = override_model or cli_provider.get("default_model") or ""
             small = cli_provider.get("small_fast_model") or model
         else:
-            # native 执行器：模型只认它自己的配置。forge 里的模型名是 LiteLLM 别名
-            # （chat / qwen3:14b），传给自带账号体系的 CLI 会被当「不存在的模型」拒绝；
-            # 留空则用 CLI 默认模型，是最不容易出错的默认行为。
-            model = ex.default_model
+            # 未开启网关的 native 执行器：模型只认它自己的命名空间（CLI 内建模型 ID）。
+            # `override_model` 在上游已按「需求覆盖 shell_model > executors.yaml」算好，
+            # 这里再兜一次描述符默认值，兼容直接调用本方法的路径（如采纳修复）。
+            # 注意它**不是** forge 的 LiteLLM 别名——别名在 native 分支上游就被丢弃了。
+            model = (str(override_model or "").strip() or ex.default_model)
             small = model
         api_key = cli_provider.get("api_key") or "local"
-        # native 执行器不要求代理后端：模型留空即「用 CLI 自身默认模型」，不传 --model。
-        if ex.requires_proxy:
+        # 未走代理的执行器不要求后端：模型留空即「用 CLI 自身默认模型」，不传 --model。
+        if uses_gateway(ex):
             if not model:
                 raise RuntimeError("claude_cli 后端未配置 default_model，无法启动执行器 CLI。")
             if not base:
@@ -618,10 +699,16 @@ class RunnersShellMixin:
         # F4 观测性：执行器对模型名的处理对上层不可见（claude 因客户端仅认档位名，
         # 被迫降级为 sonnet 再靠 ANTHROPIC_DEFAULT_SONNET_MODEL 映射回别名），实际请求的
         # LiteLLM 别名只能翻代理日志反推。这里显式输出「UI 选择 → 实际请求」，消除歧义。
-        if ex.requires_proxy:
+        if uses_gateway(ex):
+            # claude 的客户端只认档位名，实际别名靠 ANTHROPIC_DEFAULT_*_MODEL 映射；
+            # codebuddy 等 raw 风格的 CLI 直接把别名发过去即可 —— 文案随之分叉。
+            mapped = ex.model_style == "claude-tier"
             yield {"type": "notice", "text":
-                   f"\n🤖 执行器 {cli} 模型：UI 选择 `{override_model or cli_provider.get('default_model')}`"
-                   f" → 实际请求 LiteLLM 别名 `{model}`（经本地代理 {base or 'LiteLLM 代理'} 统一路由）\n"
+                   f"\n🤖 执行器 {cli} 模型："
+                   + (f"UI 选择 `{override_model or cli_provider.get('default_model')}`"
+                      f" → 实际请求 LiteLLM 别名 `{model}`" if mapped
+                      else f"`{model}`")
+                   + f"（经本地代理 {base or 'LiteLLM 代理'} 统一路由）\n"
                    f"📐 上下文预算：CLI 固有 {overhead:,} + 提示词 {est_prompt:,}"
                    f" + 输出上限 {max_output:,} ≈ {est_total:,} tokens"
                    + (f"（窗口 {int(ctx_limit):,}）\n" if ctx_limit
@@ -634,7 +721,7 @@ class RunnersShellMixin:
                    f"{'（未配置窗口上限，不做拦截）' if not ctx_limit else f'，窗口 {int(ctx_limit):,}'}\n"}
 
         # 未安装快速失败：与其让 create_subprocess_exec 抛裸 FileNotFoundError
-        # （用户只看到 "No such file or directory: 'qoder'"），不如在此给出安装与配置路径。
+        # （用户只看到 "No such file or directory: '<bin>'"），不如在此给出安装与配置路径。
         if not ex.is_installed():
             raise RuntimeError(
                 f"未找到执行器 {ex.label}（尝试过：{' / '.join(ex.bins)}）。\n"
@@ -642,18 +729,54 @@ class RunnersShellMixin:
                 f"   若已装在非 PATH 位置：设置环境变量 {ex.env_bin_var()}，"
                 f"或在 config/executors.yaml 写 overrides.{ex.id}.bin"
             )
-        # last-message-file 型执行器（trae）需要把「智能体最后一条消息」落盘再读，
-        # 因为它的 stdout 是过程流、事件格式也未公开承诺稳定。
+        # last-message-file 型执行器（若有）需要把「智能体最后一条消息」落盘再读，
+        # 因为它的 stdout 是过程流、事件格式未公开承诺稳定。当前四个执行器均已不用此模式。
         final_file = None
         if ex.output_mode == "last-message-file":
             fd, final_file = tempfile.mkstemp(prefix="forge_cli_final_", suffix=".md")
             os.close(fd)
-        cmd = self._build_cli_command(cli, dev_doc, model, allowed_tools,
-                                      edit_files=edit_files, final_file=final_file)
+        # 模型若已通过环境变量 / -c 参数 / patch 下发，就**不要**再传 --model：
+        # 这类 CLI 的 --model 带内建模型名白名单校验（`--help` 里那句 "Currently
+        # supported: (...)"），喂一个 LiteLLM 别名会被客户端直接拒绝，请求根本发不到
+        # 代理；而网关通道不做该校验，别名由代理侧解析。
+        argv_model = model
+        gw_ctx: dict = {}
+        patch_file = None
+        if uses_gateway(ex):
+            if ex.gateway_env.get("model") or ex.gateway_inject in (
+                    "config-args", "profile-patch"):
+                argv_model = ""
+            if ex.gateway_inject in ("config-args", "profile-patch"):
+                key_var = ex.gateway_env.get("api_key") or ""
+                gw_ctx = {"base": base, "model": model, "api_key_var": key_var}
+                if ex.gateway_inject == "profile-patch":
+                    # dsh：把指向 LiteLLM 的 provider patch 写到临时文件，--patch 注入。
+                    # 真实密钥不落盘（patch 里只有 apiKeyEnv 变量名），退出即删。
+                    fd, patch_file = tempfile.mkstemp(
+                        prefix="forge_dsh_gateway_", suffix=".yml")
+                    with os.fdopen(fd, "w", encoding="utf-8") as pf:
+                        pf.write(build_dsh_gateway_patch(base, model, key_var))
+                    gw_ctx["patch_path"] = patch_file
+        cmd = self._build_cli_command(cli, dev_doc, argv_model, allowed_tools,
+                                      edit_files=edit_files,
+                                      disable_tools=not edit_files,  # 文档阶段只读，CLI 不得写文件
+                                      final_file=final_file,
+                                      gateway_ctx=gw_ctx or None)
+        _guard_profile = None  # Seatbelt 策略临时文件路径；未启用沙箱时为 None
         try:
+            # stdin 必须显式置 DEVNULL：不传时子进程继承后端进程的 stdin， traecli
+            # （Codex 系）检测到「有 stdin 但不是 tty」就打印
+            # "Reading additional input from stdin..." 并等待输入，while 后端永远不发
+            # 数据 → 表现为卡住 + 误导性提示。四个执行器的 prompt 都走参数/位置参数，
+            # 没有任何一个依赖 stdin 传任务，置 DEVNULL 对它们全部安全。
+            # 阶段 0 · 执行沙箱：资源限额（RLIMIT_*）+ 可选 macOS Seatbelt 沙箱。
+            # 降级不阻断——任何不可用都回退到「无限额 / 无沙箱」直跑，防护是增强项。
+            _guard = build_guard_kwargs(cmd, cwd)
+            _guard_profile = _guard.get("_guard_profile_path")
             proc = await asyncio.create_subprocess_exec(
-                *cmd, cwd=cwd, env=env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                *_guard["argv"], cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                preexec_fn=_guard["preexec_fn"])
 
             # F7 取消钩子：把子进程登记进模块级注册表，供「停止」端点查表发 SIGTERM；
             # 仅在 (requirement_id, stage) 齐全时登记，避免污染注册表。
@@ -702,7 +825,10 @@ class RunnersShellMixin:
                 doc_mode = not edit_files
                 final_result = ""      # 最终 result 事件正文（文档类阶段草稿来源）
                 streamed_text = ""     # 兜底：若未产生 result 事件，用中间轮 text 拼接为正文
+                tool_denied = False    # CLI 写文件被拒后只回权限说明：不能当正文存草稿
                 n_result_events = 0    # D1: 诊断——统计捕获到的 result 事件数（判解析是否命中）
+                n_parsed_lines = 0     # P0-1/M1-1：成功 json.loads 的行数（判解析是否整体未命中）
+                total_bytes = 0        # P0-1/M1-1：stdout 累计字节数（parse_miss 判据的分子）
                 first_chunk_ts = None  # D1: 首包时间，判 claude 是否真的在产出
                 while True:
                     try:
@@ -716,6 +842,7 @@ class RunnersShellMixin:
                         raise
                     if not chunk:
                         break
+                    total_bytes += len(chunk)
                     if first_chunk_ts is None:
                         first_chunk_ts = time.monotonic()
                         logger.info(f"[{cli}] 收到首包 stdout（doc_mode={doc_mode}），开始解析流")
@@ -727,6 +854,7 @@ class RunnersShellMixin:
                             continue
                         try:
                             p = json.loads(line)
+                            n_parsed_lines += 1
                         except json.JSONDecodeError:
                             # B1: 解析失败的行（非 JSON，如 CLI 诊断输出混入 stdout）作为过程提示
                             # 透传前端，绝不进草稿正文（notice 事件不计入 buf）。
@@ -739,6 +867,15 @@ class RunnersShellMixin:
                                 if doc_mode:
                                     final_result = ev
                                     n_result_events += 1
+                                    if is_tool_permission_denial(ev):
+                                        tool_denied = True
+                                        logger.error(
+                                            "[%s] 最终文本是「写文件权限被拒」的说明而非报告，判 zero_output", cli)
+                                        yield {"type": "error", "fatal": True, "reason": "zero_output",
+                                               "text": "\n❌ 执行器尝试把报告写入文件但写入权限被拒，最终只返回了"
+                                                       "权限说明，不能作为阶段产出。文档阶段已禁用 CLI 工具，"
+                                                       "请重跑让模型直接输出 Markdown。\n"}
+                                        continue  # 拒绝说明只作过程播报，不下发为正文
                                 else:
                                     full += ev
                                 yield ev
@@ -752,15 +889,28 @@ class RunnersShellMixin:
                 logger.info(
                     f"[{cli}] 流读取结束 doc_mode={doc_mode} result事件数={n_result_events} "
                     f"final_result长度={len(final_result)} streamed_text长度={len(streamed_text)}")
-                if doc_mode and not final_result and not streamed_text:
+                # P0-1 / M1-1：解析未命中判定 —— 有字节产出却一行 JSON 都没解析出来，
+                # 说明 stdout 是 CLI 的版本提示 / 错误堆栈 / 非 stream-json 文本。
+                # 此前会把这种垃圾回落到 streamed_text（中间轮叙述）当正文，产出一份看似正常
+                # 实则全是过程日志的草稿。现在直接判 parse_miss 失败，禁止兜底。
+                parse_miss = total_bytes > 0 and n_parsed_lines == 0
+                if parse_miss:
+                    logger.error(
+                        f"[{cli}] 解析未命中：stdout 收到 {total_bytes} 字节，但 0 行可解析的 "
+                        f"stream-json（result事件数={n_result_events}）——判 parse_miss，不回落到中间轮叙述")
+                    yield {"type": "error", "fatal": True, "reason": "parse_miss",
+                           "text": f"\n❌ 执行器输出无法解析（收到 {total_bytes} 字节，但无有效 stream-json 事件）。"
+                                   "请检查 CLI 版本与 stream-json 输出格式是否兼容。\n"}
+                if doc_mode and not final_result and not streamed_text and not parse_miss:
                     logger.warning(
                         f"[{cli}] doc_mode 未捕获任何正文（final_result 与 streamed_text 均为空），"
                         f"草稿将为空——疑似 Claude stream-json 解析未命中 result 事件，"
                         f"请检查 Claude Code 版本与 _parse_claude_stream_event 兼容性")
                 # 文档类阶段：正文仅用最终 result（丢弃 agentic 中间轮 text，避免执行过程污染文档）；
                 # 若未产生 result 事件，则兜底用中间轮 text 拼接（退化路径，保证仍产出草稿）。
+                # P0-1：解析未命中时禁止回落（parse_miss 已经 yield fatal，正文应为空）。
                 if doc_mode:
-                    full = final_result or streamed_text
+                    full = "" if (parse_miss or tool_denied) else (final_result or streamed_text)
                 await proc.wait()
                 if proc.returncode != 0:
                     err = (await proc.stderr.read()).decode("utf-8", errors="replace")
@@ -770,9 +920,9 @@ class RunnersShellMixin:
                         yield f"\n⚠️ Claude Code 警告:\n```\n{err[:500]}\n```\n"
             else:
                 # 非 claude 执行器：按描述符的 output_mode 取正文。
-                # 各家 CLI 的 stream-json 事件形状不同（workbuddy 用 type:"message" +
-                # content[].output_text，qoder 未承诺逐字兼容），统一交给 cli_parsers
-                # 归一化；认不出的行只作过程提示，绝不当作正文（正文宁缺勿脏）。
+                # 各家 CLI 的 stream-json 事件形状不同（codebuddy 用 type:"message" +
+                # content[].output_text），统一交给 cli_parsers 归一化；
+                # 认不出的行只作过程提示，绝不当作正文（正文宁缺勿脏）。
                 doc_mode = not edit_files
                 clean_text_mode = ex.output_mode == "text"
                 final_result = ""
@@ -851,12 +1001,18 @@ class RunnersShellMixin:
                             f"stdout 长度={len(full)}")
                 elif doc_mode and not clean_text_mode:
                     # 纯文本执行器（dsh）的正文已逐行累加进 full，不能再按「result 事件」
-                    # 的口径覆盖成空——那会让 _last_build_result 丢失（构建变更检测依赖它）。
+                    # 的口径覆盖成空——那会让 run.last_build_result 丢失（测试据它断言
+                    # 「正文提取正确」；构建变更检测本身读的是 git 状态，不依赖它）。
                     full = final_result or streamed_text
                     if not full:
-                        logger.warning(
+                        # P0-1 / M1-1：解析不出正文即失败（此前只 warning，随后正文为空却被
+                        # orchestrator 当成功保存）。非 claude 执行器格式各异，统一按 parse_miss 记。
+                        logger.error(
                             f"[{cli}] doc_mode 未捕获任何正文（result 与 assistant 文本均为空）——"
-                            f"疑似事件格式未命中，请核对 {ex.label} 的输出格式")
+                            f"疑似事件格式未命中，判 parse_miss，请核对 {ex.label} 的输出格式")
+                        yield {"type": "error", "fatal": True, "reason": "parse_miss",
+                               "text": f"\n❌ {ex.label} 输出无法解析出正文，判为失败。"
+                                       "请核对该执行器的输出格式与 stream-json 兼容性。\n"}
                 if proc.returncode != 0:
                     err = (await proc.stderr.read()).decode("utf-8", errors="replace")
                     if err.strip():
@@ -892,6 +1048,17 @@ class RunnersShellMixin:
                     os.unlink(final_file)
                 except OSError:
                     pass
+            if patch_file:
+                try:
+                    os.unlink(patch_file)
+                except OSError:
+                    pass
+            # 阶段 0：清理 Seatbelt 策略临时文件（子进程已结束，策略文件不再需要）
+            if _guard_profile:
+                try:
+                    os.unlink(str(_guard_profile))
+                except OSError:
+                    pass
             # F7 取消钩子收尾：无论正常 / 异常 / 取消，都从注册表摘除本阶段子进程，避免残留句柄。
             if _exec_key:
                 _EXEC_PROCS.pop(_exec_key, None)
@@ -902,5 +1069,7 @@ class RunnersShellMixin:
                 "（避免无限运行烧 token）。如需更长运行时间，调大环境变量 "
                 "FORGE_EXECUTOR_TIMEOUT（秒）后重跑。\n"
             )
-        self._last_build_result = full
+        # 交给本次 run 的运行态（供测试断言「正文提取正确」等）；属 RunState 而非
+        # 实例属性——两个需求并发跑 shell 执行器时不会互相覆盖。
+        self.ctx.run.last_build_result = full
 

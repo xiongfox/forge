@@ -19,6 +19,7 @@ from ..stage_constants import (
     normalize_decision_text,
 )
 
+from .sanitize import sanitize_contract_detail, sanitize_iface
 from .common import (
     LEDGER_TABLE_HEADER,
     STATUS_CONFIRMED,
@@ -54,12 +55,16 @@ def parse_ledger_rows(content: str) -> Dict[str, Dict[str, Any]]:
         if len(cells) < ncol or not _TABLE_ID_RE.fullmatch(cells[_COL_ID] or ""):
             continue
         vm = _ROW_VERSION_RE.match(cells[_COL_VERSION] or "")
+        # 文档表格也可能带着旧的调研范围标注（历史数据 / 手工修数据）。按同一口径清洗：
+        # `confirm_interaction_entry` 会先把表格读回来再落库，不清洗就会把「未验证」
+        # 反向污染回 entries。
+        detail, _ = sanitize_contract_detail(cells[_COL_DETAIL] or "")
         out[cells[_COL_ID]] = {
             "status": _LABEL_STATUS.get(cells[_COL_STATUS], STATUS_DRAFT),
             "version": int(vm.group(1)) if vm else 1,
-            "detail": cells[_COL_DETAIL],
+            "detail": detail,
             "direction": cells[_COL_PEER],
-            "iface": cells[_COL_IFACE],
+            "iface": sanitize_iface(cells[_COL_IFACE] or ""),
         }
     return out
 

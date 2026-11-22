@@ -276,7 +276,13 @@ async def test_pending_item_undirected_attributed_to_both(orch):
 
 
 async def test_gate_blocks_provider_not_caller(orch):
-    """门禁全链路（plan）：调用方（支付系统）放行，接口提供方（订单系统）被拦。"""
+    """门禁全链路（plan）：调用方（支付系统）放行，接口提供方（订单系统）被拦。
+
+    前提是台账已定稿（两个系统都调研过）——否则拦的理由是「还没定稿」，与「条目未闭环」
+    无关（见 `check_ledger_gate` 的时序闸门）。这里显式铺上两侧 research 已确认。
+    """
+    for cb in (CB_ORDER, CB_PAY):
+        orch.state.put("research", cb, "# 调研\n\n（本用例只关心门禁归属）", status="confirmed")
     e = _dir_entry("C-3", CB_PAY, "支付系统", CB_ORDER, "订单系统")
     orch.state.put(LEDGER_STAGE_ID, "", "doc", status=STATUS_DRAFT, entries=[e])
 

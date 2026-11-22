@@ -1,24 +1,28 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Flag, ChevronLeft, ChevronRight, Focus, Plus, FileText, GitBranch, PanelLeft, Code2,
   MessageSquareCode, Sun, Moon, LogOut, Cpu,
 } from "lucide-react";
 import { AppHeader } from "./components/AppHeader";
-import { AppSkeleton, StageSkeleton } from "./components/AppSkeleton";
+import { AppSkeleton, StageSkeleton, StageStepperSkeleton } from "./components/AppSkeleton";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { HomeWorkbench } from "./components/HomeWorkbench";
 import { Sidebar } from "./components/Sidebar";
 import { StageCard } from "./components/StageCard";
 import { StageStepper } from "./components/StageStepper";
+import { PipelineProblemCard } from "./components/PipelineProblemCard";
+import { LockBanner } from "./components/LockBanner";
 import { StageOverrideDialog } from "./components/StageOverrideDialog";
 import { SystemCapsuleBar, type SystemStatus } from "./components/SystemCapsuleBar";
 import { CreateRequirementDialog } from "./components/CreateRequirementDialog";
 import { RequirementEditDialog } from "./components/RequirementEditDialog";
+import { ClarificationPanel } from "./components/ClarificationPanel";
 import { UserManagementDialog } from "./components/UserManagementDialog";
 import { Login } from "./components/Login";
 import { FullscreenReaderDialog } from "./components/dialogs/FullscreenReaderDialog";
 import { InteractionLedgerDialog } from "./components/dialogs/InteractionLedgerDialog";
 import { StageTemplateAdminDialog } from "./components/StageTemplateAdminDialog";
+import { RoleAdminDialog } from "./components/RoleAdminDialog";
 import { PipelineCustomizeDialog } from "./components/dialogs/PipelineCustomizeDialog";
 import { ProviderConfigDialog } from "./components/dialogs/ProviderConfigDialog";
 import { ReflectionExemptionDialog } from "./components/dialogs/ReflectionExemptionDialog";
@@ -27,16 +31,21 @@ import { SectionFillDialog } from "./components/dialogs/SectionFillDialog";
 import { Button, Badge, Spinner, useToast, hasOpenModal } from "./components/ui";
 import { api } from "./lib/api";
 import { useAuth } from "./hooks/useAuth";
-import { useRequirements, readLastRequirementId, clearLastRequirementId } from "./hooks/useRequirements";
+import { useRequirements, readLastRequirementId } from "./hooks/useRequirements";
 import { useProviders } from "./hooks/useProviders";
 import { useCodebases, useAllCodebaseNames } from "./hooks/useCodebases";
 import { useLedger } from "./hooks/useLedger";
 import { useStageRun } from "./hooks/useStageRun";
+import { useRequirementLock } from "./hooks/useRequirementLock";
 import { useStageActions } from "./hooks/useStageActions";
 import { useRequirementActions } from "./hooks/useRequirementActions";
 import { useStages } from "./hooks/useStages";
+import { useIsMobile } from "./hooks/useIsMobile";
 import { connectStageRun } from "./lib/sse";
-import { deriveStageState, deriveRequirementExec } from "./lib/stageState";
+import { ledgerEntryVisible } from "./lib/ledgerVisibility";
+import { deriveStageState } from "./lib/stageState";
+import { lockView } from "./lib/lockView";
+import { summarizeRequirements } from "./lib/reqStats";
 import {
   pickCurrentStage, pickActiveStage, stageNeighbors, buildSystemStatuses, isScopeMismatch, stageLabel,
 } from "./lib/stageView";
@@ -56,6 +65,7 @@ export default function App() {
   const {
     providers, setProviders,
     executors, selfLabel,
+    executorModels, loadExecutorModels,
     defaultProvider, setDefaultProvider,
     provider, setProvider,
     model,
@@ -85,13 +95,22 @@ export default function App() {
     return ids;
   }, [requirements, summaries]);
   const [cbBadgeKey, setCbBadgeKey] = useState(0);
+  // 评审范围是唯一要跑 git 采集的辅助数据（本机实测 200~500ms），独立于主区骨架加载：
+  // review 卡片据此区分「正在采集」与「确实没绑定代码库」，避免采集期间闪一句错误引导。
+  const [scopeLoading, setScopeLoading] = useState(false);
+  // 正在切换到的需求 id：点击后立刻给侧栏卡片一个加载态（阶段总览要 100~300ms 才回来，
+  // 期间旧卡片仍是选中样式会让用户以为点击没生效，只能再点一次）。
+  const [pendingSelectId, setPendingSelectId] = useState<string | null>(null);
+  const pendingEnteredLoadingRef = useRef(false);
   const summaryIds = useMemo(() => summaries.map((s) => s.id), [summaries]);
   const codebaseNamesById = useAllCodebaseNames(summaryIds, cbBadgeKey);
 
   // ---- 供应商（LLM）配置维护入口 + 管理员阶段模板管理 ----
   const [providerOpen, setProviderOpen] = useState(false);
   const [templateAdminOpen, setTemplateAdminOpen] = useState(false);
+  const [roleAdminOpen, setRoleAdminOpen] = useState(false);
   const openTemplateAdmin = useCallback(() => setTemplateAdminOpen(true), []);
+  const openRoleAdmin = useCallback(() => setRoleAdminOpen(true), []);
   const [dark, setDark] = useState(false);
   // 需求级流程编排（顺序 / 启停 / 自定义阶段）面板：入口在左侧需求卡片上，
   // 目标需求独立于当前选中需求（与「重置需求」的 resetTargetId 同范式）
@@ -112,8 +131,8 @@ export default function App() {
 
   // ---- 阶段总览（stages / content / 评审范围 / 编辑态 / 加载态 / 刷新）抽入 useStages hook ----
   const {
-    stages, content, codebaseStatuses, reviewScope, viewingStage, editingStage, editingDirty, loading,
-    editingStateRef, setStages, setContent, setCodebaseStatuses, setReviewScope,
+    stages, content, codebaseStatuses, pipelineHealth, reviewScope, viewingStage, editingStage, editingDirty, loading,
+    editingStateRef, setStages, setContent, setCodebaseStatuses, setPipelineHealth, setReviewScope,
     setViewingStage, setEditingStage, setEditingDirty, setLoading,
     loadRequirement, refreshStages, gateGuide, handleSwitch,
   } = useStages({
@@ -124,25 +143,12 @@ export default function App() {
     push,
   });
 
-  // 启动恢复：刷新后自动回到「上次选中的需求」，避免每次打开都落回空态重新查找。
-  // 用 useLayoutEffect：需求列表一就绪就在首次绘制前切走，不闪一帧空态。
-  // 仅在「列表已就绪 + 当前没有选中」时判定，避免把加载中的列表误判成空。
-  const [restoringLast, setRestoringLast] = useState(false);
-  const restoreTriedRef = useRef(false);
-  // 空态兜底入口用的「上次需求 id」：启动读一次即可（后续选中会由 setSelectedId 落盘）
+  // 默认落首页：登录后 / 刷新后不再自动恢复到「上次选中的需求」。
+  // 用户明确要求「登录后直接进入首页看板」——自动恢复会把用户直接丢进需求详情，
+  // 首页反而成了需要点「返回概览」才能到的第二屏。想要续做上次需求，首页看板里
+  // 有显式的「继续上次」入口（lastReq → onContinue），由用户主动选择，不默认恢复。
+  // lastStoredId 仍读一次，供首页「继续上次」卡片使用。
   const [lastStoredId] = useState<string | null>(() => readLastRequirementId());
-  useLayoutEffect(() => {
-    if (restoreTriedRef.current || !reqLoaded || requirements.length === 0) return;
-    restoreTriedRef.current = true;
-    if (selectedId) return;
-    const last = readLastRequirementId();
-    if (!last) return;
-    // 记录的需求已被删除 / 不在当前数据源：清掉记录，正常落到空态
-    if (!requirements.some((r) => r.id === last)) { clearLastRequirementId(); return; }
-    setRestoringLast(true);
-    // loadRequirement 会一并恢复代码库、阶段总览与评审范围（与点击侧栏卡片同一条链路）
-    loadRequirement(last).finally(() => setRestoringLast(false));
-  }, [reqLoaded, requirements, selectedId, loadRequirement]);
 
 
   // 专注模式（默认关）：主区只保留「当前阶段产出」，需求原文 / 代码库 / 提示词收为一行入口；
@@ -152,8 +158,16 @@ export default function App() {
   const [focusMode, setFocusMode] = useState(() => {
     try { return localStorage.getItem(FOCUS_MODE_KEY) === "1"; } catch { return false; }
   });
-  // 左侧需求列表收起态：初始跟随专注模式（专注 = 收起为细轨），也可手动展开 / 收起
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(focusMode);
+
+  // 窄屏（<768px）：侧栏从 300px 常驻列改为「56px 细轨 / 浮层抽屉」，否则详情页主区只剩 32px，
+  // 顶部环节工具条的 shrink-0 段会把页面撑出横向滚动（实测 390 → 544px）。
+  const isMobile = useIsMobile();
+
+  // 左侧需求列表收起态：默认收起（桌面端首屏也收成 56px 细轨，让首页看板占满宽度），
+  // 用户可手动展开 / 收起；窄屏强制收起。collapsed=true 即细轨。
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  // 视口切到窄屏时强制收起；回到桌面不覆盖用户原有选择
+  useEffect(() => { if (isMobile) setSidebarCollapsed(true); }, [isMobile]);
   // 专注模式切换：进入时收起左侧需求列表（右侧流程进度直接隐藏），退出时恢复
   // 用 useCallback（依赖 focusMode）而非内联函数：命令面板把它放进 useMemo 的依赖里，
   // 内联函数每次渲染都是新引用，会让命令集合无谓重建。
@@ -195,9 +209,21 @@ export default function App() {
   }, [dark]);
 
 
-  useEffect(() => { refreshMeta(); refreshRequirements(); }, [refreshMeta, refreshRequirements]);
+  // 元数据 / 需求列表的首拉：必须等登录态确定后再发。
+  // 旧实现无条件在挂载时拉一次，未登录（登录页）时这两个请求都是 401 → 右上角连弹
+  // 4 条「未登录或会话已过期」红色提示，把还停在登录页的用户直接吓一跳。
+  useEffect(() => {
+    if (!authUser) return;
+    refreshMeta();
+    refreshRequirements();
+  }, [authUser, refreshMeta, refreshRequirements]);
 
   // 首页工作台的默认阶段管道预览：仅在空态可见时拉一次（选中需求后由阶段总览接管）
+  //
+  // 依赖 authUser?.id：登录前页面也会挂载并发起这次请求，401 被下面的 catch 吞掉，
+  // 登录后 effect 的其余依赖没变 → 不会重试，首页就永远缺「默认阶段管道」这一块
+  // （用户表现：登录后首页底部没有默认阶段管道，刷新一下又有了）。
+  // 把登录态纳入依赖，登录完成后会自动补拉一次。
   useEffect(() => {
     if (selectedId || defaultPipeline.length > 0) return;
     let cancelled = false;
@@ -205,22 +231,37 @@ export default function App() {
       .then((sts) => { if (!cancelled) setDefaultPipeline(sts); })
       .catch(() => { /* 预览失败不影响首页其它内容 */ });
     return () => { cancelled = true; };
-  }, [selectedId, defaultPipeline.length]);
+  }, [selectedId, defaultPipeline.length, authUser?.id]);
 
   // 单一数据加载链路：切需求 / 切系统作用域都走这里，统一拉取阶段总览、产出、评审范围
   // 与台账。loadRequirement 只做事务性的上下文切换，不再重复发同一批请求——旧实现
   // 两个写者同时 setStages/setContent，最后完成的赢，快速切需求会把 A 的产出配给 B。
+  //
+  // 三条链路的关系（2026-11-17 调整，解决"点卡片要等半秒"）：
+  // - 主链路（阻塞 `loading`）：listStages → 各阶段正文。它决定主区卡片与右侧步骤条能否成形。
+  // - 辅助 A（评审范围）：要跑 git 采集（本机实测 200~500ms），**不依赖**阶段总览，改并行发起，
+  //   且不参与 `loading` —— 否则主区骨架要白等到 git 跑完。
+  // - 辅助 B（跨系统台账）：与阶段总览无依赖，同样并行 + 不阻塞。
+  // 旧实现把 A / B 串在主链路尾巴上，一次切需求的串行开销 ≈ 500~550ms（5 跳），
+  // 现压到 ≈ max(阶段, 正文) ≈ 200ms 出头，且 A / B 的到达不再让界面再跳一次。
   useEffect(() => {
     if (!selectedId) return;
     let cancelled = false;
     setLoading(true);
+    setScopeLoading(true);
+    // 先清上一需求的健康度：加载期间不残留旧横幅，失败路径也保持"无可判定结论"
+    setPipelineHealth(null);
+    // 辅助数据：与阶段总览并行，失败各自回落（评审范围失败 → 卡片按"未绑定代码库"引导）
+    const auxScope = api.getReviewScope(selectedId, currentCodebaseId).catch(() => null);
+    const auxLedger = api.getInteractionLedger(selectedId, currentCodebaseId).catch(() => null);
     (async () => {
       try {
-        const { stages: sts, codebaseStatuses: cbs } = await api.listStages(
+        const { stages: sts, codebaseStatuses: cbs, pipelineHealth: health } = await api.listStages(
           selectedId, currentCodebaseId);
         if (cancelled) return;
         setStages(sts);
         setCodebaseStatuses(cbs);
+        setPipelineHealth(health);
         // 关键修复：切换系统作用域时必须同步重刷各阶段文档正文，否则看板主区仍显示
         // 上一个代码库的产出（阶段状态 / 胶囊进度会刷新，但 content 不刷新 → 表现为切不过去）。
         const outs = await Promise.all(
@@ -230,13 +271,6 @@ export default function App() {
         const map: Record<string, string | null> = {};
         outs.forEach(([sid, c]) => { map[sid] = c; });
         setContent(map);
-        const scope = await api.getReviewScope(selectedId, currentCodebaseId).catch(() => null);
-        if (cancelled) return;
-        setReviewScope(scope);
-        // 跨系统交互契约台账：随「当前系统」切换刷新（投影按系统过滤，台账本体是共享的）
-        const lg = await api.getInteractionLedger(selectedId, currentCodebaseId).catch(() => null);
-        if (cancelled) return;
-        setLedger(lg);
       } catch (e) {
         if (cancelled) return;
         // 不再静默吞错：清空陈旧产出，避免「旧需求文档 + 新需求 id」被误确认。
@@ -244,15 +278,59 @@ export default function App() {
         setStages([]);
         setContent({});
         setCodebaseStatuses({});
+        setPipelineHealth(null);
         setReviewScope(null);
         push("加载阶段失败：" + (e as Error).message, "err");
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
+    (async () => {
+      const scope = await auxScope;
+      if (!cancelled) { setReviewScope(scope); setScopeLoading(false); }
+      // 跨系统交互契约台账：随「当前系统」切换刷新（投影按系统过滤，台账本体是共享的）
+      const lg = await auxLedger;
+      if (!cancelled) setLedger(lg);
+    })();
     return () => { cancelled = true; };
   }, [selectedId, currentCodebaseId]);
 
+  // 侧栏「切换中」标记的收口：等本轮阶段总览真正加载完（loading: true → false）再清，
+  // 不跟着 loadRequirement 的 resolve 清（它只等到代码库列表就返回，清早了卡片就没加载态）。
+  // 失败路径（加载失败、selectedId 未变）也在 loading 落回 false 时一并清掉，不会卡住。
+  useEffect(() => {
+    if (!pendingSelectId) return;
+    if (loading) { pendingEnteredLoadingRef.current = true; return; }
+    if (pendingEnteredLoadingRef.current) {
+      pendingEnteredLoadingRef.current = false;
+      setPendingSelectId(null);
+    }
+  }, [pendingSelectId, loading]);
+
+
+  // 侧栏 / 首页 / 命令面板统一的「切换需求」入口：先落一个"切换中"标记再真正加载。
+  // 点击立刻有反馈（卡片转圈 + 高亮），不用等下一条加载链路回来才知道点中了；
+  // 重复点同一需求直接忽略——否则会白跑一次 git 采集（评审范围）。
+  const handleSelectRequirement = useCallback((id: string) => {
+    if (id === selectedId) return;
+    pendingEnteredLoadingRef.current = false;
+    setPendingSelectId(id);
+    void loadRequirement(id);
+  }, [selectedId, loadRequirement]);
+
+  // 回到工作台概览：清掉选中态回到首页看板。
+  // 「选中需求」是单向的——点开需求后必须有显式入口才能回到概览页（顶栏 F / 侧栏看板图标）。
+  // 首页现在是默认落点（登录/刷新都进首页），不再自动恢复到上次需求；
+  // setSelectedId(null) 同时清掉落盘记录，首页「继续上次」卡片也不会再指向旧需求。
+  const handleBackToOverview = useCallback(() => {
+    if (!selectedId) return;
+    pendingEnteredLoadingRef.current = false;
+    setPendingSelectId(null);
+    setSelectedId(null);
+    setCurrentCodebaseId(null);
+    // 回到首页看板时收起左侧需求列表，保持首页首屏与默认进入时一致（看板占满宽度）
+    setSidebarCollapsed(true);
+  }, [selectedId, setSelectedId, setCurrentCodebaseId]);
 
   // 跨系统交互契约台账（handle*Ledger* 及数据 / 弹窗态 / 刷新）
   // 已抽入 useLedger hook，按原名对外暴露，调用点零改动。
@@ -264,12 +342,16 @@ export default function App() {
     handleConfirmLedgerItem,
     handleReingestLedger,
     handleRebuildLedger,
+    handleRejudgeLedger,
     handleClearLedger,
     handleDeleteLedgerEntry,
     handleConfirmLedgerEntry,
     handleResolveLedgerEntry,
     handleMergeLedgerEntry,
     handleEditLedgerEntry,
+    handlePromoteCandidate,
+    handleDismissCandidate,
+    handleSetScope,
   } = useLedger({ selectedId, currentCodebaseId, push, refreshStages });
 
   // 需求域（新建 / 编辑正文 / 上传文档 / 重置产出）及其弹窗开关、目标 id
@@ -317,6 +399,22 @@ export default function App() {
   // 运行门禁引导（useStageRun）：无参即作用于当前选中需求
   const openCodebaseSettings = useCallback(() => openCodebaseEdit(), [openCodebaseEdit]);
 
+  // 一键采纳「评审范围 4 要素」的建议值（review 卡片上的入口，多系统时 N×4 项）。
+  // 确认后必须把**两份**状态一起刷新：阶段总览（待确认项 / 运行门禁）与 reviewScope
+  // （运行前门禁的判据）。只刷一份会重新制造「卡片已清空、点运行仍说范围未确认」的死循环。
+  const handleConfirmReviewScope = useCallback(async () => {
+    if (!selectedId) return;
+    try {
+      await api.confirmReviewScope(selectedId, currentCodebaseId);
+      const scope = await api.getReviewScope(selectedId, currentCodebaseId).catch(() => null);
+      setReviewScope(scope);
+      try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不否认已确认 */ }
+      push("已按建议值采纳评审范围，现在可以运行评审了", "ok");
+    } catch (e) {
+      push("确认评审范围失败：" + (e as Error).message, "err");
+    }
+  }, [selectedId, currentCodebaseId, setReviewScope, refreshStages, push]);
+
   const closeEditDialog = () => {
     setEditDialogId(null);
     setEditCodebasesExpanded(false);
@@ -338,6 +436,8 @@ export default function App() {
     thoughtStage, setThoughtStage,
     exemption, setExemption,
     sectionFill, setSectionFill,
+    // 需求占用：本次运行被锁拒绝的凭据（展示由下方 lockView 与轮询结果合并成一条）
+    runBlock, setRunBlock,
     // 并行运行（跨系统扇出）：逐系统状态 + 一次启动全部系统 + 一次停止全部
     systemRuns,
     handleRun, handleRunAll, cancelRunAll, followStage,
@@ -368,10 +468,12 @@ export default function App() {
     handleSave,
     handleConfirmPending,
     handleReReflect,
+    reReflecting,
     handleLLMChange,
     handleExecutionModeChange,
     handleReviewerChange,
     handleReviewerReset,
+    handleShellModelChange,
   } = useStageActions({
     selectedId,
     currentCodebaseId,
@@ -394,6 +496,39 @@ export default function App() {
     gateGuide,
   });
 
+  // 需求占用：选中需求期间低频轮询「谁在跑」（锁是别人在自己机器上抢的，本浏览器
+  // 收不到任何事件；不轮询就只能等用户点运行撞 409 才知道）。
+  const {
+    lock: reqLock, loaded: lockLoaded, refresh: refreshLock, forceRelease, releasing: lockReleasing,
+  } = useRequirementLock(selectedId);
+
+  // 运行结束（runningStage 由「在跑」转「空闲」）时刷新一次占用：锁随结果提交释放，
+  // 不刷新的话占用条要等到下一个轮询周期才消失。
+  // 用「转移」而不是「当前值」判定：挂载时 runningStage 本就是 null，按当前值判会在
+  // 打开页面时多打一次和轮询重复的请求；依赖也只跟 runningStage 走，避免 refreshLock
+  // 换身份（切需求）时又重复采一次。
+  const prevRunningRef = useRef<string | null>(null);
+  const refreshLockRef = useRef(refreshLock);
+  refreshLockRef.current = refreshLock;
+  useEffect(() => {
+    const was = prevRunningRef.current;
+    prevRunningRef.current = runningStage;
+    if (was && !runningStage) void refreshLockRef.current();
+  }, [runningStage]);
+
+  // 占用条里的「这次没启动」凭据（来自 409）在锁真的消失后自动作废：
+  // 否则别人早就跑完了，界面还挂着一句「该需求正在执行」。
+  // 必须等首轮采集回来（lockLoaded）再判，否则 409 刚写下就被「还没采到」清掉。
+  useEffect(() => {
+    if (lockLoaded && runBlock && !reqLock) setRunBlock(null);
+  }, [lockLoaded, reqLock, runBlock, setRunBlock]);
+
+  // 占用条的**唯一**判据：显式 409 优先，其次轮询结果；自己占着不提示自己。
+  const lockInfo = useMemo(
+    () => lockView({ block: runBlock, lock: reqLock, meId: authUser?.id ?? null }),
+    [runBlock, reqLock, authUser?.id],
+  );
+
   // 阶段定制弹窗（提示词 / 模型 / 验收标准）
   const [overrideStage, setOverrideStage] = useState<string | null>(null);
 
@@ -407,6 +542,8 @@ export default function App() {
     ? deriveStageState(activeStage, { runningStageId: runningStage })
     : null;
   const { activeIdx, prevStage, nextStage } = stageNeighbors(stages, activeStage);
+  // 流程编排不合法（空阶段 / 失效依赖 / 环）：主区只给一处提示卡片，界面上不重复出现。
+  const pipelineInvalid = !!pipelineHealth && !pipelineHealth.ok;
 
   // 顶栏副标题：展示「选中需求」的有效管道链（已含自定义 / 停用 / 改序结果），
   // 让全局固定阶段的旧表述跟随需求级定制动态变化；无选中需求时回落「可定制」提示。
@@ -429,13 +566,14 @@ export default function App() {
     ? summaries.find((r) => r.id === lastStoredId) ?? null
     : null;
   // 顶栏摘要（未选中需求时用）：进行中需求数 / 全站待确认事项数
-  // 需求级执行态与侧栏卡片共用同一个函数：进行中 + 异常（需重跑 / 已驳回）都算未收口。
+  // 需求级执行态与侧栏卡片、首页概览共用同一个分桶（lib/reqStats.ts）：
+  // 进行中 + 异常（需重跑 / 已驳回）都算未收口。三处数字必须一致，否则同一屏自相矛盾。
   // 后端 summary 目前按「任一系统确认即确认」聚合，改为「最慢系统」属 P1，此处不动。
-  const inProgressCount = summaries.filter((s) => {
-    const exec = deriveRequirementExec(s);
-    return exec.key === "doing" || exec.key === "error";
-  }).length;
-  const pendingTotal = summaries.reduce((n, s) => n + (s.pending_count ?? 0), 0);
+  const inProgressCount = useMemo(() => summarizeRequirements(summaries).doing, [summaries]);
+  const pendingTotal = useMemo(
+    () => summaries.reduce((n, s) => n + (s.pending_count ?? 0), 0),
+    [summaries],
+  );
 
   // LLM 配置的统一打开动作：顶栏与 ⌘K 共用。打开时重拉一次供应商清单——
   // 初始化若因后端/代理异常失败，providers 会是空的，此时恰恰需要进配置页修地址与密钥，
@@ -550,12 +688,12 @@ export default function App() {
         hint: (s.pending_count ?? 0) > 0
           ? `待确认 ${s.pending_count}`
           : s.total > 0 ? `${s.confirmed}/${s.total}` : "未开始",
-        run: () => { void loadRequirement(s.id); },
+        run: () => { handleSelectRequirement(s.id); },
       }));
     return [...ops, ...reqs];
   }, [
     focusMode, sidebarCollapsed, selectedId, dark, summaries, authUser,
-    toggleFocusMode, openPipelineCustomize, openCodebaseEdit, loadRequirement, logout, openTemplateAdmin,
+    toggleFocusMode, openPipelineCustomize, openCodebaseEdit, handleSelectRequirement, logout, openTemplateAdmin,
     openLlmConfig,
   ]);
 
@@ -624,6 +762,7 @@ export default function App() {
         authUser={authUser}
         onOpenUserManagement={() => setUserMgmtOpen(true)}
         onOpenStageTemplates={openTemplateAdmin}
+        onOpenRoleAdmin={authUser?.role === "admin" ? openRoleAdmin : undefined}
         onLogout={logout}
         pipelineLabel={pipelineLabel}
         pipelineCustomized={pipelineCustomized}
@@ -631,16 +770,19 @@ export default function App() {
         reqCount={summaries.length}
         inProgressCount={inProgressCount}
         pendingCount={pendingTotal}
+        onBackToOverview={selectedId ? handleBackToOverview : undefined}
       />
 
       {/* 主体：三栏（侧栏 | 主区：需求+单个环节 | 右侧 step 节点）
           专注模式下左侧收成细轨、右侧直接隐藏，主区让位给当前阶段产出 */}
       <div className="flex flex-1 min-h-0">
         <Sidebar
+          overlay={isMobile}
           summaries={summaries}
           users={users}
           selectedId={selectedId}
-          onSelect={loadRequirement}
+          pendingId={pendingSelectId}
+          onSelect={handleSelectRequirement}
           onNew={() => setCreateOpen(true)}
           onEdit={(id) => {
             // 普通「编辑」入口保持代码库区块收起，避免上一次从「关联代码库」入口打开的状态残留
@@ -654,26 +796,41 @@ export default function App() {
           codebaseNamesById={codebaseNamesById}
           collapsed={sidebarCollapsed}
           onToggle={() => setSidebarCollapsed((c) => !c)}
+          onBackToOverview={selectedId ? handleBackToOverview : undefined}
         />
 
-        <main className="flex-1 min-w-0 overflow-y-auto thin-scroll p-4 space-y-4">
+        {/* 窄屏抽屉遮罩：点击空白处收起需求列表（z 低于抽屉 z-50、高于主区） */}
+        {isMobile && !sidebarCollapsed && (
+          <button
+            type="button"
+            aria-label="关闭需求列表"
+            className="fixed inset-0 z-40 bg-foreground/25"
+            onClick={() => setSidebarCollapsed(true)}
+          />
+        )}
+
+        {/* 主区是单一滚动容器：产出与卡片内容统一在这一层滚动，避免
+            「外层 overflow-y-auto + 产出区 max-h-[560px] 内滚」的双层滚动打断阅读位置。
+            执行日志面板已按用户要求移除（2026-11-18），命令输出/失败留痕仍在产出区展示。 */}
+        <main className="flex-1 min-w-0 flex flex-col min-h-0 p-4">
+          <div className="flex-1 min-h-0 overflow-y-auto thin-scroll space-y-4">
           {/* 空态：直接给出「新建 / 浏览已有 / 继续上次」三个出口，而不是一句「请从左侧选择」——
               侧栏默认收成细轨，首屏必须自己给得出入口 */}
-          {/* 需求列表首拉完成前不渲染空态：否则会先闪一帧「从一个需求开始」再跳到上次的需求 */}
-          {!selectedId && (!reqLoaded || loading || restoringLast) && (
+          {/* 需求列表首拉完成前不渲染空态：避免先闪一帧「从一个需求开始」 */}
+          {!selectedId && (!reqLoaded || loading) && (
             <div className="h-full flex items-center justify-center gap-2 text-muted-foreground">
-              <Spinner /> {restoringLast ? "正在恢复上次需求…" : "加载中…"}
+              <Spinner /> 加载中…
             </div>
           )}
-          {!selectedId && reqLoaded && !loading && !restoringLast && (
+          {!selectedId && reqLoaded && !loading && (
             <HomeWorkbench
               summaries={summaries}
               pipeline={defaultPipeline}
               lastReq={lastReq}
-              onSelect={loadRequirement}
+              onSelect={handleSelectRequirement}
               onNew={() => setCreateOpen(true)}
               onBrowse={() => setSidebarCollapsed(false)}
-              onContinue={loadRequirement}
+              onContinue={handleSelectRequirement}
               // 默认管道区块的一级入口：只有管理员能维护系统内置阶段的内容模板
               onOpenStageTemplates={authUser?.role === "admin" ? openTemplateAdmin : undefined}
             />
@@ -708,7 +865,7 @@ export default function App() {
                           {activeStageState?.label}
                         </Badge>
                         <span
-                          className="text-[10.5px] tabular-nums text-muted-foreground whitespace-nowrap"
+                          className="text-[11px] tabular-nums text-muted-foreground whitespace-nowrap"
                           title={`第 ${activeIdx + 1} 个环节 / 共 ${stages.length} 个`}
                         >
                           {activeIdx + 1}/{stages.length}
@@ -751,8 +908,10 @@ export default function App() {
                       // 跨系统契约入口胶囊：多代码库需求（≥2 个绑定代码库）常驻显示，
                       // 空台账也给出中性入口（可点开面板 / 触发懒入账），不再因 total=0 整颗消失；
                       // 单代码库 / 未绑定代码库的需求不显示（规格：单库零感知）。
-                      ledger={ledger?.enabled && (codebases?.length ?? 0) >= 2
-                        ? { total: ledger.total, unclosed: ledger.unclosed }
+                      // 另：全部生效阶段都设为「不涉及」（active_stages=0）时隐藏——编排里
+                      // 取消台账后入口应随之消失，判据见 lib/ledgerVisibility（与门禁同源）。
+                      ledger={ledgerEntryVisible(ledger) && (codebases?.length ?? 0) >= 2
+                        ? { total: ledger!.total, unclosed: ledger!.unclosed }
                         : null}
                       onLedger={() => {
                         setLedgerOpen(true);
@@ -779,8 +938,50 @@ export default function App() {
                 // 切需求 / 切系统时保持主区结构（导航条 + 产出卡），只把内容换成骨架，
                 // 避免每次都"整块塌成一行加载文字"再重新长出来
                 <StageSkeleton />
-              ) : activeStage ? (
+              ) : (
                 <>
+                  {/* 需求占用（别人正在这个需求上执行）—— 主区**唯一**一处占用提示。
+                      两个来源（点了运行被拒 409 / 轮询发现）在此合并成一条：
+                      同一屏出现两条说同一件事，正是项目里反复纠正过的形态。 */}
+                  {lockInfo && (
+                    <LockBanner
+                      view={lockInfo}
+                      stageName={runBlock?.stageName ?? null}
+                      onRetry={activeStage ? () => { setRunBlock(null); handleRun(activeStage.id); } : undefined}
+                      onDismiss={() => setRunBlock(null)}
+                      canForceRelease={authUser?.role === "admin"}
+                      releasing={lockReleasing}
+                      onForceRelease={async () => {
+                        const ok = await forceRelease("管理员在需求看板强制释放");
+                        push(ok ? "已强制释放该需求占用，可重新运行" : "释放失败：占用可能已结束或已被释放",
+                          ok ? "ok" : "err");
+                        if (ok) setRunBlock(null);
+                      }}
+                    />
+                  )}
+
+                  {/* 流程编排不合法 → 主区**唯一**一处提示（不再另加顶部告警条，
+                      避免「顶部黄条 + 空态文案」两处重复说同一件事）。 */}
+                  {pipelineInvalid && (
+                    <PipelineProblemCard
+                      issues={pipelineHealth?.issues ?? []}
+                      onOpenPipeline={() => openPipelineCustomize(selectedId)}
+                    />
+                  )}
+
+                  {/* intake 澄清轮：正文信息量不足的「标题型需求」，在跑管道前补齐关键事实。
+                      只渲染 pending 状态；answered/skipped 由组件内部返回 null，不占版面。 */}
+                  <ClarificationPanel
+                    requirement={selectedRequirement}
+                    onSaved={(updated) => {
+                      setRequirements((prev) =>
+                        prev.map((r) => (r.id === updated.id ? { ...r, clarification: updated.clarification } : r)));
+                      push("澄清已保存，会补充进各阶段", "ok");
+                    }}
+                  />
+
+                  {activeStage ? (
+                    <>
                   {/* 当前阶段产出 —— 看板主体，置顶优先占据视口 */}
                   <StageCard
                     key={activeStage.id}
@@ -800,6 +1001,7 @@ export default function App() {
                     // 反思闭环：改进重跑（F2/F7，依据上一轮反思差分反馈重跑）+ 重新反思（F5，仅重跑反思不清迭代）
                     onReRunFix={() => handleRun(activeStage.id, "reflection_fix")}
                     onReReflect={() => handleReReflect(activeStage.id)}
+                    reReflecting={reReflecting === activeStage.id}
                     onSave={(c) => handleSave(activeStage.id, c)}
                     onFullscreen={handleViewDoc}
                     onConfirmPending={(t, inp) => handleConfirmPending(activeStage.id, t, inp)}
@@ -809,9 +1011,12 @@ export default function App() {
                       model: activeStage.model ?? model,
                     }}
                     providers={providers}
-                    // 执行器清单（claude / workbuddy / qoder / trae / dsh，含本机安装探测）
+                    // 执行器清单（claude / codebuddy / trae / dsh，含本机安装探测）
                     executors={executors}
                     selfLabel={selfLabel}
+                    executorModels={executorModels}
+                    loadExecutorModels={loadExecutorModels}
+                    onShellModelChange={(m) => handleShellModelChange(activeStage.id, m)}
                     modelsByProvider={modelsByProvider}
                     onLLMChange={(p, m) => handleLLMChange(activeStage.id, p, m)}
                     // 生效执行模式（自研 self / 执行器 shell）与执行器 CLI：决定卡片徽章与下拉形态
@@ -824,6 +1029,8 @@ export default function App() {
                     onReviewerReset={() => handleReviewerReset(activeStage.id)}
                     onCustomize={() => setOverrideStage(activeStage.id)}
                     reviewScope={reviewScope}
+                    reviewScopeLoading={scopeLoading}
+                    onConfirmReviewScope={handleConfirmReviewScope}
                     onBindCodebase={() => openCodebaseEdit()}
                     requirementId={selectedId}
                     requirementName={selectedRequirement?.name}
@@ -835,6 +1042,7 @@ export default function App() {
                     systemRuns={systemRuns}
                     onRunAll={() => handleRunAll(activeStage.id)}
                     onCancelAll={() => cancelRunAll(activeStage.id)}
+                    onDocAdopted={() => { void refreshStages(selectedId, currentCodebaseId); }}
                   />
 
                   {/* 需求原文不再在主区常驻显示（去重：查看 / 编辑走侧栏卡片「编辑」弹窗，
@@ -848,25 +1056,59 @@ export default function App() {
                     </button>
                   )}
                 </>
-              ) : null}
+                  ) : (
+                    // 一个阶段都没有：编排合法（没有生效阶段）时给一句中性引导；
+                    // 编排不合法时上方已给出问题卡片，这里不再重复说一遍。
+                    !pipelineInvalid && (
+                      <div className="rounded-xl border border-dashed border-border bg-card px-5 py-10 text-center">
+                        <p className="text-[13px] font-bold text-foreground">该需求还没有可运行的环节</p>
+                        <p className="mt-1.5 text-[12px] leading-6 text-muted-foreground">
+                          在左侧需求卡片右上角的「流程编排」里启用需要的环节，或新建一个需求开始。
+                        </p>
+                      </div>
+                    )
+                  )}
+                </>
+              )}
             </>
           )}
+          </div>
         </main>
 
-        {/* 右侧：流程节点 step 面板（点击节点即联动中间看板；专注模式下直接隐藏，不占版面） */}
-        {selectedId && stages.length > 0 && !focusMode && (
-          <StageStepper
-            stages={stages}
-            currentId={currentStageId}
-            viewingId={activeStage?.id ?? null}
-            activeStage={activeStage}
-            outputs={content}
-            onSwitch={handleSwitch}
-            onViewDoc={handleViewDoc}
-            requirementName={selectedRequirement?.name}
-            codebaseName={codebases.find((c) => c.id === currentCodebaseId)?.name ?? null}
-            runningStageId={runningStage}
-          />
+        {/* 右侧：流程节点 step 面板（点击节点即联动中间看板；专注模式 / 窄屏下直接隐藏，不占版面）。
+            加载期间渲染同宽骨架：`stages` 在切需求时会被清空，若这一栏直接不渲染，主区会先被
+            撑宽、数据回来再被挤回去（一次点击抖两下），且用户完全看不到"进度正在来"。
+            流程编排不合法时整栏收起（2026-11-18 用户要求）：此时"流程进度"要么没阶段可显示，
+            要么显示的是被静默收敛过的残缺链路，两种都会误导用户——主区已有唯一的问题卡片。 */}
+        {selectedId && !focusMode && !isMobile && !pipelineInvalid && (
+          stages.length > 0 ? (
+            <StageStepper
+              stages={stages}
+              currentId={currentStageId}
+              viewingId={activeStage?.id ?? null}
+              activeStage={activeStage}
+              outputs={content}
+              onSwitch={handleSwitch}
+              onViewDoc={handleViewDoc}
+              requirementName={selectedRequirement?.name}
+              codebaseName={codebases.find((c) => c.id === currentCodebaseId)?.name ?? null}
+              runningStageId={runningStage}
+            />
+          ) : loading ? (
+            <StageStepperSkeleton />
+          ) : (
+            // 该需求一个阶段都没有（编排本身合法，只是没启用环节）：右栏同样给一条说明，
+            // 而不是整栏消失
+            <aside className="w-[212px] shrink-0 border-l border-border bg-card/50 flex flex-col">
+              <div className="px-3 py-2 border-b border-border shrink-0 flex items-center gap-1.5">
+                <Flag className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                <h3 className="text-[12px] font-bold truncate">流程进度</h3>
+              </div>
+              <p className="p-3 text-[12px] leading-5 text-muted-foreground">
+                该需求暂无环节。在左侧卡片的「流程编排」里启用后，这里会显示逐步进度。
+              </p>
+            </aside>
+          )
         )}
       </div>
 
@@ -890,12 +1132,16 @@ export default function App() {
           onConfirm: handleConfirmLedgerItem,
           onReingest: handleReingestLedger,
           onRebuild: handleRebuildLedger,
+          onRejudge: handleRejudgeLedger,
           onClear: handleClearLedger,
           onDeleteEntry: handleDeleteLedgerEntry,
           onConfirmEntry: handleConfirmLedgerEntry,
           onResolveEntry: handleResolveLedgerEntry,
           onMergeEntry: handleMergeLedgerEntry,
           onEditEntry: handleEditLedgerEntry,
+          onPromoteCandidate: handlePromoteCandidate,
+          onDismissCandidate: handleDismissCandidate,
+          onSetScope: handleSetScope,
         }}
       />
 
@@ -920,9 +1166,14 @@ export default function App() {
           // 两个 Modal 不叠加，先关当前再开全局。仅管理员可见该跳转。
           onOpenStageTemplates={() => { setOverrideStage(null); openTemplateAdmin(); }}
           onClose={() => setOverrideStage(null)}
-          onSaved={async () => {
+          onSaved={async (info) => {
             await refreshStages(selectedId);
             await refreshMeta();
+            // 验收标准是反思的判定基准：变了就让既有反思过期（后端已标记），
+            // 这里必须说出来——否则用户会以为「改了标准、点确定还是老样子」。
+            if ((info?.reflection_invalidated ?? 0) > 0) {
+              push("验收标准已变更：该阶段既有反思已标记过期，下次点「确定」会先按新标准自动重新反思并重新判定。", "info");
+            }
           }}
         />
       )}
@@ -955,6 +1206,11 @@ export default function App() {
         currentRequirementName={selectedRequirement?.name}
       />
 
+      {/* 角色人格管理（仅管理员）：维护内置角色的 system_prompt，写回 + 热重载 */}
+      {authUser?.role === "admin" && (
+        <RoleAdminDialog open={roleAdminOpen} onClose={() => setRoleAdminOpen(false)} />
+      )}
+
       {/* 需求级流程编排（左侧需求卡片入口）：顺序 / 启停 / 自定义阶段 */}
       {pipelineReqId && (
         <PipelineCustomizeDialog
@@ -973,6 +1229,9 @@ export default function App() {
             // 定制其它需求只需刷新需求摘要（进度 Badge 随有效阶段数变化）
             if (selectedId && pipelineReqId === selectedId) {
               await refreshStages(selectedId, currentCodebaseId);
+              // 契约台账模式变更会改变 active_stages：重拉台账让系统条上的
+              // 「跨系统契约」入口即时出现 / 消失（否则要等切需求才刷新）。
+              await refreshLedger(selectedId, currentCodebaseId);
             }
             // 刷新需求摘要：侧栏管道条与顶栏副标题的「有效管道链」都依赖 summaries.pipeline
             await refreshRequirements();

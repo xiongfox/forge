@@ -1,5 +1,6 @@
 """条目归并：三级匹配（字面 / 归一化 / 近邻）。"""
 
+import hashlib
 import logging
 
 from datetime import datetime
@@ -28,15 +29,91 @@ from .common import (
     render_entry_id,
 )
 from .direction import direction_complete
-from .entries import has_code_evidence
+from .entries import has_code_evidence, ledger_entry_auto_closable
+from .flow import ifaces_compatible
+from .view import direction_key
 
 logger = logging.getLogger(__name__)
+
+def same_statement(a: str, b: str) -> bool:
+    """两段契约描述是否「同一说法」（剥离方向子句后相似）。
+
+    唯一判据源：`merge_entries` 的归并判定与入向佐证的「并入 / 争议」都调它，
+    避免两处对「说法是否一致」各用一套阈值。
+    """
+    return _similar(_contract_core(a or ""), _contract_core(b or ""))
+
+
+def mark_statement_conflict(entry: Dict[str, Any], other_source: str,
+                            other_detail: str) -> None:
+    """对同一契约的两份不同说法标争议（形状与 `merge_entries` 的争议分支一致）。
+
+    争议的三要素必须齐：版本 +1（历史可追）、双方描述都留在 `details`、
+    正文合并成 `A ||| B` 并写 note——人工裁决时要能一眼看到两种说法。
+    """
+    details = dict(entry.get("details") or {})
+    if other_source:
+        details[other_source] = other_detail
+    entry["details"] = details
+    entry["version"] = int(entry.get("version") or 1) + 1
+    entry["status"] = STATUS_CONFLICT
+    sides = [(k, v) for k, v in details.items() if k != "*" and v]
+    entry["detail"] = " ||| ".join(dict.fromkeys(v for _, v in sides))
+    entry["note"] = ("两侧描述不一致："
+                     + "；".join(f"「{k}」记为 {v}" for k, v in sides))
+    entry["updated_at"] = datetime.now().isoformat()
+
 
 def _pair_compatible(a: set, b: set) -> bool:
     """系统对是否可视为同一交互：完全一致，或任一侧缺对端（历史数据 / 未标注）。"""
     if not a or not b:
         return True
     return a == b
+
+
+def render_candidate_id(entry: Dict[str, Any]) -> str:
+    """候选条目的稳定 ID（K-xxxxxxxx）。
+
+    候选来自「还不能算契约」的单侧说法，会随代码补齐而转正、也可能被修正后消失；
+    用内容指纹（接口名 + 剥离方向后的正文）派生，同一线索多次归并保持同一个 K 号，
+    人工才好在候选池里指着它说话。
+    """
+    fp = entry_fingerprint(entry) or (entry.get("iface") or "")
+    return "K-" + hashlib.sha1(fp.encode("utf-8")).hexdigest()[:8]
+
+
+def _cand_key(e: Dict[str, Any]) -> Tuple[str, str]:
+    return ((e.get("source_id") or ""),
+            normalize_decision_text(e.get("iface") or ""))
+
+
+def merge_candidates(prev: List[Dict[str, Any]],
+                     incoming: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把本次解析出的候选并入既有候选池（同来源 + 同接口 → 以最新为准）。
+
+    候选池与正式 entries **完全分开**：它不投影、不拦门禁、不能被确认，
+    只用来留痕——「这条交互被提出过，但还不足以成为契约」。
+    """
+    out = [dict(c) for c in (prev or [])]
+    index = {_cand_key(c): i for i, c in enumerate(out)}
+    now = datetime.now().isoformat()
+    for p in incoming or []:
+        e = dict(p)
+        e["updated_at"] = now
+        k = _cand_key(e)
+        if k in index:
+            old = out[index[k]]
+            e["id"] = old.get("id") or render_candidate_id(e)
+            e["first_seen_at"] = old.get("first_seen_at") or old.get("updated_at") or now
+            out[index[k]] = e
+        else:
+            e["id"] = render_candidate_id(e)
+            e["first_seen_at"] = now
+            index[k] = len(out)
+            out.append(e)
+    out.sort(key=lambda x: (x.get("source") or "", x.get("id") or ""))
+    return out
+
 
 def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], bool]:
     """三级匹配：字面精确 → 归一化精确 → 唯一近邻（≥0.82）。
@@ -46,9 +123,26 @@ def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optio
     另有旧数据修正兜底（见函数体注释）。
     """
     pair = set(p.get("pair") or [])
-    cands = [e for e in entries if _pair_compatible(pair, set(e.get("pair") or []))]
     iface = p.get("iface") or ""
+    # 接口身份不同的既有条目一律不并：`/pay/pos` 与 `/pay/posV2`、`PosPayController.posPay`
+    # 与 `PosPayController.payPos` 这类字面极像但确属不同端点的，近邻匹配能把相似度顶到
+    # 0.9 以上——误并成一条后下游会按错误契约施工，代价远大于多出一条待确认。
+    cands = [e for e in entries
+             if _pair_compatible(pair, set(e.get("pair") or []))
+             and ifaces_compatible(iface, e.get("iface") or "")]
     if cands:
+        # 方向优先（2026-11-20，出向契约方案 P1）：同一 iface 可能在两个方向上都存在
+        # （ack 回调、双向同步），方向是比字面/近邻更可靠的同一性证据。两侧方向都完整时
+        # 只跟同向条目比；没有同向的才退回原规则（方向缺失的历史数据照旧可并）。
+        #
+        # 刻意**不**把「方向相反」判成两条独立交互：方向写反与真实双向在文字上无法区分，
+        # 而前者的代价是下游把调用方实现成服务端。相反方向仍并进来、由下面的 dir_conflict
+        # 判争议交人工裁决——多一次人工，好过两条互相矛盾的真契约。
+        dkey = direction_key(p)
+        if dkey:
+            same_dir = [e for e in cands if direction_key(e) == dkey]
+            if same_dir:
+                cands = same_dir
         literal = [e for e in cands if (e.get("iface") or "") == iface]
         if literal:
             return literal[0], False
@@ -119,11 +213,16 @@ def _is_tombstoned(p: Dict[str, Any], removed: List[Dict[str, Any]]) -> bool:
 def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str],
                   parsed: List[Dict[str, Any]],
                   next_serial: int = 1,
-                  removed: List[Dict[str, Any]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]], int]:
+                  removed: List[Dict[str, Any]] = None,
+                  provisional: bool = False) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]], int]:
     """把本次解析出的条目并入既有台账（三级匹配归并 + 版本 / 冲突判定 + ID 分配）。
 
     返回 `(entries, changes, next_serial)`；
     `changes = {"added": [id...], "revised": [...], "conflict": [...], "suppressed": [...]}`。
+
+    `provisional=True`（台账尚未定稿：还有绑定系统没跑完来源阶段）时禁止一切自动确认——
+    新条目一律 draft，命中已有条目也不因「双方代码佐证」而翻成 confirmed。见
+    `ledger_entry_auto_closable` 的时序说明。
 
     判定规则：
       - 无匹配 → 新增条目（status=draft，version=1，ID 取 `next_serial` 递增，不复用）；
@@ -158,9 +257,11 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
             e["flow_code"] = p.get("flow_code") or ""
             e["route"] = p.get("route") or ""
             serial += 1
-            # 干净（方向 + 代码依据齐全）的新条目直接自动确认，无需人工点「确认」
+            # 自动确认的唯一条件：**双方系统代码都能佐证**。新条目只来自一个系统的
+            # 一次调研，因此这里恒为 draft——等对端也报同一交互并归并后才具备条件。
+            # （旧口径「方向 + 有代码依据」实为单侧自证，导致 C-3/C-4/C-5 事故。）
             e["status"] = (STATUS_CONFIRMED
-                           if (direction_complete(p) and has_code_evidence(p.get("detail") or ""))
+                           if ledger_entry_auto_closable(p, provisional=provisional)
                            else STATUS_DRAFT)
             e["version"] = 1
             e["sources"] = [p.get("source") or ""]
@@ -181,9 +282,35 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
         # 时，就该拿它的描述来比对——两侧说法一致才算「一致归并」，不一致才是争议）
         baseline = (details.get(p.get("source")) or details.get("*")
                     or next((v for v in details.values() if v), ""))
-        same = _similar(_contract_core(baseline), _contract_core(p.get("detail")))
+        same = same_statement(baseline, p.get("detail") or "")
         details[p.get("source")] = p.get("detail")
         match["details"] = details
+
+        # 证据按系统并集：两侧各报一次同一交互后，才可能凑齐「双方代码都佐证」。
+        # 这也是归并机制真正的价值——单侧的字段 / 证据在这里合成一条完整契约。
+        sides = {k: list(v) for k, v in (match.get("evidence_sides") or {}).items()}
+        for sid, evs in (p.get("evidence_sides") or {}).items():
+            bucket = sides.setdefault(sid, [])
+            for ev in evs or []:
+                if ev not in bucket:
+                    bucket.append(ev)
+        if sides:
+            match["evidence_sides"] = {k: v for k, v in sides.items() if v}
+        # 代码事实按「本次解析」刷新：`code_sides` / `iface_verified` / `code_direction`
+        # 都是解析那一刻的代码。重报时不刷新，下一次自动闭环就会拿旧接口的命中给新结论背书。
+        if p.get("code_sides") is not None:
+            match["code_sides"] = dict(p.get("code_sides") or {})
+        if p.get("iface_verified") is not None:
+            match["iface_verified"] = p["iface_verified"]
+        if p.get("code_direction"):
+            match["code_direction"] = p["code_direction"]
+        # 字段级不确定：任一侧提出就保留，直到人工补齐（不因另一侧说「没问题」就消失）
+        unv = list(match.get("unverified") or [])
+        for d in (p.get("unverified") or []):
+            if d not in unv:
+                unv.append(d)
+        if unv:
+            match["unverified"] = unv
 
         # 同步流/路由字段（拓扑派生，供流视图分组展示链路全景）；
         # ID 一律为自增唯一键 C-N，不把路径编码写进 ID——
@@ -222,11 +349,17 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
                                f"（source={p.get('source')}）→ 判争议")
 
         if same and not dir_conflict:
-            # 契约完整（方向 + 代码依据齐全）或无争议且曾确认 → 自动确认，无需人工点「确认」
-            if (prev_status.get(match.get("id")) == STATUS_CONFIRMED
-                    or (direction_complete(match)
-                        and has_code_evidence(match.get("detail") or ""))):
+            # 曾人工确认过 → 保持（人工裁决是更高权威）；否则仅当双方代码都佐证才自动确认。
+            # 争议例外：`same` 是「本系统这次说的与自己上次说的一样」，它证明不了争议已解——
+            # 争议只有人能裁决。重新入账把 conflict 洗回 draft/confirmed，等于让一份矛盾契约
+            # 靠「再跑一次」蒙过关。
+            if prev_status.get(match.get("id")) == STATUS_CONFLICT:
+                match["status"] = STATUS_CONFLICT
+            elif (prev_status.get(match.get("id")) == STATUS_CONFIRMED
+                    or ledger_entry_auto_closable(match, provisional=provisional)):
                 match["status"] = STATUS_CONFIRMED
+            else:
+                match["status"] = STATUS_DRAFT
             match["updated_at"] = now
             continue
 

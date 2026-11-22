@@ -182,3 +182,110 @@ describe("useStageRun · 续看进度与事件幂等", () => {
     expect(result.current.streamThought).toBe("T");
   });
 });
+
+// 回归：阶段跑完后「文档没即时展现，必须手工刷新页面」。
+// 根因是收尾刷新只挂在 done 事件上——服务端事件缓冲被截断（推理模型 thought+content
+// 双流，长跑必超上限）时 done 会丢，前端于是一直停在旧看板。
+describe("useStageRun · 运行收尾刷新", () => {
+  it("流结束但没收到 done → 仍刷新阶段总览与产出", async () => {
+    const connect = vi.fn().mockResolvedValue(undefined);   // 全程不调 onDone
+    const refreshStages = vi.fn().mockResolvedValue([]);
+    const { result } = renderHook(() =>
+      useStageRun(makeDeps({ connectStageRun: connect, refreshStages })));
+
+    await act(async () => { await result.current.followStage("plan", false); });
+
+    expect(refreshStages).toHaveBeenCalledWith("r1", "cb1");
+  });
+
+  it("收到 done → 刷新且只刷一次（兜底不重复触发）", async () => {
+    const connect = vi.fn(async (opts: any) => { await opts.handlers.onDone?.(); });
+    const refreshStages = vi.fn().mockResolvedValue([]);
+    const { result } = renderHook(() =>
+      useStageRun(makeDeps({ connectStageRun: connect, refreshStages })));
+
+    await act(async () => { await result.current.followStage("plan", false); });
+
+    expect(refreshStages).toHaveBeenCalledTimes(1);
+  });
+
+  it("用户取消（切需求 abort）不触发兜底刷新", async () => {
+    const connect = vi.fn((opts: any) => new Promise<void>((_, reject) => {
+      opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    }));
+    const refreshStages = vi.fn().mockResolvedValue([]);
+    const { result, rerender } = renderHook(
+      ({ id }: { id: string }) =>
+        useStageRun(makeDeps({ selectedId: id, connectStageRun: connect, refreshStages })),
+      { initialProps: { id: "r1" } }
+    );
+
+    act(() => { void result.current.followStage("plan", false); });
+    await act(async () => { rerender({ id: "r2" }); });
+
+    expect(refreshStages).not.toHaveBeenCalled();
+  });
+});
+
+// 需求占用（requirement_locks）：运行被锁拒绝时，必须留下**可解释的常驻凭据**，
+// 而不只是 3 秒 toast —— 用户没有操作痕迹可循，toast 消失后他无从回答「为什么没反应」。
+describe("useStageRun · 需求占用", () => {
+  const HOLDER = {
+    requirement_id: "r1", holder_task_id: "t1", holder_user: "user-b",
+    holder_node: "MacBook-A", holder_stage: "plan", status: "active",
+  };
+
+  it("启动被 409 拒绝 → 记下占用凭据（阶段名 + 后端文案 + 持有者）", async () => {
+    const connect = vi.fn(async (opts: any) => {
+      opts.handlers.onLocked?.({
+        code: "requirement_locked",
+        message: "该需求正在执行：张三 于 2026-11-19 14:00:00 发起「plan」，当前在 MacBook-A。",
+        holder: HOLDER,
+      });
+    });
+    const { result } = renderHook(() => useStageRun(makeDeps({
+      connectStageRun: connect,
+      stages: [{ id: "plan", name: "研发计划" } as any],
+    })));
+
+    await act(async () => { await result.current.handleRun("plan"); });
+
+    const block = result.current.runBlock!;
+    expect(block.stageId).toBe("plan");
+    expect(block.stageName).toBe("研发计划");
+    expect(block.message).toContain("张三");
+    expect(block.holder?.holder_user).toBe("user-b");
+    // 被拒 ≠ 在跑：运行态必须复位，否则卡片永远转圈
+    expect(result.current.runningStage).toBeNull();
+  });
+
+  it("重新发起运行时先清掉上一轮的占用条（避免与本次运行态同屏矛盾）", async () => {
+    const connect = vi.fn(async (opts: any) => {
+      opts.handlers.onLocked?.({ code: "requirement_locked", message: "上一次被拒", holder: HOLDER });
+    });
+    const { result } = renderHook(() => useStageRun(makeDeps({ connectStageRun: connect })));
+
+    await act(async () => { await result.current.handleRun("plan"); });
+    expect(result.current.runBlock).not.toBeNull();
+
+    connect.mockImplementationOnce(async () => { /* 这次正常起跑，不再被拒 */ });
+    await act(async () => { await result.current.handleRun("plan"); });
+    expect(result.current.runBlock).toBeNull();
+  });
+
+  it("切需求清空占用凭据（不能把「张工在跑」挂到另一个需求上）", async () => {
+    const connect = vi.fn(async (opts: any) => {
+      opts.handlers.onLocked?.({ code: "requirement_locked", message: "被占用", holder: HOLDER });
+    });
+    const { result, rerender } = renderHook(
+      ({ id }: { id: string }) => useStageRun(makeDeps({ selectedId: id, connectStageRun: connect })),
+      { initialProps: { id: "r1" } }
+    );
+
+    await act(async () => { await result.current.handleRun("plan"); });
+    expect(result.current.runBlock).not.toBeNull();
+
+    await act(async () => { rerender({ id: "r2" }); });
+    expect(result.current.runBlock).toBeNull();
+  });
+});

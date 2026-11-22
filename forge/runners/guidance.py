@@ -10,6 +10,9 @@ logger = logging.getLogger(__name__)
 
 _MERMAID_GUIDANCE = (
     "# Mermaid 图表语法约定（务必遵守，否则前端无法渲染）\n"
+    "- flowchart 首行必须包含 ELK 初始化（防节点重叠）："
+    "`%%{init: {\"flowchart\": {\"defaultRenderer\": \"elk\"}}}%%`；"
+    "sequenceDiagram 不要加此行（ELK 仅用于 flowchart）。\n"
     "- 文本换行必须用**自闭合**标签 `<br/>`，严禁写 `<br>` 或 `<br >`（未闭合会触发 "
     "mermaid 的 “Syntax error in text” 报错）。\n"
     "- 节点 / 参与者标签里若含特殊字符 `&` `<` `>` `|` `#` `{` `}` `:` ，请用双引号包裹标签，"
@@ -43,6 +46,10 @@ _DOC_OUTPUT_RULES = (
       "之类的过渡自述替代。\n"
     + "- 正文中不要出现「子阶段：」「阶段：」「提示词来源」等运行框架标记；"
       "若需分节，直接用自然语言章节标题（如「## 代码分析」）。\n"
+    + "- **不要调用任何工具，也不要写工具调用标记**（如 `<taskCreate>`、`<taskUpdate>`、"
+      "`<TodoWrite>`、JSON 形式的 function_call）。本阶段没有给你工具，也**不需要先建任务**："
+      "任何「先规划 / 先列待办 / 再逐步执行」的分步形式都会让本轮提前结束、产出为空。"
+      "你必须一次性直接输出完整 Markdown 文档。\n"
     + "- 以交付物口吻直接撰写，请直接输出完整 Markdown 文档。"
 )
 

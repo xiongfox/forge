@@ -31,7 +31,7 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
@@ -68,7 +68,7 @@ async def api_litellm_config_update(req: LiteLLMConfigUpdateReq, request: Reques
     路由改为「请求级动态」后无需人工维护 model_list；本接口保留给脚本 / 排障场景：
       - raw 模式：整段原始 YAML 写回（注释/格式调用方掌控）
       - 结构化模式：model_list / general_settings（密钥按 model_name 从磁盘保留）
-    保存后 LiteLLM 代理需重启（python run_litellm.py）才能加载新路由。
+    代理以 --reload 监听生成的运行时配置，保存后会自动加载（无需手动重启代理）。
     """
     _require_admin(request)
     try:

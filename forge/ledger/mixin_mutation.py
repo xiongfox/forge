@@ -12,6 +12,7 @@ from ..stage_config import LEDGER_STAGE_ID, RESEARCH_STAGE_ID
 from ..stage_constants import normalize_decision_text
 
 from .common import (
+    ADMISSION_ACCEPTED,
     STATUS_CONFIRMED,
     STATUS_DRAFT,
     contract_body_without_direction,
@@ -20,16 +21,29 @@ from .common import (
     strip_direction_clause,
 )
 from .direction import direction_complete, parse_declared_direction
-from .entries import has_code_evidence, parse_code_evidence
+from .entries import (
+    contract_code_complete,
+    has_code_evidence,
+    iface_check_required,
+    iface_flag,
+    parse_code_evidence,
+    sides_from_bilateral,
+)
+from .endpoints import verify_bilateral
+from .evidence import evidence_by_system
 from .flow import _derive_iface_code
+from .merge import merge_entries
 from .render import (
     _ledger_downstream_stages,
+    all_in_scope_confirmed,
     purge_ledger_entry_refs,
     purge_ledger_from_document,
     render_ledger_doc,
     strip_ledger_projection,
 )
 from .rows import archive_ledger_content
+from .scope import SCOPE_OUT
+from .sanitize import sanitize_contract_detail, sanitize_iface
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +79,7 @@ class LedgerMutationMixin:
                 "codebase_id": "",
                 "status": STATUS_DRAFT,
                 "entries": [],
+                "candidates": [],
                 "next_serial": 1,          # 重置语义：ID 从 C-1 重新发号
                 "sources": {},             # 清水位线：下次入账按全量重算
                 "draft_content": "",
@@ -88,6 +103,55 @@ class LedgerMutationMixin:
                 "archived_len": len(archived), "cleared_at": now,
                 "cleared_by": operator, "total": 0, "status": STATUS_DRAFT,
                 "purged_docs": purged_docs}
+
+    async def discard_interaction_ledger(self, requirement_id: str,
+                                         operator: str = "human") -> Dict[str, Any]:
+        """**彻底删除**台账记录（需求重置专用）：不留归档、不留墓碑、不留清空标记。
+
+        与「清空台账」（`reset_interaction_ledger`）的分工：
+          - 清空 = 需求还在推进，只是契约作废：归档旧文档、落 `cleared_at` 阻止懒入账回填、
+            全部系统自 plan 起标 stale，等 research 重跑后「重新归并」；
+          - 彻底删除 = 需求整体推倒重来（重置需求）：阶段产出也一并删掉，台账回到「从未生成」，
+            没有条目 / 候选 / 墓碑 / 归档 / `frozen_at` / `cleared_at` / `sources` 水位线。
+
+        为什么必须删记录而不是清字段：只要记录还在，`cleared_at` 就让面板停在
+        「已清空 · 待重建」、`archived_content` 让「旧文档已归档（N 字符）」继续可见、
+        `phase` 仍按「待定稿」参与门禁——这三件事对一次「重置需求」都是误导，用户要的是
+        回到未开始，不是待重建。删除后懒入账重新可用（`ledger_auto_ingest_allowed({})`），
+        但 research 产出已被清空，不会凭空长出条目。
+
+        历史遗留的 (台账, 某系统) 记录（早期三元组落库）按阶段整体删除，一并回收。
+        """
+        async with self._ledger_lock(requirement_id):
+            st = await self.get_ledger_state(requirement_id) or {}
+            entries = self.entries_with_status(st) if st else []
+            now = datetime.now().isoformat()
+            summary: Dict[str, Any] = {
+                "requirement_id": requirement_id,
+                "discarded": True,
+                "entries_before": len(entries),
+                "candidates_before": len(st.get("candidates") or []),
+                "removed_before": len(st.get("removed_history") or []),
+                "archived_len": len(st.get("archived_content") or ""),
+                "frozen_at_before": st.get("frozen_at"),
+                "cleared_at_before": st.get("cleared_at"),
+                "records_deleted": 0,
+                "discarded_at": now,
+                "discarded_by": operator,
+            }
+            # 必须走「按阶段删除」而不是再写一条空记录：写记录会把 cleared_at / 归档 /
+            # next_serial 高水位一起留下去，正是本次要消灭的中间态。
+            try:
+                summary["records_deleted"] = await self.state.delete_stage_state_for_stage(
+                    requirement_id, LEDGER_STAGE_ID)
+            except Exception as e:
+                logger.warning(f"[ledger] 删除台账记录失败（req={requirement_id}）: {e}")
+                raise
+        logger.info(
+            f"[ledger] 台账已彻底删除（req={requirement_id}，原 {summary['entries_before']} 条契约 / "
+            f"{summary['candidates_before']} 条候选 / 归档 {summary['archived_len']} 字符，"
+            f"删除 {summary['records_deleted']} 条记录，操作者 {operator}）")
+        return summary
 
     async def remove_interaction_entry(self, requirement_id: str, entry_id: str,
                                        codebase_id: str = None,
@@ -115,6 +179,9 @@ class LedgerMutationMixin:
             if target is None:
                 raise ValueError(f"台账中不存在条目：{entry_id}")
             was_confirmed = (target.get("status") or "") == STATUS_CONFIRMED
+            # 「已确认」只有在**范围内**才意味着下游看得见：被忽略过的条目从未投影出去，
+            # 删它既不构成「废弃已对齐契约」，也不必让全部系统重跑。
+            was_downstream = was_confirmed and (target.get("scope") or "") != SCOPE_OUT
             if was_confirmed and not allow_confirmed:
                 raise ValueError(
                     f"条目 {eid} 已确认，删除它等于单方面废弃一条已对齐的契约："
@@ -137,9 +204,9 @@ class LedgerMutationMixin:
             except Exception:
                 req = None
             doc = render_ledger_doc(remaining, requirement_name=(req or {}).get("name") or "",
-                                    revision=int(state.get("revision") or 0))
-            all_confirmed = bool(remaining) and all(
-                (e.get("status") or "") == STATUS_CONFIRMED for e in remaining)
+                                    revision=int(state.get("revision") or 0),
+                                    chains=state.get("chains") or [])
+            all_confirmed = all_in_scope_confirmed(remaining)
             state.update({
                 "requirement_id": requirement_id,
                 "stage_id": LEDGER_STAGE_ID,
@@ -161,11 +228,11 @@ class LedgerMutationMixin:
                 state["sources"] = {}
             await self._save_ledger_state(requirement_id, state)
 
-        if was_confirmed:
+        if was_downstream:
             await self._stale_all_systems(requirement_id)
         # 无论是否已确认都要清下游引用：未确认条目也可能被下游写成「契约修订：[C-x]」提议项
         purged_docs = await self._purge_ledger_in_system_docs(
-            requirement_id, entry_ids=[eid], drop_projection=was_confirmed)
+            requirement_id, entry_ids=[eid], drop_projection=was_downstream)
         logger.info(f"[ledger] 条目 {eid} 已删除（req={requirement_id}，"
                     f"剩余 {len(remaining)} 条，已确认={was_confirmed}）")
         return {"removed": eid, "was_confirmed": was_confirmed,
@@ -222,6 +289,11 @@ class LedgerMutationMixin:
                     inherited = parse_code_evidence(prior_detail)
                     if inherited:
                         new_detail += "；证据：" + "、".join(inherited)
+            # 人工录入同样过清洗：编辑框里可能粘贴了带「⚠️未验证（本次未调研…）」的段落。
+            # 人工编辑是契约的唯一新事实源，故 unverified 以本次文本重算、不继承旧值。
+            new_detail, _unv = sanitize_contract_detail(new_detail)
+            if not new_detail:
+                new_detail = prior_detail
 
             # ---- 调用方向：先算差异，方向没变就不动正文，避免无谓涨版本 ----
             dir_changed = False
@@ -256,7 +328,7 @@ class LedgerMutationMixin:
                     new_detail = f"{body}；{dir_txt}" if body else dir_txt
 
             # ---- 接口名 ----
-            new_iface = (iface or "").strip() or prior_iface
+            new_iface = sanitize_iface((iface or "").strip()) or prior_iface
             iface_changed = (normalize_decision_text(new_iface)
                              != normalize_decision_text(prior_iface))
             detail_changed = (normalize_decision_text(new_detail)
@@ -294,14 +366,46 @@ class LedgerMutationMixin:
             if detail_changed or dir_changed:
                 target["details"] = {"*": new_detail}
             target["detail"] = new_detail
+            # 正文变了 → 依据与「按系统归属」都要重算，不能沿用旧归属（否则改完仍显示旧侧）
+            target["evidence"] = parse_code_evidence(new_detail)
+            try:
+                _binds = await self.ledger_bindings(requirement_id)
+            except Exception:
+                _binds = []
+            target["evidence_sides"] = evidence_by_system(target["evidence"], _binds)
+            # 正文 / 接口名改过 → 代码事实一并重算（接口存在性、两侧角色、代码方向）。
+            # 不重算的话，改完接口仍带着改之前的 `code_sides`，`contract_code_complete`
+            # 会拿旧接口的角色命中给新接口背书。
+            # 实现方在绑定库之外（外部平台 / 未绑定系统）时不核存在性：端点由对方提供，
+            # 本侧核不到不算杜撰；顺带清掉旧口径留下的 False。
+            if iface_check_required(target.get("callee_id") or "",
+                                    {(b.get("id") or "") for b in _binds}):
+                _bila = verify_bilateral(target.get("iface") or "", _binds)
+            else:
+                _bila = {}
+                target.pop("iface_verified", None)
+            target["code_sides"] = sides_from_bilateral(_bila)
+            if _bila.get("caller") and _bila.get("callee"):
+                target["code_direction"] = {"caller": _bila["caller"], "callee": _bila["callee"]}
+            else:
+                target.pop("code_direction", None)
+            _flag = iface_flag(_bila.get("verdict"))
+            if _flag is not None:
+                target["iface_verified"] = _flag
+            if _unv:
+                target["unverified"] = _unv
+            else:
+                target.pop("unverified", None)
             target["version"] = prior_version + 1
-            # 内容变了 → 先回落待确认，再按既有「契约完整即自动闭环」口径重判：
-            # 编辑后方向 + 代码依据仍齐全 → 视为已核对（人工改的比模型产出更可信），
-            # 状态保持 confirmed；缺任一项才真正回到「待补正」。
+            # 人工编辑 = 人工裁决：方向 + 依据齐全即确认（人工改的比模型产出更可信），
+            # 但不等同于「双方代码佐证」——自动确认仍只认 evidence_sides 覆盖两侧。
             target["status"] = (STATUS_CONFIRMED
                                 if (direction_complete(target)
                                     and has_code_evidence(new_detail))
                                 else STATUS_DRAFT)
+            if target["status"] == STATUS_CONFIRMED and not contract_code_complete(target):
+                target["resolved_by"] = codebase_id or "human"
+                target["resolved_at"] = now
             target["updated_at"] = now
             target["edited_by"] = codebase_id or "human"
             target["edited_at"] = now
@@ -314,9 +418,9 @@ class LedgerMutationMixin:
             except Exception:
                 req = None
             doc = render_ledger_doc(entries, requirement_name=(req or {}).get("name") or "",
-                                    revision=int(state.get("revision") or 0))
-            all_confirmed = bool(entries) and all(
-                (e.get("status") or "") == STATUS_CONFIRMED for e in entries)
+                                    revision=int(state.get("revision") or 0),
+                                    chains=state.get("chains") or [])
+            all_confirmed = all_in_scope_confirmed(entries)
             state.update({
                 "requirement_id": requirement_id,
                 "stage_id": LEDGER_STAGE_ID,
@@ -335,7 +439,8 @@ class LedgerMutationMixin:
             await self._save_ledger_state(requirement_id, state)
 
         stale_systems: set = set()
-        if was_confirmed:
+        was_downstream = was_confirmed and (target.get("scope") or "") != SCOPE_OUT
+        if was_downstream:
             # 契约改过 → 按新归属标脏；方向被改（对端换了）时旧对端同样要重跑
             await self._propagate_ledger_changes(requirement_id, entries, [eid],
                                                  exclude_system=codebase_id)
@@ -352,7 +457,7 @@ class LedgerMutationMixin:
             stale_systems |= {s for s in (target.get("systems") or [])
                               if s and s != (codebase_id or "")}
         purged_docs = await self._purge_ledger_in_system_docs(
-            requirement_id, entry_ids=[eid], drop_projection=was_confirmed)
+            requirement_id, entry_ids=[eid], drop_projection=was_downstream)
         logger.info(f"[ledger] 条目 {eid} 已编辑（req={requirement_id}，"
                     f"v{prior_version} → v{target.get('version')}，原状态={prior_status}，"
                     f"接口名改={iface_changed}，方向改={dir_changed}）")
@@ -362,6 +467,82 @@ class LedgerMutationMixin:
                 "iface_changed": iface_changed, "direction_changed": dir_changed,
                 "stale_systems": sorted(stale_systems),
                 "purged_docs": purged_docs}
+
+    async def promote_interaction_candidate(self, requirement_id: str, candidate_id: str,
+                                            operator: str = "human") -> Dict[str, Any]:
+        """候选 → 正式契约（人工转正）。
+
+        候选池里放的是「证据不足以称为契约」的线索：只有一侧命中、有库未 clone、
+        或两侧都查不到。代码补齐后会在下次入账时自动转正（`_promote_candidates`）；
+        这里给人工一条显式通道——人看过对端文档 / 确认过接口约定，可以直接背书。
+        转正后 admission=accepted（`manually_decided` 认它），仍不自动闭环，走正常确认。
+        """
+        cid = (candidate_id or "").strip()
+        async with self._ledger_lock(requirement_id):
+            state = await self.get_ledger_state(requirement_id) or {}
+            cands = list(state.get("candidates") or [])
+            cand = next((c for c in cands if (c.get("id") or "") == cid), None)
+            if cand is None:
+                raise ValueError(f"候选池中不存在条目：{candidate_id}")
+            entries = self.entries_with_status(state)
+            parsed = dict(cand)
+            parsed.update({
+                "admission": ADMISSION_ACCEPTED,
+                "admission_reason": f"人工转正（{operator}）：从候选池移入契约表",
+                "status": STATUS_DRAFT,
+                "version": 1,
+            })
+            prev_status = {e.get("id"): e.get("status") for e in entries}
+            merged, changes, next_serial = merge_entries(
+                entries, prev_status, [parsed], int(state.get("next_serial") or 1),
+                removed=state.get("removed_history") or [])
+            now = datetime.now().isoformat()
+            req = None
+            try:
+                req = await self.forge_db.get_requirement(requirement_id)
+            except Exception:
+                req = None
+            doc = render_ledger_doc(merged, requirement_name=(req or {}).get("name") or "",
+                                    revision=int(state.get("revision") or 0),
+                                    chains=state.get("chains") or [])
+            state.update({
+                "entries": merged,
+                "candidates": [c for c in cands if (c.get("id") or "") != cid],
+                "next_serial": next_serial,
+                "draft_content": doc,
+                "status": STATUS_DRAFT,
+                "updated_at": now,
+            })
+            await self._save_ledger_state(requirement_id, state)
+        logger.info(f"[ledger] 候选 {cid} 已由 {operator} 转正为契约（req={requirement_id}）")
+        return {"promoted": cid, "entries": len(merged), "added": changes.get("added") or [],
+                "candidates": len(state.get("candidates") or [])}
+
+    async def dismiss_interaction_candidate(self, requirement_id: str,
+                                            candidate_id: str) -> Dict[str, Any]:
+        """忽略一条候选（不写墓碑：它本来就不是契约，重跑 research 再出现是合理的）。
+
+        例外：`origin="deps"` 的候选每次入账都会**按当前代码重算**再生成，所以「忽略」必须
+        落一条 `candidate_dismissed`（K 号是内容指纹派生，稳定），否则下一次入账原样复活。
+        """
+        cid = (candidate_id or "").strip()
+        async with self._ledger_lock(requirement_id):
+            state = await self.get_ledger_state(requirement_id) or {}
+            cands = list(state.get("candidates") or [])
+            gone = next((c for c in cands if (c.get("id") or "") == cid), None)
+            kept = [c for c in cands if (c.get("id") or "") != cid]
+            if len(kept) == len(cands):
+                raise ValueError(f"候选池中不存在条目：{candidate_id}")
+            state["candidates"] = kept
+            if gone and (gone.get("origin") or "") == "deps":
+                dismissed = list(state.get("candidate_dismissed") or [])
+                if cid not in dismissed:
+                    dismissed.append(cid)
+                # 上限防无限增长：K 号按内容派生，超出的老记录丢掉只会让极旧的线索复活一次
+                state["candidate_dismissed"] = dismissed[-200:]
+            state["updated_at"] = datetime.now().isoformat()
+            await self._save_ledger_state(requirement_id, state)
+        return {"dismissed": cid, "candidates": len(kept)}
 
     async def merge_interaction_entries(self, requirement_id: str, primary_id: str,
                                        duplicate_id: str, codebase_id: str = None) -> Dict[str, Any]:
@@ -469,9 +650,9 @@ class LedgerMutationMixin:
             except Exception:
                 req = None
             doc = render_ledger_doc(remaining, requirement_name=(req or {}).get("name") or "",
-                                    revision=int(state.get("revision") or 0))
-            all_confirmed = bool(remaining) and all(
-                (e.get("status") or "") == STATUS_CONFIRMED for e in remaining)
+                                    revision=int(state.get("revision") or 0),
+                                    chains=state.get("chains") or [])
+            all_confirmed = all_in_scope_confirmed(remaining)
             state.update({
                 "requirement_id": requirement_id,
                 "stage_id": LEDGER_STAGE_ID,
@@ -485,11 +666,16 @@ class LedgerMutationMixin:
             })
             await self._save_ledger_state(requirement_id, state)
 
+        # 台账本身已落库，后续传导失败不能再把整次合并判为失败——否则前端弹「合并失败」，
+        # 用户重试却被告知「重复条目不存在」（其实上一次已经成功），是最坏的一种误导。
+        purged_docs = 0
         if was_confirmed:
-            await self._stale_all_systems(requirement_id)
-            purged_docs = await self._purge_ledger_in_system_docs(requirement_id)
-        else:
-            purged_docs = 0
+            try:
+                await self._stale_all_systems(requirement_id)
+                purged_docs = await self._purge_ledger_in_system_docs(requirement_id)
+            except Exception as e:
+                logger.warning(f"[ledger] 合并后传导失败（合并已生效, req={requirement_id}, "
+                               f"{did}→{pid}）: {e}")
         logger.info(f"[ledger] 条目 {did} 已合并进 {pid}（req={requirement_id}，剩余 {len(remaining)} 条）")
         return {"merged": did, "into": pid, "was_confirmed": was_confirmed,
                 "total": len(remaining),
@@ -600,6 +786,7 @@ class LedgerMutationMixin:
                 "codebase_id": "",
                 "status": STATUS_DRAFT,
                 "entries": [],
+                "candidates": [],
                 "next_serial": 1,
                 "sources": {},
                 "draft_content": "",
@@ -616,12 +803,20 @@ class LedgerMutationMixin:
         logger.info(f"[ledger] 台账已重置，准备按各系统 research 重建（req={requirement_id}, "
                     f"归档 {len(archived)} 字符）")
         res = await self.ingest_interaction_ledger(requirement_id)
+        # 全量重灌后立刻判一次定稿：重建是手工动作，若此刻各系统调研都已确认，就该
+        # 直接进入 frozen（否则要等某个系统再确认一次才定稿，台账会一直停在「待定稿」）。
+        try:
+            fin = await self.finalize_ledger_if_frozen(requirement_id)
+        except Exception as e:
+            logger.warning(f"[ledger] 重建后定稿失败（非致命）: {e}")
+            fin = {}
         # ID 从 C-1 重排后，下游文档里旧的 [C-x] 编号指向的是别的契约 → 必须重跑。
         # 同时把旧投影块与旧编号引用一并摘除：否则确认环节会拿旧编号去比对新台账，
         # 出现「引用的是同号不同契约」的错判。
         await self._stale_all_systems(requirement_id)
         purged = await self._purge_ledger_in_system_docs(requirement_id)
-        return {"archived_len": len(archived), "purged_docs": purged, **res}
+        return {"archived_len": len(archived), "purged_docs": purged, **res,
+                "finalize": fin}
 
     async def reset_requirement_outputs(self, requirement_id: str,
                                         operator: str = "human",
@@ -632,21 +827,29 @@ class LedgerMutationMixin:
           - 六阶段产出文档（research / plan / design / build / review / test，按各绑定代码库独立记录）：
             直接删记录，删除后 list_stages 派生 status=pending、胶囊进度 waiting，与「从未运行」一致；
           - 阶段文档内的待确认事项 / 已确认事项：二者本是文档章节，文档被删即随之清空；
-          - 跨系统交互契约台账：复用 `reset_interaction_ledger`（归档旧条目 + 落 cleared_at +
-            全部系统 stale + 下游投影联动清理），ledger_enabled 关闭时不处理；
+          - 跨系统交互契约台账：**整条记录删除**（`discard_interaction_ledger`），条目 / 候选 /
+            墓碑 / 归档 / `frozen_at` / `cleared_at` / 水位线一并清空，不留「已清空 · 待重建」中间态；
+            ledger_enabled 关闭时不处理；
           - 评审范围待确认事项（review 阶段的待确认项之一）：随 review 阶段产出一并清空。
+
+        与「清空台账」的区别：清空台账保留需求进度、只作废契约（归档 + `cleared_at` + 系统 stale），
+        重置需求是把整个需求推倒重来——契约相关的一切都必须消失，否则面板会顶着
+        「待重建 / 待定稿」继续拦下游。
 
         不清空（保留配置）：代码库绑定 / 阶段提示词覆盖 / 需求原文 / 全局提示词。
         """
         summary: Dict[str, Any] = {"requirement_id": requirement_id}
-        # 1) 台账先重置（此时还能清掉各阶段文档里的台账投影块，再删文档不浪费）
+        # 1) 台账先彻底删除（在删阶段文档之前取计数，顺带回收历史遗留的 (台账, 系统) 记录）
         ledger_summary = None
         if clear_ledger and self.ledger_enabled():
-            ledger_summary = await self.reset_interaction_ledger(requirement_id, operator=operator)
+            ledger_summary = await self.discard_interaction_ledger(
+                requirement_id, operator=operator)
         summary["ledger"] = ledger_summary
-        # 2) 清空六阶段产出文档（跳过虚拟台账阶段，它已被上面单独处理）
+        # 2) 清空全部阶段产出文档。台账刚被删掉时不再排除它；未启用台账 / 调用方要求保留
+        #    （clear_ledger=false）时，台账记录不参与这次批量删除。
         stages_cleared = await self.state.clear_stage_docs(
-            requirement_id, except_stage_ids=[LEDGER_STAGE_ID])
+            requirement_id,
+            except_stage_ids=[] if ledger_summary else [LEDGER_STAGE_ID])
         summary["stages_cleared"] = stages_cleared
         # 3) 清空评审范围待确认事项（review 阶段的待确认项之一）
         try:
@@ -665,7 +868,8 @@ class LedgerMutationMixin:
             summary["review_scope_cleared"] = 0
         logger.info(
             f"[outputs] 需求产出已全清（req={requirement_id}，阶段 {stages_cleared} 份"
-            + (f"，台账 {ledger_summary.get('entries_before') if ledger_summary else 0} 条归档"
+            + (f"，台账 {ledger_summary.get('entries_before')} 条契约 / "
+               f"{ledger_summary.get('candidates_before')} 条候选已删除"
                if ledger_summary else "")
             + f"，评审范围 {summary.get('review_scope_cleared', 0)} 份）")
         return summary

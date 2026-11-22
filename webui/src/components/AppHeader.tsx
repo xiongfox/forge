@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  ChevronDown, Settings2, Sun, Moon, Users, LogOut, Search, MessageSquareCode,
+  ChevronDown, Settings2, Sun, Moon, Users, LogOut, Search, MessageSquareCode, UserCog,
 } from "lucide-react";
 import { Button } from "./ui";
 import { avatarColor } from "../lib/avatar";
@@ -42,6 +42,7 @@ export function AppHeader({
   authUser,
   onOpenUserManagement,
   onOpenStageTemplates,
+  onOpenRoleAdmin,
   onLogout,
   pipelineLabel,
   pipelineCustomized,
@@ -49,6 +50,7 @@ export function AppHeader({
   reqCount,
   inProgressCount,
   pendingCount,
+  onBackToOverview,
 }: {
   onOpenProviderConfig: () => void;
   dark: boolean;
@@ -57,6 +59,8 @@ export function AppHeader({
   onOpenUserManagement: () => void;
   /** 管理员一级入口回调；未传（非管理员 / 测试桩）时不渲染按钮 */
   onOpenStageTemplates?: () => void;
+  /** 管理员角色人格管理入口；未传时不渲染按钮 */
+  onOpenRoleAdmin?: () => void;
   onLogout: () => void | Promise<void>;
   // 选中需求的有效管道链（如 "规划 → 设计 → 合规审查 → 评审 → 测试"）；无选中时为 null。
   pipelineLabel?: string | null;
@@ -68,12 +72,28 @@ export function AppHeader({
   reqCount?: number;
   inProgressCount?: number;
   pendingCount?: number;
+  // 选中需求时传入：点击左上角 F 回到工作台概览（首页看板）
+  onBackToOverview?: () => void;
 }) {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   return (
     <header className="flex items-center gap-3 px-4 py-2.5 border-b border-border bg-card shrink-0">
-      <div className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-medium shrink-0">F</div>
+      {/* 左上角 F：选中需求时是「回到工作台概览」的入口（此前选中是单向的，
+          进过需求就再也回不到首页看板，刷新还会被自动恢复到上次的需求）。 */}
+      {onBackToOverview ? (
+        <button
+          type="button"
+          onClick={onBackToOverview}
+          title="返回工作台概览"
+          aria-label="返回工作台概览"
+          className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-medium shrink-0 transition hover:opacity-90 focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+        >
+          F
+        </button>
+      ) : (
+        <div className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-medium shrink-0">F</div>
+      )}
       <div className="min-w-0 flex items-center gap-2">
         <div className="min-w-0">
           <h1 className="text-[15px] font-medium leading-tight truncate">forge · 产研一体智能工作台</h1>
@@ -116,6 +136,19 @@ export function AppHeader({
           >
             <MessageSquareCode className="h-3.5 w-3.5" />
             <span className="hidden md:inline">阶段模板</span>
+          </Button>
+        )}
+        {/* 角色人格管理：仅管理员可见，维护各阶段执行角色的人格 */}
+        {authUser.role === "admin" && onOpenRoleAdmin && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={onOpenRoleAdmin}
+            aria-label="角色人格管理"
+            title="角色人格管理 · 维护内置角色的 system_prompt（仅管理员）"
+          >
+            <UserCog className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">角色管理</span>
           </Button>
         )}
         {/* LLM 配置直达：ico-only ghost 按钮，不依赖供应商数据，也不占用任何下拉层级 */}

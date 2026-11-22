@@ -295,3 +295,20 @@ def test_codebase_budget_is_shared_across_bindings(tmp_path):
         "requirements:x", "支付 jpy 需求", repo_budget_chars=total_budget))
     assert len(out) <= total_budget * 1.10, (
         f"两库共注入 {len(out)} 字符，超过总预算 {total_budget} 的合理范围（未均摊）")
+
+
+# ----------------------- 真实源码路径白名单（2026-11-19）-------------------------
+
+def test_real_source_paths_whitelist_injected(fake_repo):
+    """注入文本须含真实源码路径白名单段，供模型写证据时对照，从源头减少臆造。"""
+    out = M._repo_summary(fake_repo, tokens=_tokens(), budget_chars=12000)
+    assert "真实源码路径白名单" in out
+    # 白名单里给出的是仓库里真实存在的相对路径（带 .java 后缀）
+    assert "JpyForwardPullJob.java" in out
+
+
+def test_whitelist_absent_when_no_sources(tmp_path):
+    """空仓库（无源码）不应注入空的白名单段。"""
+    (tmp_path / "README.md").write_text("# 空\n", encoding="utf-8")
+    out = M._repo_summary(tmp_path, tokens=_tokens(), budget_chars=6000)
+    assert "真实源码路径白名单" not in out

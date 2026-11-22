@@ -11,7 +11,10 @@
   消费：Plan / Design / Build prompt 注入 `{interaction_ledger}` 投影块
   传导：条目修订（含争议裁决）→ 对端系统自 plan 起标记 stale + review-scope 签名失效
   门禁：sdlc.yaml 阶段级 `require_ledger_confirmed` 开关，本系统涉及的 draft/conflict 条目
-        未闭环则拦截运行与确认
+        未闭环则拦截运行与确认；另有**时序闸门**——只要还有绑定系统没完成来源阶段调研，
+        台账就是 `provisional`（单侧说法），此时条目一律不自动闭环、下游被拦
+        （`blocked_by: ledger_provisional`）；最后一个系统确认时自动定稿并做全量对账
+        （见 `finalize_ledger_if_frozen`）
   确认：条目级确认 → 复用 confirm_pending_item 机制，并新增 confirm_interaction_entry 直连入口
 
 关键约定（修改本模块前必读）：
@@ -48,7 +51,24 @@ from .common import (
     STATUS_DRAFT,
     STATUS_CONFIRMED,
     STATUS_CONFLICT,
+    PHASE_PROVISIONAL,
+    PHASE_FROZEN,
+    ADMISSION_BILATERAL,
+    ADMISSION_DESIGNED,
+    ADMISSION_EXTERNAL,
+    ADMISSION_UNVERIFIABLE,
+    ADMISSION_ACCEPTED,
+    ADMISSION_SINGLE,
+    ADMISSION_UNREADABLE,
+    ADMISSION_ABSENT,
+    FORMAL_ADMISSIONS,
+    CANDIDATE_ADMISSIONS,
+    _ADMISSION_LABEL,
     LEDGER_ENTRY_STATUSES,
+    binding_display_name,
+    binding_repo_name,
+    binding_aliases,
+    _PHASE_LABEL,
     _STATUS_LABEL,
     _LABEL_STATUS,
     _TABLE_ID_RE,
@@ -122,6 +142,8 @@ from .flow import (
     _derive_flow_code,
     _sys_code,
     _extract_iface,
+    iface_identity,
+    ifaces_compatible,
     _derive_iface_code,
     _is_category_only,
     _classify_entry,
@@ -143,6 +165,17 @@ from .direction import (
 from .entries import (
     parse_code_evidence,
     has_code_evidence,
+    contract_code_complete,
+    contract_confidence,
+    contract_missing,
+    contract_sides,
+    code_direction_conflict,
+    iface_check_required,
+    iface_check_required_of,
+    iface_flag,
+    sides_from_bilateral,
+    manually_decided,
+    ledger_entry_auto_closable,
     ledger_entry_needs_action,
     ledger_entry_id_in_text,
     parse_interaction_entries,
@@ -187,11 +220,40 @@ from .merge import (
     merge_entries,
 )
 from .mixin_state import LedgerStateMixin
+from .endpoints import (
+    verify_iface,
+    verify_bilateral,
+    admit_iface,
+    iface_verdict,
+    iface_shape_issue,
+    clear_iface_cache,
+)
 from .mixin_sync import LedgerSyncMixin
 from .mixin_mutation import LedgerMutationMixin
 from .mixin_confirm import LedgerConfirmMixin
 from .mixin_gate import LedgerGateMixin
 from .mixin import StageLedgerMixin
+from .inspect import (
+    decorate_entry,
+    suspect_duplicates,
+    system_pair_coverage,
+)
+from .verdict import (
+    STATE_CONFIRMED,
+    STATE_PENDING,
+    STATE_PROBLEM,
+    evaluate as evaluate_entry,
+    summarize as summarize_verdicts,
+)
+from .view import (
+    VIEW_OUTBOUND,
+    VIEW_INBOUND,
+    VIEW_EXTERNAL_INBOUND,
+    VIEW_UNKNOWN,
+    awaiting_peer,
+    direction_key,
+    entry_view,
+)
 from ..stage_config import LEDGER_STAGE_ID, RESEARCH_STAGE_ID
 
 __all__ = [
@@ -200,6 +262,19 @@ __all__ = [
     "LEDGER_STAGE_ID",
     "LEDGER_TABLE_HEADER",
     "LEDGER_TITLE",
+    "PHASE_FROZEN",
+    "PHASE_PROVISIONAL",
+    "ADMISSION_BILATERAL",
+    "ADMISSION_DESIGNED",
+    "ADMISSION_EXTERNAL",
+    "ADMISSION_UNVERIFIABLE",
+    "ADMISSION_ACCEPTED",
+    "ADMISSION_SINGLE",
+    "ADMISSION_UNREADABLE",
+    "ADMISSION_ABSENT",
+    "FORMAL_ADMISSIONS",
+    "CANDIDATE_ADMISSIONS",
+    "_ADMISSION_LABEL",
     "RESEARCH_STAGE_ID",
     "STATUS_CONFIRMED",
     "STATUS_CONFLICT",
@@ -271,6 +346,14 @@ __all__ = [
     "_entry_sort_key",
     "_expand_edges",
     "_extract_iface",
+    "iface_identity",
+    "verify_iface",
+    "verify_bilateral",
+    "admit_iface",
+    "iface_verdict",
+    "iface_shape_issue",
+    "clear_iface_cache",
+    "ifaces_compatible",
     "_find_binding_in_text",
     "_find_match",
     "_has_strict_interaction_chapter",
@@ -308,6 +391,28 @@ __all__ = [
     "ledger_confirmed_cards",
     "ledger_entry_id_in_text",
     "ledger_entry_needs_action",
+    "contract_code_complete",
+    "contract_confidence",
+    "contract_missing",
+    "contract_sides",
+    "code_direction_conflict",
+    "iface_check_required",
+    "iface_check_required_of",
+    "iface_flag",
+    "sides_from_bilateral",
+    "ledger_entry_auto_closable",
+    "binding_display_name",
+    "binding_repo_name",
+    "binding_aliases",
+    "decorate_entry",
+    "evaluate_entry",
+    "summarize_verdicts",
+    "STATE_CONFIRMED",
+    "STATE_PENDING",
+    "STATE_PROBLEM",
+    "manually_decided",
+    "suspect_duplicates",
+    "system_pair_coverage",
     "ledger_pending_cards",
     "merge_entries",
     "normalize_entry_id",
@@ -331,4 +436,11 @@ __all__ = [
     "render_ledger_table",
     "resync_ledger_table",
     "system_role",
+    "VIEW_OUTBOUND",
+    "VIEW_INBOUND",
+    "VIEW_EXTERNAL_INBOUND",
+    "VIEW_UNKNOWN",
+    "awaiting_peer",
+    "direction_key",
+    "entry_view",
 ]

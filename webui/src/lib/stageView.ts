@@ -313,6 +313,50 @@ export interface PipelineFlowchart {
   idByKey: Record<string, string>;
 }
 
+/**
+ * 语义边：依赖图之外的「反向」关系（回流 / 打回）。
+ *
+ * 为什么与普通依赖边分开：依赖边是**正向**的（A→B 表示「B 依赖 A」），
+ * 而回流 / 打回是**返工**语义——「B 出了问题要回到 A 重做」。这两种边混在一起画，
+ * 看图的人分不清「B 需要 A」还是「B 出问题要退回 A」，正是流程图最常见的误读。
+ * 因此它们必须：① 用虚线（线型可辨）；② 带文字标签（语义自解释）；③ 用独立配色
+ * （不复用依赖边的状态色）。
+ *
+ * 两类边的语义严格区分，不合并成一种「失败」：
+ * - `rerun`：执行失败回流。上一次运行失败 / 中断 → 回到可返工的上游节点重做。
+ * - `gate`：门禁打回。被上游门禁拦住（契约 / 章节未确认）→ 回到上游把门禁解开。
+ */
+export type SemanticEdgeKind = "rerun" | "gate";
+
+export interface SemanticEdge {
+  /** 出边阶段 id（出问题的那个） */
+  from: string;
+  /** 入边阶段 id（要回到的上游） */
+  to: string;
+  kind: SemanticEdgeKind;
+  /** 边上的文字标签；缺省用 kind 的默认文案 */
+  label?: string;
+}
+
+export const SEMANTIC_EDGE_LABEL: Record<SemanticEdgeKind, string> = {
+  rerun: "回流",
+  gate: "打回",
+};
+
+/** 语义边的完整含义（图例里展开说明，边上只放短标签）。 */
+export const SEMANTIC_EDGE_DESC: Record<SemanticEdgeKind, string> = {
+  rerun: "运行失败回流：上一次运行失败或中断，需回到上游重做",
+  gate: "门禁打回：被上游门禁拦住（契约 / 章节未确认），需回上游解锁",
+};
+
+/** 语义边配色：与依赖边的状态色（LINK_*）完全分开，一眼分得清方向语义。 */
+const SEMANTIC_EDGE_STYLE: Record<SemanticEdgeKind, { light: string; dark: string }> = {
+  // 红=执行侧失败（回原点重做）
+  rerun: { light: "#dc2626", dark: "#f87171" },
+  // 琥珀=门禁侧拦截（回上游解锁）
+  gate: { light: "#ca8a04", dark: "#eab308" },
+};
+
 /** 标签里的双引号会提前闭合 mermaid 的引号串；HTML 实体在 antiscript 下安全。 */
 function quoteLabel(text: string): string {
   const t = (text || "").replace(/"/g, "'").replace(/\n/g, " ").trim();
@@ -321,7 +365,17 @@ function quoteLabel(text: string): string {
 
 export function buildPipelineFlowchart(
   stages: FlowStageInput[],
-  opts?: { direction?: "LR" | "TB"; minimizeEdges?: boolean; theme?: "default" | "dark" | "neutral" },
+  opts?: {
+    direction?: "LR" | "TB";
+    minimizeEdges?: boolean;
+    theme?: "default" | "dark" | "neutral";
+    /**
+     * 额外的语义边（回流 / 打回）。它们**不参与**传递约简、也不参与状态上色：
+     * 依赖边的颜色表示「链路走到哪」，语义边的颜色表示「为什么往回走」，
+     * 两种含义必须分属两套配色。
+     */
+    semanticEdges?: SemanticEdge[];
+  },
 ): PipelineFlowchart {
   const direction = opts?.direction ?? "LR";
   const keyById: Record<string, string> = {};
@@ -390,6 +444,24 @@ export function buildPipelineFlowchart(
     const idx = linksByStatus.get(st);
     if (!idx) continue;
     lines.push(`  linkStyle ${idx.join(",")} stroke:${linkPalette[st]},stroke-width:1.8px`);
+  }
+
+  // 语义边（回流 / 打回）：声明在依赖边之后、隐形链之前。
+  // 顺序即 linkStyle 的下标基准——mermaid 按源码里链接出现的先后编号，
+  // 依赖边占 0..drawn.length-1，语义边接着往后排，隐形链永远排在最后。
+  const semanticEdges = (opts?.semanticEdges ?? []).filter(
+    (e) => keyById[e.from] && keyById[e.to] && e.from !== e.to,
+  );
+  if (semanticEdges.length) {
+    const dark = opts?.theme === "dark";
+    semanticEdges.forEach((e, i) => {
+      const label = e.label || SEMANTIC_EDGE_LABEL[e.kind];
+      // `-.->|文字|` 是 mermaid 原生的虚线带标签写法：线型（虚线）本身就是语义，
+      // 不必再靠 CSS 描边去凑。
+      lines.push(`  ${keyById[e.from]} -.->|${label}| ${keyById[e.to]}`);
+      const stroke = SEMANTIC_EDGE_STYLE[e.kind][dark ? "dark" : "light"];
+      lines.push(`  linkStyle ${drawn.length + i} stroke:${stroke},stroke-width:2px`);
+    });
   }
 
   // 一条依赖都没有（初始「全部断开」）时，特别处理排布：mermaid 会把互不相连的节点

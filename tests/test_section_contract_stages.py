@@ -23,7 +23,7 @@ from forge.stage_config import RESEARCH_SECTIONS_KEY
 from forge.stage_gate import UpstreamPendingError
 from forge.stage_sections import validate_required_sections
 
-from conftest import REQ, make_orchestrator
+from conftest import CB_ORDER, CB_PAY, REQ, make_orchestrator
 
 GATED_STAGES = ("research", "design", "review", "test", "plan")
 
@@ -306,6 +306,10 @@ def test_confirm_design_blocked_when_sections_missing():
 def test_confirm_design_passes_when_sections_complete():
     orch = make_orchestrator(bindings=[])
     _seed_plan(orch)
+    # 台账时序闸门：design 是台账消费方，两个绑定系统都完成 research 后台账才定稿，
+    # 否则会被 blocked_by=ledger_provisional 拦下（本用例只关心章节契约是否放行）。
+    for cb in (CB_ORDER, CB_PAY):
+        orch.state.put("research", cb, "# 调研\n\n结论：可实现。", status="confirmed")
     orch.state.put("design", "", DESIGN_OK, status="draft")
     res = asyncio.run(orch.confirm_stage(REQ, "design", by="human", codebase_id=""))
     assert res.get("status") == "confirmed"

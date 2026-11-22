@@ -82,20 +82,24 @@ PAY_INBOUND = """
 """
 
 
-async def test_inbound_entry_keeps_real_direction(orch):
-    """支付系统调研「订单调我」→ 方向必须是 订单系统 → 支付系统（回归：此前反了）。"""
+async def test_inbound_is_not_a_contract_but_keeps_real_direction(orch):
+    """支付系统调研「订单调我」→ 不再由被调方单独申报成契约（出向契约方案 P1）。
+
+    同一条交互只由调用方申报：对端（订单系统）没申报前，这条只作候选线索留痕；
+    但方向必须仍记成 订单系统 → 支付系统——反方向在任何展示面都不得出现。
+    """
     orch.state.put("research", CB_PAY, PAY_INBOUND, status="confirmed")
     await orch.sync_ledger_from_research(REQ, CB_PAY)
     entries = await orch.get_ledger_entries(REQ)
-    assert len(entries) == 1
-    e = entries[0]
-    assert direction_complete(e)
-    assert (e["caller"], e["callee"]) == ("订单系统", "支付系统")
-    assert e["direction"] == "inbound"          # 相对产出方（支付系统）是入向
+    assert entries == []                        # 被调方不替调用方申报契约
 
-    table = render_ledger_table(entries)
-    assert "订单系统 → 支付系统" in table
-    assert "支付系统 → 订单系统" not in table   # 反方向绝不出现
+    cands = (await orch.get_ledger_state(REQ))["candidates"]
+    assert len(cands) == 1
+    c = cands[0]
+    assert (c["caller"], c["callee"]) == ("订单系统", "支付系统")
+    assert c["direction"] == "inbound"          # 相对产出方（支付系统）是入向
+    assert c["awaiting_peer"] is True           # 等对端（订单系统）申报
+    assert "支付系统 → 订单系统" not in render_ledger_table(cands)
 
 
 def test_table_marks_unknown_direction_explicitly():
@@ -244,9 +248,18 @@ NO_EVIDENCE = """
 """
 
 
+def _order_view(text: str) -> str:
+    """把「支付系统调研订单调我」的行改成「订单系统自己申报出向调用」的视角。
+
+    P1 起，被调方不再替调用方申报契约（`view=inbound` 只进候选池），
+    因此凡是要拿正式条目做断言的用例，都必须由调用方申报。
+    """
+    return text.replace("| 订单系统 |", "| 支付系统 |")
+
+
 async def test_confirm_entry_rejects_missing_evidence(orch):
-    orch.state.put("research", CB_PAY, NO_EVIDENCE, status="confirmed")
-    await orch.sync_ledger_from_research(REQ, CB_PAY)
+    orch.state.put("research", CB_ORDER, _order_view(NO_EVIDENCE), status="confirmed")
+    await orch.sync_ledger_from_research(REQ, CB_ORDER)
     eid = (await orch.get_ledger_entries(REQ))[0]["id"]
     with pytest.raises(ValueError) as ei:
         await orch.confirm_interaction_entry(REQ, eid, codebase_id=CB_PAY)
@@ -255,8 +268,8 @@ async def test_confirm_entry_rejects_missing_evidence(orch):
 
 async def test_confirm_entry_rejects_missing_direction(orch):
     text = NO_EVIDENCE.replace("；方向：订单系统 → 支付系统", "")
-    orch.state.put("research", CB_PAY, text, status="confirmed")
-    await orch.sync_ledger_from_research(REQ, CB_PAY)
+    orch.state.put("research", CB_ORDER, _order_view(text), status="confirmed")
+    await orch.sync_ledger_from_research(REQ, CB_ORDER)
     eid = (await orch.get_ledger_entries(REQ))[0]["id"]
     with pytest.raises(ValueError) as ei:
         await orch.confirm_interaction_entry(
@@ -266,8 +279,8 @@ async def test_confirm_entry_rejects_missing_direction(orch):
 
 
 async def test_confirm_entry_accepts_fully_evidenced(orch):
-    orch.state.put("research", CB_PAY, PAY_INBOUND, status="confirmed")
-    await orch.sync_ledger_from_research(REQ, CB_PAY)
+    orch.state.put("research", CB_ORDER, _order_view(PAY_INBOUND), status="confirmed")
+    await orch.sync_ledger_from_research(REQ, CB_ORDER)
     eid = (await orch.get_ledger_entries(REQ))[0]["id"]
     res = await orch.confirm_interaction_entry(REQ, eid, codebase_id=CB_PAY)
     assert res["status"] == STATUS_CONFIRMED
@@ -280,6 +293,8 @@ async def test_rebuild_resets_entries_and_rederives_ids(seeded):
     orch = seeded
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
     old_ids = [e["id"] for e in await orch.get_ledger_entries(REQ)]
+    # 订单系统 4 行里 3 行是它自己的出向调用（deduct / cancel / refund），order.paid 是入向
+    # （支付系统 → 订单系统），P1 起由支付侧申报，故这里是 3 条。
     assert len(old_ids) == 3 and all(eid.startswith("C-") for eid in old_ids)
 
     # 人为制造「历史遗留」：把旧条目改成缺方向 / 缺依据、iface 解析错，并污染序号水位
@@ -296,6 +311,8 @@ async def test_rebuild_resets_entries_and_rederives_ids(seeded):
     new_entries = await orch.get_ledger_entries(REQ)
     # 两系统 research 全部重新入账，ID 由内容确定性重派生（旧垃圾条目不再残留）
     new_ids = [e["id"] for e in new_entries]
+    # 两系统出向申报合计 4 条（deduct / cancel / refund / order.paid）：
+    # 支付侧那两条 refry 入向行只作佐证，不再各算一份契约。
     assert len(new_ids) == 4 and len(set(new_ids)) == 4
     assert all(e["iface"] != "OldService` → `OldDto`" for e in new_entries)
     assert res["archived_len"] > 0                     # 旧文档归档，可追溯

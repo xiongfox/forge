@@ -22,6 +22,8 @@
  *          前端 deriveRequirementExec 只保证同一份 summary 在各处得到同一个结论。
  */
 
+import { fmtDate } from "./utils";
+
 /** 8 个互斥主状态，按优先级从高到低排列（命中即停） */
 export type StageStateKey =
   | "disabled"
@@ -167,7 +169,7 @@ export function stageStateTooltip(stage: StageStateInput, state?: StageState): s
     extra.push(`需先确认上游：${stage.gate_missing.join("、")}`);
   }
   if (st.key === "confirmed" && stage.confirmed_at) {
-    extra.push(`确认于 ${stage.confirmed_at}`);
+    extra.push(`确认于 ${fmtDate(stage.confirmed_at)}`);
   }
   return extra.length ? `${st.label} · ${extra.join(" · ")}` : st.label;
 }

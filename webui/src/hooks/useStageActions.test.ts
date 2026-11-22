@@ -202,3 +202,57 @@ describe("useStageActions · handleConfirmPending 点击即生效", () => {
     );
   });
 });
+
+describe("useStageActions · handleReReflect 进行中反馈", () => {
+  // 重新反思要等后端 LLM 跑完才返回（本地 Ollama 冷加载 + 长提示词预填充，可达数分钟），
+  // 无法像确认那样乐观更新。故契约是：点击后 reReflecting 立即置为 stageId（按钮转
+  // spinner），结束（成功或失败）后清空，避免「点击后界面纹丝不动」被判为按钮失效。
+
+  it("请求挂起期间 reReflecting 置为 stageId，结束后清空", async () => {
+    let release!: (v: any) => void;
+    const hanging = new Promise<any>((resolve) => { release = resolve; });
+    vi.mocked(api.reReflect).mockReturnValue(hanging as any);
+
+    const h = harness();
+    const { result } = renderHook(() => useStageActions(h.deps));
+
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.handleReReflect("design"); });
+
+    // 不等 await：进行中态必须已经可见
+    expect(result.current.reReflecting).toBe("design");
+
+    release({ reflection: {} });
+    await act(async () => { await pending; });
+    expect(result.current.reReflecting).toBeNull();
+    expect(api.reReflect).toHaveBeenCalledWith("r1", "design", "cb1");
+    expect(h.push).toHaveBeenCalledWith(expect.stringContaining("已重新反思"), "ok");
+  });
+
+  it("反思失败也清空进行中态并提示错误", async () => {
+    vi.mocked(api.reReflect).mockRejectedValue(new Error("本地模型超时"));
+
+    const h = harness();
+    const { result } = renderHook(() => useStageActions(h.deps));
+    await act(async () => {
+      await result.current.handleReReflect("design");
+    });
+
+    expect(result.current.reReflecting).toBeNull();
+    expect(h.push).toHaveBeenCalledWith(
+      expect.stringContaining("重新反思失败"), "err"
+    );
+  });
+
+  it("selectedId 为空时静默返回，不发起请求、不进入进行中态", async () => {
+    const h = harness();
+    h.deps.selectedId = null;
+    const { result } = renderHook(() => useStageActions(h.deps));
+    await act(async () => {
+      await result.current.handleReReflect("design");
+    });
+
+    expect(api.reReflect).not.toHaveBeenCalled();
+    expect(result.current.reReflecting).toBeNull();
+  });
+});

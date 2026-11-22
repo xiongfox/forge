@@ -40,12 +40,14 @@ class FakeDB:
         self.records = {}
         self.deleted = []
 
-    async def create_requirement(self, rid, title, content, collaborators=None):
+    async def create_requirement(self, rid, title, content, collaborators=None, clarification=None):
         rec = {
             "id": rid, "name": title, "content": content,
             "collaborators": list(collaborators or []),
             "doc_path": None, "doc_name": None,
         }
+        if clarification is not None:
+            rec["clarification"] = clarification
         self.records[rid] = rec
         return dict(rec)
 

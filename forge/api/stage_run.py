@@ -24,13 +24,15 @@ from .deps import (
     _session_cache_get, _session_cache_set, _session_cache_invalidate,
 )
 from .. import auth as auth_mod
+from ..runners import request_executor_cancel
+from ..stage_run_manager import RequirementLocked
 from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
@@ -82,15 +84,34 @@ async def api_stage_run(stage: str, requirement_id: str = Query(...),
         raise HTTPException(status_code=400, detail="需要 requirement_id")
     await _require_requirement_access(request, requirement_id)
 
-    session, existing = await run_manager.start(
-        requirement_id, stage, provider=provider, model=model,
-        mode=mode, shell_cli=shell_cli, codebase_id=codebase_id,
-        fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
-    )
+    try:
+        session, existing = await run_manager.start(
+            requirement_id, stage, provider=provider, model=model,
+            mode=mode, shell_cli=shell_cli, codebase_id=codebase_id,
+            fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
+            _user=(getattr(request.state, "user", None) or {}).get("id"),
+        )
+    except RequirementLocked as e:
+        # 需求被别人占着：本机没有可订阅的会话，只能等或由管理员释放。
+        # detail 用**结构体**（而不是纯字符串）：前端必须区分两类 409——
+        #   requirement_locked → 停手并显示占用条（本机无从订阅，切订阅只会 404 静默）；
+        #   stage_running      → 改走 GET /stream 续看本机那次运行。
+        # 旧实现把两者都编码成 409，前端只能「一律当已在跑」去订阅，撞上跨节点占用时
+        # 表现为「点了运行什么也没发生」。
+        raise HTTPException(status_code=409, detail={
+            "code": "requirement_locked",
+            "message": e.message(),
+            "holder": e.holder,
+            "requirement_id": requirement_id,
+        })
     if existing:
         raise HTTPException(
             status_code=409,
-            detail=f"阶段「{stage}」正在运行中（同一需求同一阶段同一系统不可并发执行），请等待当前运行完成，或刷新后以「订阅」方式续看。")
+            detail={
+                "code": "stage_running",
+                "message": f"阶段「{stage}」正在运行中（同一需求同一阶段同一系统不可并发执行），"
+                           f"请等待当前运行完成，或刷新后以「订阅」方式续看。",
+            })
     return StreamingResponse(_sse_follow(session, 0, client_id), media_type="text/event-stream")
 
 
@@ -156,7 +177,6 @@ async def api_stage_run_cancel(stage: str, requirement_id: str = Query(...),
     访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
-    from ..stage_runners import request_executor_cancel
     cancelled = request_executor_cancel(requirement_id, stage, codebase_id)
     return {"cancelled": cancelled}
 
@@ -239,6 +259,7 @@ async def api_stage_run_fanout(stage: str, requirement_id: str = Query(...),
 
     started: List[Dict[str, Any]] = []
     already: List[Dict[str, Any]] = []
+    locked: List[Dict[str, Any]] = []
     blocked: List[Dict[str, Any]] = []
     for cb in targets:
         cb_arg = cb or None
@@ -259,11 +280,21 @@ async def api_stage_run_fanout(stage: str, requirement_id: str = Query(...),
                 ],
             })
             continue
-        _session, existing = await run_manager.start(
-            requirement_id, stage, provider=provider, model=model,
-            mode=mode, shell_cli=shell_cli, codebase_id=cb_arg,
-            fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
-        )
+        try:
+            _session, existing = await run_manager.start(
+                requirement_id, stage, provider=provider, model=model,
+                mode=mode, shell_cli=shell_cli, codebase_id=cb_arg,
+                fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
+                _user=(getattr(request.state, "user", None) or {}).get("id"),
+            )
+        except RequirementLocked as e:
+            # 该系统的锁被别人占着：不启动，并把「谁在跑」如实带回。
+            # message 由后端给出（lock_message 唯一实现），前端只显示不拼装。
+            locked.append({"codebase_id": cb_arg,
+                           "name": _system_label(cb, name_by),
+                           "message": e.message(),
+                           "holder": e.holder})
+            continue
         entry = {"codebase_id": cb_arg, "name": _system_label(cb, name_by)}
         (already if existing else started).append(entry)
 
@@ -271,6 +302,7 @@ async def api_stage_run_fanout(stage: str, requirement_id: str = Query(...),
         "stage": stage,
         "started": started,
         "already_running": already,
+        "locked": locked,
         "blocked": blocked,
         "total": len(targets),
     }
@@ -316,7 +348,6 @@ async def api_stage_run_cancel_all(stage: str, requirement_id: str = Query(...),
     访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
-    from ..stage_runners import request_executor_cancel
     cancelled: List[Optional[str]] = []
     for cb in run_manager.stage_sessions(requirement_id, stage):
         if request_executor_cancel(requirement_id, stage, cb or None):
@@ -386,7 +417,7 @@ async def api_stage_group_run(requirement_id: str = Query(...),
     states = await state.list_states_for_system(requirement_id, cb_arg)
 
     rows: List[Dict[str, Any]] = []
-    started = blocked = already = 0
+    started = blocked = already = locked = 0
     for sid in ids:
         d = eff["stages"][sid]
         gate = await orchestrator.check_gate(
@@ -411,8 +442,16 @@ async def api_stage_group_run(requirement_id: str = Query(...),
             blocked += 1
             rows.append(row)
             continue
-        _session, existing = await run_manager.start(
-            requirement_id, sid, codebase_id=cb_arg)
+        try:
+            _session, existing = await run_manager.start(
+                requirement_id, sid, codebase_id=cb_arg, _skip_lock=True)
+        except RequirementLocked as e:  # 防御：_skip_lock 分支本不该抛
+            row["status"] = "locked"
+            row["locked_by"] = e.holder
+            row["message"] = e.message()
+            locked += 1
+            rows.append(row)
+            continue
         if existing:
             row["status"] = "already_running"
             already += 1
@@ -426,6 +465,7 @@ async def api_stage_group_run(requirement_id: str = Query(...),
         "stages": rows,
         "started": started,
         "already_running": already,
+        "locked": locked,
         "blocked": blocked,
         "total": len(ids),
     }

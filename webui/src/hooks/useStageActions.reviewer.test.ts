@@ -109,7 +109,7 @@ describe("useStageActions · 验收方案覆盖", () => {
     });
   });
 
-  it("恢复跟随执行：四个 reviewer_* 全部发空串（后端按清除处理）", async () => {
+  it("恢复跟随执行：全部 reviewer_* 字段发空串（后端按清除处理）", async () => {
     vi.mocked(api.saveStageOverride).mockResolvedValue({ success: true } as any);
     const h = harness();
     const { result } = renderHook(() => useStageActions(h.deps));
@@ -118,11 +118,14 @@ describe("useStageActions · 验收方案覆盖", () => {
       await result.current.handleReviewerReset("research");
     });
 
+    // reviewer_shell_model 也要清：它存的是「CLI 内建模型」，与 reviewer_model
+    // （LiteLLM 别名）是两套命名空间，只清一边会留下一个静默生效的旧模型。
     expect(vi.mocked(api.saveStageOverride).mock.calls[0][2]).toEqual({
       reviewer_execution_mode: "",
       reviewer_shell_cli: "",
       reviewer_provider: "",
       reviewer_model: "",
+      reviewer_shell_model: "",
     });
   });
 

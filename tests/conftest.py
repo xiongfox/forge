@@ -19,6 +19,7 @@ import pytest
 
 from forge.stage_orchestrator import StageOrchestrator
 from forge.stage_config import REFLECTION_STALE_KEY
+from forge.stage_store import StageStateStore
 
 REQ = "requirements:utreq"
 CB_ORDER = "requirement_codebases:aa"
@@ -91,6 +92,10 @@ class MemoryStore:
         rec = copy.deepcopy({k: v for k, v in (state or {}).items() if k != "id"})
         rec["codebase_id"] = codebase_id or ""
         self.records[(stage_id, codebase_id or "")] = rec
+
+    # 「反思过期」只有一个写实现：内存替身直接复用 StageStateStore 的方法（它有
+    # list_states / _persist，语义一致），避免测试里再写一份会漂移的判定。
+    mark_reflection_stale = StageStateStore.mark_reflection_stale
 
     async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
         """对齐真实 StageStateStore：删除自定义阶段时级联清理其全部系统产出。"""
@@ -243,6 +248,7 @@ RESEARCH_ORDER = """# 需求调研报告
 | POST /api/pay/deduct | 支付系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：order-core/src/main/java/com/x/order/client/PayClient.java、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java |
 | topic: order.paid | 支付系统 | 字段：orderNo/tradeNo（OrderPaidMessage）；方向：支付系统 → 订单系统；时机：支付成功后；幂等：按 tradeNo 去重；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java、order-core/src/main/java/com/x/order/mq/OrderPaidListener.java |
 | POST /api/pay/cancel | 支付系统 | 字段：orderNo（PayCancelReq）；方向：订单系统 → 支付系统；时机：取消订单时；幂等：按 orderNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java、pay-core/src/main/java/com/x/pay/controller/PayCancelController.java |
+| POST /api/pay/refund | 支付系统 | 字段：tradeNo/amount（PayRefundReq）；方向：订单系统 → 支付系统；时机：售后退款；幂等：按 tradeNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java |
 
 ## 三、业务影响范围
 
@@ -261,7 +267,6 @@ RESEARCH_PAY = """# 需求调研报告
 | --- | --- | --- |
 | POST /api/pay/deduct | 订单系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：pay-core/src/main/java/com/x/pay/controller/PayDeductController.java、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java |
 | topic: order.paid | 订单系统 | 契约不同：支付侧只投递 orderNo、未携带 tradeNo，且仅「最多一次」投递（无重试）；方向：支付系统 → 订单系统；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java |
-| POST /api/pay/refund | 订单系统 | 字段：tradeNo/amount（PayRefundReq）；方向：订单系统 → 支付系统；时机：售后退款；幂等：按 tradeNo 幂等；证据：pay-core/src/main/java/com/x/pay/controller/PayRefundController.java、pay-api/src/main/java/com/x/pay/dto/PayRefundReq.java |
 
 ## 三、业务影响范围
 
@@ -288,6 +293,54 @@ SECTION_CONTRACT_TAIL = """
 
 需求要求 X，代码实现 Y（闭环结论见已确认事项）。
 """
+
+
+
+# ---------------------------------------------------------------------------
+# 让「双方代码佐证」在单测里可成立
+# ---------------------------------------------------------------------------
+# 新口径：跨系统契约只有**双方系统代码都能佐证**才自动确认。夹具里的 `证据：` 路径
+# （order-core/... / pay-core/...）此前只是字符串，`evidence_by_system` 找不到真实文件
+# 就会判「无代码依据」，所有条目恒为待确认——那样测不到归并与自动闭环。
+# 这里在 tmp 下按路径前缀物化两棵最小的仓库树，让「路径真实存在」这个前提成立。
+import re as _re
+import tempfile as _tempfile
+
+
+def _materialize_repos() -> dict:
+    """按 `order-*` / `pay-*` 前缀把测试里出现的证据路径物化到两棵仓库树。
+
+    扫描范围是整个 tests 目录：各用例自带的 research 文案也要能通过「证据可核实」，
+    否则打开校验后会把无关用例一起判成「疑似臆造」（实测：reconcile 用例里的
+    `order-core/.../BalanceQueryReq.java`）。归属前缀规则与真实数据的仓库布局一致。
+    """
+    root = Path(_tempfile.mkdtemp(prefix="forge-ledger-repos-"))
+    repos = {"order": root / "order", "pay": root / "pay"}
+    for repo in repos.values():
+        repo.mkdir(parents=True, exist_ok=True)
+    paths = set()
+    here = Path(__file__).parent
+    for py in here.glob("*.py"):
+        try:
+            text = py.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for m in _re.finditer(r"[\w./-]+\.(?:java|py|ts|go)", text):
+            paths.add(m.group(0))
+    for rel in paths:
+        repo = (repos["order"] if rel.startswith("order-")
+                else repos["pay"] if rel.startswith("pay-") else None)
+        if repo is None:
+            continue
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("// fixture\n", encoding="utf-8")
+    return {k: str(v) for k, v in repos.items()}
+
+
+_REPOS = _materialize_repos()
+BINDINGS[0]["local_path"] = _REPOS["order"]
+BINDINGS[1]["local_path"] = _REPOS["pay"]
 
 
 

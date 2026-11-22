@@ -39,6 +39,24 @@ from .forge_db import ForgeDB
 logger = logging.getLogger(__name__)
 
 
+def stage_state_rid(requirement_id, stage_id: str, codebase_id: str = None) -> str:
+    """阶段状态 record id（**唯一生成点**）。
+
+    codebase_id 非空 → `stage_states:{mid}_{stage}_{sys_suffix}`（系统维度独立记录）；
+    为空 → `stage_states:{mid}_{stage}`（无系统共享记录，向后兼容旧数据）。
+
+    抽成模块函数的原因：控制面构建执行快照时要用**同一个** rid 索引状态，
+    若快照侧另写一套拼接逻辑，稍有出入就会出现「快照里有这条、Agent 按 rid 取不到」，
+    表现为上游已确认却判成未确认——这类问题肉眼极难定位，故只留一处。
+    """
+    clean_mid = norm_mid(requirement_id).replace("requirements:", "")
+    suf = _sys_suffix(codebase_id)
+    rid = f"stage_states:{clean_mid}_{stage_id}"
+    if suf:
+        rid += f"_{suf}"
+    return rid
+
+
 class StorageBackend(ABC):
     """阶段状态原始读写的统一接口。"""
 
@@ -199,17 +217,8 @@ class SurrealStorageBackend(StorageBackend):
         self.forge_db = forge_db
 
     def _state_rid(self, requirement_id, stage_id: str, codebase_id: str = None) -> str:
-        """阶段状态 record id：多代码库下按 (需求, 阶段, 系统) 独立拆分。
-
-        codebase_id 非空 → `stage_states:{mid}_{stage}_{sys_suffix}`（系统维度独立记录）；
-        为空 → `stage_states:{mid}_{stage}`（无系统共享记录，向后兼容旧数据）。
-        """
-        clean_mid = norm_mid(requirement_id).replace("requirements:", "")
-        suf = _sys_suffix(codebase_id)
-        rid = f"stage_states:{clean_mid}_{stage_id}"
-        if suf:
-            rid += f"_{suf}"
-        return rid
+        """阶段状态 record id（生成逻辑见模块级 `stage_state_rid`）。"""
+        return stage_state_rid(requirement_id, stage_id, codebase_id)
 
     async def get_stage_state(
         self, requirement_id, stage_id: str, codebase_id: str = None

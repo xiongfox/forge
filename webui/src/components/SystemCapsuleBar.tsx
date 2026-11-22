@@ -122,7 +122,7 @@ export function SystemCapsuleBar({
           ` · ${meta.label}`
         }
         className={cn(
-          "group flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border text-[11.5px] font-semibold whitespace-nowrap transition shrink-0",
+          "group flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border text-[12px] font-semibold whitespace-nowrap transition shrink-0",
           // 唯一强色留给选中态；未选中一律中性，状态只看左侧圆点。
           active ? `${ACTIVE_CAPSULE} shadow-sm font-bold` : IDLE_CAPSULE,
         )}
@@ -215,12 +215,12 @@ export function SystemCapsuleBar({
                     >
                       <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", meta.dot)} />
                       <span className="flex-1 truncate">{cb.name || cb.git_url}</span>
-                      <span className="text-[10.5px] shrink-0 text-muted-foreground">
+                      <span className="text-[11px] shrink-0 text-muted-foreground">
                         {meta.label}
                       </span>
                       {cb.owner ? (
                         <span
-                          className="flex items-center justify-center w-[18px] h-[18px] rounded-full text-[10px] font-bold shrink-0 ring-1 ring-white/60"
+                          className="flex items-center justify-center w-[18px] h-[18px] rounded-full text-[11px] font-bold shrink-0 ring-1 ring-white/60"
                           style={{ background: ddBg, color: avatarTextColor(ddBg) }}
                           title={ow ? `负责人：${ow.display_name}` : `负责人：${cb.owner}`}
                         >
@@ -256,7 +256,7 @@ export function SystemCapsuleBar({
                   : " · 全部已确认")
           }
           className={cn(
-            "flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border border-dashed text-[11.5px] font-semibold whitespace-nowrap transition shrink-0",
+            "flex items-center gap-1 h-7 pl-2 pr-1.5 rounded-full border border-dashed text-[12px] font-semibold whitespace-nowrap transition shrink-0",
             ledger.total === 0
               ? "border-border bg-muted/50 text-muted-foreground hover:border-brand/60 hover:text-foreground"
               : ledger.unclosed > 0
@@ -277,7 +277,7 @@ export function SystemCapsuleBar({
             )}
           />
           {ledger.unclosed > 0 && (
-            <span className="inline-flex items-center rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-white">
+            <span className="inline-flex items-center rounded-full bg-amber-500 px-1.5 text-[11px] font-bold text-white">
               {ledger.unclosed}
             </span>
           )}

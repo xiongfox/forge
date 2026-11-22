@@ -6,7 +6,7 @@
  *
  * 两个曾经重复 / 含混的维度在这里收口：
  * 1. **执行器**（2026-11-14 定稿，2026-11-15 扩展）：类型只有两种——「自研执行器」与
- *    「外部 CLI 执行器」；外部 CLI 现在可选 claude / workbuddy / qoder / trae / dsh
+ *    「外部 CLI 执行器」；外部 CLI 现在可选 claude / codebuddy / trae / dsh
  *    （`shell_cli` 字段，取值见 config/executors.yaml）。存量「Claude CLI 执行器」等价于
  *    `shell_cli: claude`，语义与旧数据完全兼容。
  *    早期 UI 给过「执行器」+「执行模式」两个下拉，后来合并成三选一的「运行方式」
@@ -119,15 +119,17 @@ export const EXECUTORS: readonly ExecutorOption[] = [
 ] as const;
 
 /**
- * 外部 CLI 的展示名。执行器从「claude 一种」扩到 5 种后，共享库 / 编排列表里
+ * 外部 CLI 的展示名。执行器从「claude 一种」扩到 4 种后，共享库 / 编排列表里
  * 不能再把 shell 阶段一律显示成「Claude CLI 执行器」——那会让用户以为改不了。
  */
 export const CLI_LABELS: Record<string, string> = {
   claude: "Claude CLI",
-  workbuddy: "WorkBuddy CLI",
-  qoder: "Qoder CLI",
+  codebuddy: "CodeBuddy CLI",
   trae: "Trae CLI",
   dsh: "dsh（DeepSeek Harness）",
+  // 历史别名：早期把 CodeBuddy CLI 记作 workbuddy（本机并无该可执行文件）。
+  // 旧配置里可能残留该值，展示层统一显示为 CodeBuddy，避免出现不存在的 CLI 名。
+  workbuddy: "CodeBuddy CLI",
 };
 
 /** 阶段定义的执行器展示名（列表 / 摘要用；表单选择请用 EXECUTORS）。 */

@@ -16,10 +16,14 @@ from ..stage_constants import (
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
     _PENDING_IMPACT_RE,
+    _ECHO_QUESTION_OVERLAP,
+    bigram_coverage,
+    same_question_strong,
+    decision_echoed_in,
     match_decision_text,
     decision_text_matches,
 )
-from ..stage_ledger import (
+from ..ledger import (
     ledger_entry_id_in_text,
     parse_ledger_rows,
     parse_ledger_status,
@@ -31,6 +35,34 @@ from .pending_separate import PendingSeparateMixin
 
 logger = logging.getLogger(__name__)
 
+
+def _echo_repeat_hit(item_text: str, block_text: str,
+                     priors: List[tuple]) -> str:
+    """找出被本条待确认项「换问法重复提问」的已确认条目（返回其文案，未命中返回空串）。
+
+    `priors` 为 `[(条目文案, 决策意见), ...]`。分两档判定（问句相似度是主信号）：
+      - **强档**：`same_question_strong` —— 问句几乎是把已确认那条换个措辞重写
+        （二元组覆盖 ≥70% 且较短一方 ≥20 字），直接判重复。模型经常**不复述决策**、
+        只用另一种写法把同一问题再问一遍（真实案例覆盖 0.784 而决策回声为 False），
+        只认双信号的旧判据会漏判，用户就看到「已确认过的又被问一遍」。
+      - **中档**：覆盖 ≥50% + 决策回声（`decision_echoed_in`：`block_text` 里该决策意见
+        的字符有 ≥85% 按顺序出现，且决策 ≥12 字）。这一档专门覆盖「复述了结论、但故意
+        换个问法」的情形。
+    低于 50% 一律不摘：以已确认决策为前提、追加新问题的条目覆盖率落在 0.35~0.47，
+    必须保留给用户拍板（宁可漏判也不误摘真实新问题）。
+    """
+    if not item_text or not priors:
+        return ""
+    for text, decision in priors:
+        if not text:
+            continue
+        if same_question_strong(item_text, text):
+            return text
+        if (decision and decision_echoed_in(decision, block_text)
+                and bigram_coverage(item_text, text) >= _ECHO_QUESTION_OVERLAP):
+            return text
+    return ""
+
 class PendingConfirmMixin:
     """已确认事项归并与单条确认。"""
 
@@ -39,7 +71,8 @@ class PendingConfirmMixin:
         """重跑阶段时，把「前序多轮已确认事项」与本次新产出对齐，保证已确认决策不丢、且
         无需用户再次确认（满足「已确认过的事项不需要再次确认」）：
 
-          1) 新产出若把某已确认项重新列为 `- [ ]`，就地勾除为 `[x]`；
+          1) 新产出若把某已确认项重新列为 `- [ ]`，整块改写为已确认形态（结论以**用户此前
+             拍板的决策意见**为准，不用本轮模型的「建议」顶掉）并迁入 `## 已确认事项`；
           2) 前序已确认但本次模型未复述的条目，回填进 `## 已确认事项`（决策台账不丢）；
           3) `## 已确认事项` 章节按文案去重（多次重跑不产生重复条目）。
 
@@ -52,18 +85,70 @@ class PendingConfirmMixin:
         if not prior_map:
             return full
         lines = full.splitlines()
-        # 1) 新产出把已确认项重新列为 `- [ ]` → 就地勾除为 `[x]`（无需再次确认）。
+        # 1) 新产出把已确认项重新列为 `- [ ]` → 整块改写为已确认形态并迁入「## 已确认事项」。
         #    匹配走规范化 + 相似度兜底：模型复述同一决策时标点 / 空白 / 个别字词的
         #    微调不应导致「已确认项再次出现在待确认清单」。
-        for i, ln in enumerate(lines):
-            m = _PENDING_UNCHECKED_RE.match(ln)
-            if not m:
-                continue
-            if match_decision_text(m.group(1), prior_map) is not None:
-                lines[i] = re.sub(r"\[\s\]", "[x]", ln, count=1)
-        # 2) 收集新产出已出现的文案，避免重复回填（同样走鲁棒匹配）
-        cur_pending = [it["text"].strip() for it in self.extract_pending_items(full)]
-        cur_confirmed = [it["text"].strip() for it in self.extract_confirmed_items(full)]
+        #    **结论以用户此前拍板为准**（prior 的决策意见），不能用本轮模型新写的
+        #    `- 建议：` 顶掉——否则重跑一次，用户已确认的结论就被模型的临时建议覆盖，
+        #    下游拿到的「决策」其实是模型自说自话（这是「重跑后决策结论丢失」的根因）。
+        #    只勾 `[x]` 原地不改写也不行：那样 `- 建议：` 会残留在已确认块里，与
+        #    「已确认只展示决策意见」的口径冲突。
+        to_remove: set = set()
+        to_add: List[List[str]] = []
+        i, n = 0, len(lines)
+        while i < n:
+            m = _PENDING_UNCHECKED_RE.match(lines[i])
+            if m:
+                hit = match_decision_text(m.group(1), prior_map)
+                if hit is not None:
+                    block, end = self._collect_item_block(lines, i)
+                    to_remove.update(range(i, end))
+                    it = prior_map[hit]
+                    prior_dec = (it.get("decision") or it.get("confirmation") or "").strip()
+                    top = re.sub(r"\[\s\]", "[x]", block[0], count=1)
+                    # _to_confirmed_block：prior 决策意见优先；prior 无结论时才回退到
+                    # 本轮块内自带的结论（建议 / 确认），不编造结论。
+                    to_add.append(self._to_confirmed_block([top] + block[1:], prior_dec))
+                    i = end
+                    continue
+            i += 1
+        if to_remove:
+            lines = [ln for k, ln in enumerate(lines) if k not in to_remove]
+            for blk in to_add:
+                self._append_confirmed_section(lines, [blk])
+        # 1b) 「换问法重复提问」：本轮待确认项把某条已确认的**决策结论**原样抄进「建议」，
+        #     又在问同一件事 → 模型读到了注入的历史决策，却当成「建议」再请用户拍一次。
+        #     该项没有任何新信息，**直接摘除**（而不是迁入已确认事项）：原条目已在本文档的
+        #     「已确认事项」里，再迁一条会让已确认列表出现两张同义卡片，看着像重复确认。
+        #     判据见 stage_constants.decision_echoed_in / bigram_coverage（双信号，宁漏勿误）。
+        dropped: set = set()
+        echo_priors = [(it["text"].strip(),
+                        (it.get("decision") or it.get("confirmation") or "").strip())
+                       for it in prior_map.values()]
+        echo_priors = [(t, d) for t, d in echo_priors if t and d]
+        if echo_priors:
+            i, n = 0, len(lines)
+            while i < n:
+                m = _PENDING_UNCHECKED_RE.match(lines[i])
+                if m:
+                    block, end = self._collect_item_block(lines, i)
+                    text = m.group(1).strip()
+                    echo_of = _echo_repeat_hit(text, "\n".join(block), echo_priors)
+                    if echo_of:
+                        logger.info(f"重跑对齐：待确认项复述已确认决策，按重复提问摘除"
+                                    f"（req={requirement_id}, stage={stage_id}）: {text[:60]}")
+                        dropped.update(range(i, end))
+                        i = end
+                        continue
+                i += 1
+            if dropped:
+                lines = [ln for k, ln in enumerate(lines) if k not in dropped]
+        # 2) 收集对齐后已出现的文案，避免重复回填（同样走鲁棒匹配）。
+        #    必须基于对齐后的文本：第 1 步已把复述项迁入「已确认事项」，用原始 full 取
+        #    待确认清单会把它仍算作「待确认」，虽然不影响结果，但口径应与落库文档一致。
+        merged = "\n".join(lines)
+        cur_pending = [it["text"].strip() for it in self.extract_pending_items(merged)]
+        cur_confirmed = [it["text"].strip() for it in self.extract_confirmed_items(merged)]
         present_texts = [t for t in (cur_pending + cur_confirmed) if t]
         missing = [prior_map[t] for t in prior_map
                    if match_decision_text(t, present_texts) is None]
@@ -82,6 +167,13 @@ class PendingConfirmMixin:
             self._append_confirmed_section(lines, blocks)
         # 3) `## 已确认事项` 章节按文案去重（重跑多次不产生重复条目）
         lines = self._dedup_confirmed_section(lines)
+        if to_remove or dropped:
+            # 迁走 / 摘除后「待确认事项」可能只剩标题 → 交给统一分离逻辑清掉，避免草稿里
+            # 留一个空章节（「两章语义纯净」是落库不变量，空壳会让用户以为还有未决事项）。
+            try:
+                lines = self.separate_confirmed("\n".join(lines)).rstrip("\n").splitlines()
+            except Exception as e:
+                logger.warning(f"空待确认章节清理失败（按原文继续）: {e}")
         return "\n".join(lines)
 
     async def reconcile_upstream_confirmed(self, full: str, requirement_id: str, stage_id: str,
@@ -90,8 +182,10 @@ class PendingConfirmMixin:
         就地自动勾除并归并到「## 已确认事项」，标注「自动继承上游确认」，用户无需再次确认
         （满足「已确认的事项不能在下一阶段或后面的阶段再次确认」）。
 
-        仅在文本与上游已确认决策高度相似（match_decision_text，≥阈值）时触发，误判风险低；
-        命中即视为同一事项的复述，自动闭环。无命中 / 无上游已确认 / full 为空时原样返回。
+        命中条件二选一，命中即视为同一事项的复述，自动闭环：
+          1) 文案与上游已确认决策高度相似（`match_decision_text` ≥阈值）；
+          2) 问句换了措辞、但「建议」原样复述了上游决策意见（`_echo_repeat_hit` 双信号）。
+        无命中 / 无上游已确认 / full 为空时原样返回。
         """
         up = await self.get_upstream_confirmed_items(requirement_id, stage_id, codebase_id)
         if not full or not up:
@@ -100,6 +194,7 @@ class PendingConfirmMixin:
         if not up_map:
             return full
         up_keys = list(up_map.keys())
+        up_echo = [(t, (it.get("decision") or "").strip()) for t, it in up_map.items()]
         lines = full.splitlines()
         to_remove: set = set()
         to_add: List[List[str]] = []
@@ -108,9 +203,13 @@ class PendingConfirmMixin:
             m = _PENDING_UNCHECKED_RE.match(lines[i])
             if m:
                 text = m.group(1).strip()
+                block, end = PendingSeparateMixin._collect_item_block(lines, i)
                 hit = match_decision_text(text, up_keys)
+                if hit is None:
+                    # 换问法复述上游决策（问句措辞差异大到文本匹配认不出）：同一判据兜底，
+                    # 否则「已确认的事不再确认」在跨阶段侧会漏掉这类重复提问。
+                    hit = _echo_repeat_hit(text, "\n".join(block), up_echo) or None
                 if hit is not None:
-                    block, end = PendingSeparateMixin._collect_item_block(lines, i)
                     to_remove.update(range(i, end))
                     up_it = up_map[hit]
                     decision = (up_it.get("decision") or "").strip()
@@ -345,6 +444,15 @@ class PendingConfirmMixin:
                 lines[idx:end] = self._to_confirmed_block(
                     block_lines, (confirmation_input or "").strip())
         new_content = "\n".join(lines)
+        if not is_ledger:
+            # 迁移走最后一条后，「## 待确认事项」章节可能只剩标题 + 空行。这里不是 save_draft
+            # 路径（直接 _persist），不跑分离就会把空壳章节永久留在库里——前端要么渲染一个
+            # 没有内容的标题，要么按章节性质把已确认项画回待确认区。台账不参与：它的章节
+            # 结构与表格状态由 resync_ledger_table 独立维护，不能在这里再动一遍。
+            try:
+                new_content = self.separate_confirmed(new_content)
+            except Exception as e:
+                logger.warning(f"确认后待确认章节清理失败（按原文保存）: {e}")
         revised_ids: List[str] = []
         if is_ledger:
             # 台账：勾选清单是单一事实源 → 这里是唯一的回写点。

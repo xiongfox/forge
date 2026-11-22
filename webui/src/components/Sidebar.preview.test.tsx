@@ -43,7 +43,9 @@ describe("Sidebar 需求卡片：放大查看（遮罩层预览）", () => {
     fireEvent.click(screen.getByText("放大查看"));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("需求乙")).toBeInTheDocument(); // 弹窗标题
-    expect(within(dialog).getByText("需求卡片放大预览")).toBeInTheDocument(); // 弹窗副标题
+    // 副标题讲需求事实，不再写「这是放大预览」这种 UI 自述
+    expect(within(dialog).getByText(/已确认 2\/6/)).toBeInTheDocument();
+    expect(within(dialog).queryByText("需求卡片放大预览")).toBeNull();
     expect(onSelect).not.toHaveBeenCalled(); // 放大入口 stopPropagation，不误触选中
 
     // 「进入处理」从预览跳入正式处理，带该卡片 id 并关闭预览
@@ -59,11 +61,17 @@ describe("Sidebar 需求卡片：放大查看（遮罩层预览）", () => {
     const dialog = screen.getByRole("dialog");
     // 放大版管道摘要
     expect(within(dialog).getByText("5 阶段")).toBeInTheDocument();
-    expect(within(dialog).getByText("规划 → 设计 → 评审 → 测试")).toBeInTheDocument();
+    // 阶段链改成逐阶段 chip + 箭头分隔，长流程不再挤成一串纯文本
+    for (const label of ["规划", "设计", "评审", "测试"]) {
+      expect(within(dialog).getByText(label)).toBeInTheDocument();
+    }
     expect(within(dialog).getByText("自定义1")).toBeInTheDocument();
     expect(within(dialog).getByText("停用2")).toBeInTheDocument();
-    // 放大版进度（2/6）
+    // 放大版进度（2/6）+ 进度条语义
     expect(within(dialog).getByText("2/6（33%）")).toBeInTheDocument();
+    const bar = within(dialog).getByRole("progressbar", { name: "阶段确认进度" });
+    expect(bar.getAttribute("aria-valuenow")).toBe("2");
+    expect(bar.getAttribute("aria-valuemax")).toBe("6");
   });
 
   it("关闭按钮可收起遮罩层预览", () => {

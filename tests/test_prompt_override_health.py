@@ -91,7 +91,7 @@ async def test_get_stage_prompts_exposes_health(orch):
 # ---------------------------------------------------------------------------
 def test_patch_appends_missing_system_placeholders(orch):
     """尊重用户定制的正文，但系统注入占位符要补回，保证上下文不丢。"""
-    orch._prompt_health_cache = {("research", "main"): {
+    orch.ctx.cache.prompt_health = {("research", "main"): {
         "missing_placeholders": ["multi_codebase_guidance", "realized"],
         "degraded": True,
         "warning": "缺占位符",
@@ -105,14 +105,14 @@ def test_patch_appends_missing_system_placeholders(orch):
 
 def test_patch_is_noop_when_healthy(orch):
     """无退化记录时原样返回，不给正常流程加任何噪音。"""
-    orch._prompt_health_cache = {}
+    orch.ctx.cache.prompt_health = {}
     assert orch._patch_missing_placeholders({"id": "research"}, "main", "正文") == "正文"
 
 
 def test_degraded_cache_cleared_when_stage_healthy(orch):
     """同一进程内先降级后恢复默认：旧记录必须清除，避免运行期误补。"""
-    orch._prompt_health_cache = {("research", "main"): {
+    orch.ctx.cache.prompt_health = {("research", "main"): {
         "missing_placeholders": ["multi_codebase_guidance"], "degraded": True, "warning": "x"}}
     # 走默认分支时（_prompt_tpl 第 3 步）会清缓存；这里直接验证清理语义
-    orch._prompt_health_cache.pop(("research", "main"), None)
+    orch.ctx.cache.prompt_health.pop(("research", "main"), None)
     assert orch._patch_missing_placeholders({"id": "research"}, "main", "正文") == "正文"

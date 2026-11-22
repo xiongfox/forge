@@ -141,7 +141,12 @@ if __name__ == "__main__":
         f"本地代理开放模式运行（无 master_key），上游密钥已解耦。\n"
     )
 
-    final = ["--config", runtime_cfg]
+    # --reload：代理监听 runtime_cfg（本脚本刚生成的 model_list 投影）变化，文件一变
+    # 即自动加载新路由/密钥——配合 API 层保存配置后的重新投影，实现「改 LLM 配置无需
+    # 手动重启代理」。LiteLLM 的 dev reload 会额外监听该 --config YAML 与 .env（见
+    # litellm proxy_cli.configure_dev_reload），watchfiles 已安装、响应为毫秒级。
+    # 注意：--reload 是 uvicorn supervisor 模式，重启 worker 但维持端口，不会出现端口竞态。
+    final = ["--config", runtime_cfg, "--reload"]
     _has_port = any(a in ("--port", "-p") for a in extra)
     # 用户若显式追加其它 litellm 参数（如 --port 4001）则保留
     _skip = False

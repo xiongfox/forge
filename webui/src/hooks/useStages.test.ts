@@ -203,3 +203,44 @@ describe("useStages · 事务性切换与竞态作废", () => {
     expect(deps.setCurrentCodebaseId).toHaveBeenLastCalledWith("cb2");
   });
 });
+
+// 工作台顶部的「需求流程编排存在问题」横幅依赖这条数据链：
+// listStages 下发 → useStages 保存 → refreshStages 覆盖 → 切需求清空。
+describe("useStages · 流程编排健康度", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMock.listStages.mockResolvedValue({
+      stages: [], codebaseStatuses: {},
+      pipelineHealth: { ok: true, issues: [] },
+    });
+    apiMock.getOutput.mockResolvedValue({ content: null });
+    apiMock.listCodebases.mockResolvedValue([]);
+  });
+
+  it("refreshStages 保存后端健康度，修复编排后再次刷新会覆盖旧结论", async () => {
+    const { result } = renderHook(() => useStages(makeDeps()));
+    apiMock.listStages.mockResolvedValueOnce({
+      stages: [], codebaseStatuses: {},
+      pipelineHealth: { ok: false, issues: [{ code: "empty_pipeline", message: "没有可运行阶段" }] },
+    });
+    await act(async () => { await result.current.refreshStages("r1", null); });
+    expect(result.current.pipelineHealth?.ok).toBe(false);
+    expect(result.current.pipelineHealth?.issues[0].code).toBe("empty_pipeline");
+
+    await act(async () => { await result.current.refreshStages("r1", null); });
+    expect(result.current.pipelineHealth).toEqual({ ok: true, issues: [] });
+  });
+
+  it("切换需求时清空上一需求的健康度，不残留旧横幅", async () => {
+    const { result } = renderHook(() => useStages(makeDeps()));
+    apiMock.listStages.mockResolvedValueOnce({
+      stages: [], codebaseStatuses: {},
+      pipelineHealth: { ok: false, issues: [{ code: "cycle", message: "成环" }] },
+    });
+    await act(async () => { await result.current.refreshStages("r1", null); });
+    expect(result.current.pipelineHealth?.ok).toBe(false);
+
+    await act(async () => { await result.current.loadRequirement("r2"); });
+    expect(result.current.pipelineHealth).toBeNull();
+  });
+});

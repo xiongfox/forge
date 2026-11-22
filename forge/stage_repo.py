@@ -403,6 +403,36 @@ class StageRepoMixin:
                 break
             _add(f"    [特征包] {rel}")
 
+        # 1.8) 真实源码路径白名单：让模型写「证据：<相对路径>」时有真实路径可对照，
+        #      从源头减少臆造（2026-11-19：模型编造 jy-oms-service/...PayResultNotifyDto.java
+        #      这类不存在的路径，research 门禁只能事后拦，入账前已污染产出）。
+        #      独立于目录树（tree 含非源码且按顶层轮转，小预算下源码路径列不全）。
+        #      用独立小预算切片，全部经 _add 计入 used → 源码段自动让位，总注入仍受 budget 硬约束。
+        if all_sources and not _full():
+            evidence_cap = int(budget * 0.12) if budget else 0
+            evidence_limit = 400  # 无预算（云模型）时的条数上限，避免白名单本身注入爆炸
+            _ev_used = 0
+            _ev_shown = 0
+            _ev_lines: List[str] = []
+            for rel in all_sources:
+                cost = len(rel) + 5  # 缩进 4 + 换行
+                if budget:
+                    if _ev_used + cost > evidence_cap:
+                        _ev_lines.append("    …（白名单达预算上限，其余路径请用 grep 在仓库中核对）")
+                        break
+                elif _ev_shown >= evidence_limit:
+                    _ev_lines.append(f"    …（白名单仅列前 {evidence_limit} 条，其余请用 grep 核对）")
+                    break
+                _ev_lines.append(f"    {rel}")
+                _ev_used += cost
+                _ev_shown += 1
+            if _ev_shown:
+                _add("  真实源码路径白名单（写「证据：<相对路径>:<类名/方法>」时，路径须从此处"
+                     "或下方关键源码标题中选用，必须是真实存在的相对路径；"
+                     "对端系统代码未注入，对端侧请标「待对端调研确认」而不要编路径）:")
+                for line in _ev_lines:
+                    _add(line)
+
         # 2) README 摘要（预算吃紧时跳过——目录树与源码对判定优先级更高）
         if not _full():
             for readme in ("README.md", "readme.md", "README.rst", "README"):

@@ -402,6 +402,11 @@ describe("阶段模板管理：自定义阶段新建入口与共享范围三态"
     vi.spyOn(api, "listRequirements").mockResolvedValue([
       { id: "requirements:r1", name: "跨系统支付改造" },
     ]);
+    // CustomStageForm 现在会拉内置角色清单供关联下拉用
+    vi.spyOn(api, "getRoles").mockResolvedValue({ roles: [
+      { name: "requirement_researcher", has_persona: true, system_prompt: "调研人格",
+        allowed_tools: [], used_by_stages: ["research"], builtin: true },
+    ] });
   }
 
   async function openCreatePanel() {

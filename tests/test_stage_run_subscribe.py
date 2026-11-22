@@ -41,7 +41,9 @@ async def test_follow_cursor_replays_only_after_cursor():
     session.emit({"content": "b"})
     session.status = "done"
     got = [ev async for ev in session.follow(1)]
-    assert [e["content"] for e in got] == ["b"]
+    # 只补发 cursor 之后的正文；终态由兜底补发（会话已终态但缓冲里没有 done 事件）
+    assert [e["content"] for e in got if e["content"]] == ["b"]
+    assert got[-1].get("done") is True
 
 
 @pytest.mark.asyncio
@@ -91,5 +93,67 @@ async def test_no_client_id_keeps_legacy_behavior():
     session.status = "done"
 
     got = [ev async for ev in mgr.follow_subscription(session, 0, None)]
-    assert [e["content"] for e in got] == ["x"]
+    assert [e["content"] for e in got if e["content"]] == ["x"]
     assert session._subscribers == {}
+
+
+# ---------------------------------------------------------------------------
+# 事件缓冲截断后的「终态必达」：阶段跑完必须让前端拿到收尾信号
+#
+# 前端只在收到 done / error 时刷新阶段总览与产出。缓冲上限（默认 5000 条）在真实场景
+# 会被打穿——推理模型（qwen3 等）的 thought + content 是双流，70 秒就能超过；截断后
+# 旧实现用绝对序号当下标，越界即判「取尽」并静默结束，done 永不送达，表现为「阶段跑完了，
+# 但看板还停在旧状态、文档区还是空的，必须手工刷新页面」。
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_terminal_event_survives_buffer_truncation():
+    """事件数远超缓冲上限且 done 已入缓冲尾部 → 订阅者仍必须收到 done。"""
+    session = RunSession("r1", "research", max_events=5)
+    for k in range(20):
+        session.emit({"content": f"c{k}"})
+    session.emit({"content": "", "done": True})
+    session.status = "done"
+
+    got = [ev async for ev in session.follow(0)]
+    assert got[-1].get("done") is True
+
+
+@pytest.mark.asyncio
+async def test_stale_cursor_skips_dropped_content_but_still_gets_done():
+    """前端 cursor 落在已丢弃区间且运行中 → 不重复推既有正文，但结束时仍收到 done。"""
+    session = RunSession("r1", "research", max_events=5)
+    for k in range(20):
+        session.emit({"content": f"c{k}"})
+
+    agen = session.follow(3)          # 已消费到第 3 条，早已被截断丢弃
+    head = [await asyncio.wait_for(agen.__anext__(), 1) for _ in range(5)]
+    assert all(e.get("content") for e in head)   # 补的是现存尾部，不是从头重放
+    assert len({e["content"] for e in head}) == 5   # 无重复内容
+
+    session.emit({"content": "", "done": True})
+    session.status = "done"
+    tail = [ev async for ev in agen]
+    assert tail[-1].get("done") is True
+
+
+@pytest.mark.asyncio
+async def test_terminal_session_without_done_event_still_signals_completion():
+    """会话已终态、缓冲取尽但没有 done 事件（被截断）→ 合成一条终态，不静默结束。"""
+    session = RunSession("r1", "research", max_events=3)
+    for k in range(10):
+        session.emit({"content": f"c{k}"})
+    session.status = "done"           # 模拟 done 事件已从缓冲丢失
+
+    got = [ev async for ev in session.follow(0)]
+    assert got[-1].get("done") is True
+
+
+@pytest.mark.asyncio
+async def test_terminal_error_session_reports_error_not_done():
+    """error 终态补发 error 事件（前端据此提示失败），不能伪装成 done。"""
+    session = RunSession("r1", "research")
+    session.status = "error"
+    session.error = "预算超限"
+
+    got = [ev async for ev in session.follow(0)]
+    assert got == [{"stage": "research", "error": "预算超限"}]

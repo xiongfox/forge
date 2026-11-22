@@ -54,7 +54,12 @@ export function StageOverrideDialog({
   stageId: string;
   stageName: string;
   onClose: () => void;
-  onSaved: () => void;
+  /**
+   * 保存成功回调。`reflection_invalidated > 0` 表示验收标准变了、既有反思已被标记过期
+   * （阶段卡片会出现「重新反思」入口）——调用方据此给出可见提示，否则用户会以为
+   * 「改了标准却没生效」。
+   */
+  onSaved: (info?: { reflection_invalidated?: number }) => void;
   /** 跳到「阶段模板管理」（不同作用域，仅管理员）。不传则不显示该入口，便于单测/复用。 */
   onOpenStageTemplates?: () => void;
   /** 当前用户是否为管理员；仅管理员能看到「改默认模板」跳转（默认模板由管理员维护）。 */
@@ -158,8 +163,8 @@ export function StageOverrideDialog({
       if (!skillsEq) patch.skills = skills;
       else if (iniSkills !== null && !skillsOverridden) patch.skills = null;
 
-      await api.saveStageOverride(requirementId, stageId, patch);
-      onSaved();
+      const res = await api.saveStageOverride(requirementId, stageId, patch);
+      onSaved(res);
       onClose();
     } catch (e) {
       setErr((e as Error).message);
@@ -177,8 +182,8 @@ export function StageOverrideDialog({
     setSaving(true);
     setErr("");
     try {
-      await api.deleteStageOverride(requirementId, stageId);
-      onSaved();
+      const res = await api.deleteStageOverride(requirementId, stageId);
+      onSaved(res);
       onClose();
     } catch (e) {
       setErr((e as Error).message);

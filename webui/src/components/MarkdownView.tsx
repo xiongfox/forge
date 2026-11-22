@@ -118,7 +118,7 @@ export const MarkdownView = memo(function MarkdownView({
         return <Mermaid chart={String(children).replace(/\n$/, "")} />;
       }
       return (
-        <pre className={cn("my-3 overflow-auto rounded-lg border border-border bg-slate-950 p-4 text-[12.5px] leading-5 text-slate-100 shadow-sm", c || "")}>
+        <pre className={cn("my-3 overflow-auto rounded-lg border border-border bg-slate-950 p-4 text-[13px] leading-5 text-slate-100 shadow-sm", c || "")}>
           <code className="font-mono" {...props}>{children}</code>
         </pre>
       );
@@ -183,7 +183,7 @@ export const MarkdownView = memo(function MarkdownView({
   }
 
   return (
-    <div className={cn("prose-forge dark:prose-invert text-[13.5px] leading-relaxed", className)}>
+    <div className={cn("prose-forge dark:prose-invert text-[13px] leading-relaxed", className)}>
       {rendered}
     </div>
   );

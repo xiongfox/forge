@@ -78,7 +78,7 @@ describe("ReflectionExemptionDialog", () => {
         onReReflect={onReReflect}
       />,
     );
-    const reReflect = screen.getByText(/改为「重新反思」后再确认/);
+    const reReflect = screen.getByText(/重试「重新反思」后再确认/);
     fireEvent.click(reReflect);
     expect(onReReflect).toHaveBeenCalledWith("review");
   });

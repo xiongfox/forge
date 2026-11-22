@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { api, type StageInfo } from "../lib/api";
 import { markPendingConfirmed } from "../lib/pendingMark";
 import type { ReflectionExemptionState, SectionFillState } from "./useStageRun";
@@ -20,10 +20,44 @@ import type { ReflectionExemptionState, SectionFillState } from "./useStageRun";
 
 type Push = (m: string, k?: "ok" | "err" | "info") => void;
 
+/**
+ * 错误提示只取「首句」：提示条是一行、3 秒后自动消失，把服务端整段说明
+ * （诊断 + 通道原文 + 建议）塞进去既看不完也会溢出。服务端零判定文案已按
+ * 「首句自足」写（结论 + 怎么做），完整原文留在控制台供排障。
+ */
+const reasonLine = (e: unknown): string => {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  const firstLine = (msg.split("\n").find((x) => x.trim()) || "").trim();
+  const cut = firstLine.indexOf("。");
+  const head = cut > 0 ? firstLine.slice(0, cut + 1) : firstLine;
+  if (msg.length > head.length) console.warn("[forge] 完整错误信息：", msg);
+  return head;
+};
+
 /** 后端 409 门禁响应（confirm_stage 的 detail 结构，按需取用故保持宽松） */
 interface GateError extends Error {
   status?: number;
   detail?: any;
+}
+
+/**
+ * 后端 `upstream_pending` 里混着两类 key：真·上游阶段（stage id）与「本阶段门禁」的
+ * 伪阶段 key（台账 / 反思 / 章节 / 交互格式）。后者没有对应的阶段卡片，若按「上游待确认」
+ * 引导用户跳过去，会落到一个不存在的阶段上——必须先剥掉再判断。
+ *
+ * 实测事故（2026-11-15）：台账条目被改脏后确认 plan，前端弹出「上游 跨系统交互契约
+ * 尚有 1 项待确认」，点进去什么都没有；真实动作是去台账面板逐条确认。
+ */
+const SELF_GATE_KEYS = ["interaction_ledger", "ledger_provisional", "reflection_gate",
+  "research_sections", "research_interaction_format", "contract_regression", "build_change"];
+
+type GateGroups = [string, { name: string; items: unknown[] }][];
+
+/** 从 409 detail 里取出「真·上游阶段」的分组（剥掉本阶段门禁的伪阶段 key） */
+function upstreamGroups(detail: any): GateGroups {
+  const up = detail?.upstream_pending as Record<string, { name: string; items: unknown[] }> | undefined;
+  if (!up) return [];
+  return Object.entries(up).filter(([sid]) => !SELF_GATE_KEYS.includes(sid));
 }
 
 export interface StageActionsDeps {
@@ -96,6 +130,16 @@ export function useStageActions(deps: StageActionsDeps) {
   const handleLLMChange = (stageId: string, p: string, m: string) =>
     writePlan(stageId, { provider: p || null, model: m || null }, "保存模型定制失败");
 
+  /**
+   * native 执行器的**内建模型**（CLI 命名空间，如 deepseek-v4-pro）。
+   *
+   * 刻意与 `handleLLMChange` 分开写不同字段：`model` 是自研 / LiteLLM 别名（chat），
+   * 把 CLI 模型塞进 `model` 会让「自研模式」拿到一个它不认识的模型名，反之亦然。
+   * 空值 = 清除覆盖 → 回落到 `executors.yaml` 或 CLI 自身默认模型。
+   */
+  const handleShellModelChange = (stageId: string, m: string) =>
+    writePlan(stageId, { shell_model: m || null }, "保存执行器模型失败");
+
   // 卡片内直接切换执行方式（自研 / 执行器）→ 持久化为需求级覆盖
   const handleExecutionModeChange = (
     stageId: string, mode: string, cli?: string, _clear?: boolean
@@ -120,13 +164,17 @@ export function useStageActions(deps: StageActionsDeps) {
    */
   const handleReviewerChange = (
     stageId: string,
-    patch: { execution_mode?: string; shell_cli?: string; provider?: string; model?: string }
+    patch: {
+      execution_mode?: string; shell_cli?: string; provider?: string;
+      model?: string; shell_model?: string;
+    }
   ) => {
     const body: PlanPatch = {};
     if (patch.execution_mode !== undefined) body.reviewer_execution_mode = patch.execution_mode;
     if (patch.shell_cli !== undefined) body.reviewer_shell_cli = patch.shell_cli;
     if (patch.provider !== undefined) body.reviewer_provider = patch.provider;
     if (patch.model !== undefined) body.reviewer_model = patch.model;
+    if (patch.shell_model !== undefined) body.reviewer_shell_model = patch.shell_model;
     // 切回自研时顺手清掉执行器 CLI 残留（自研模式没有 CLI 概念，留着只会误导）
     if (patch.execution_mode === "self" && patch.shell_cli === undefined) {
       body.reviewer_shell_cli = "";
@@ -142,31 +190,43 @@ export function useStageActions(deps: StageActionsDeps) {
       reviewer_shell_cli: "",
       reviewer_provider: "",
       reviewer_model: "",
+      reviewer_shell_model: "",
     }, "恢复验收方案失败");
+
+  // 「本阶段这次已自动重判过」的凭据：重判失败后再次点确定时不再自动重跑
+  // （LLM 冷加载可达数分钟，重复空等比弹豁免框更糟），直接给豁免框让用户选。
+  // key 带上需求与系统：切需求 / 切系统后是另一份产出，凭据不能串用。
+  const staleAutoTriedRef = useRef<Set<string>>(new Set());
+  const staleKey = (stageId: string) =>
+    `${selectedId || ""}::${currentCodebaseId || ""}::${stageId}`;
 
   // 门禁指引：上游 / 本阶段尚有未确认事项时，不在当前阶段卡片展示他阶段（或冗余的）
   // 事项清单——按「每阶段只展示自己的待确认 / 已确认事项」原则，仅提示「哪个阶段、
   // 几项」并自动定位到该阶段卡片，用户在其自己的事项卡片上逐项确认。
-  const handleConfirm = async (stageId: string) => {
+  const handleConfirm = async (stageId: string, opts?: { reconfirm?: boolean }) => {
     if (!selectedId) return;
-    // 确认门（前端预检）：上一阶段（上游）待确认事项未全部确认 → 指引并跳转到对应阶段
-    // 卡片逐项确认（不在本阶段展示他阶段事项；后端 confirm_stage 同款校验，409 兜底）
-    const st = stages.find((s) => s.id === stageId);
-    const upPending = st?.upstream_pending;
-    if (upPending && Object.keys(upPending).length > 0) {
-      gateGuide(Object.entries(upPending).map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
-      return;
-    }
-    // 确认门（前端预检）：review 阶段自身的待确认事项（评审范围 4 要素 + 产出中的
-    // 待确认项）未全部确认 → 指引在本卡片逐项确认，不允许直接确认整个阶段
-    const ownPending = stageId === "review" ? (st?.pending_items || []) : [];
-    if (ownPending.length > 0) {
-      push(`本阶段尚有 ${ownPending.length} 项待确认事项，请先在本卡片逐项确认后再「确认」`, "info");
-      return;
-    }
-    // 防丢失守卫：编辑态有未保存改动时，确认会基于已保存旧内容并丢弃本次编辑，先提示
-    if (editingStateRef.current.stage && editingStateRef.current.dirty) {
-      if (!window.confirm("当前阶段有未保存的编辑，确认将基于已保存内容并放弃本次编辑。建议先保存。确定继续吗？")) return;
+    // 前端预检只在「用户直接点确定」这一条入口跑。自动重判完成后回补的那次确认要跳过：
+    // 用户已经点过一次、预检也过一次，重跑只会把「未保存编辑」的 confirm 再弹一遍。
+    if (!opts?.reconfirm) {
+      // 确认门（前端预检）：上一阶段（上游）待确认事项未全部确认 → 指引并跳转到对应阶段
+      // 卡片逐项确认（不在本阶段展示他阶段事项；后端 confirm_stage 同款校验，409 兜底）
+      const st = stages.find((s) => s.id === stageId);
+      const upPending = st?.upstream_pending;
+      if (upPending && Object.keys(upPending).length > 0) {
+        gateGuide(Object.entries(upPending).map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
+        return;
+      }
+      // 确认门（前端预检）：review 阶段自身的待确认事项（评审范围 4 要素 + 产出中的
+      // 待确认项）未全部确认 → 指引在本卡片逐项确认，不允许直接确认整个阶段
+      const ownPending = stageId === "review" ? (st?.pending_items || []) : [];
+      if (ownPending.length > 0) {
+        push(`本阶段尚有 ${ownPending.length} 项待确认事项，请先在本卡片逐项确认后再「确认」`, "info");
+        return;
+      }
+      // 防丢失守卫：编辑态有未保存改动时，确认会基于已保存旧内容并丢弃本次编辑，先提示
+      if (editingStateRef.current.stage && editingStateRef.current.dirty) {
+        if (!window.confirm("当前阶段有未保存的编辑，确认将基于已保存内容并放弃本次编辑。建议先保存。确定继续吗？")) return;
+      }
     }
     try {
       await api.confirm(selectedId, stageId, currentCodebaseId);
@@ -214,14 +274,75 @@ export function useStageActions(deps: StageActionsDeps) {
           + (issues.length ? issues.join("；") : "请按该阶段声明的章节契约补全产出"), "err");
         return;
       }
-      const up = err.detail?.upstream_pending as Record<string, { name: string; items: unknown[] }> | undefined;
-      if (up && Object.keys(up).length > 0) {
-        gateGuide(Object.entries(up).map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
+      // 真·上游阶段仍有未确认事项 → 指引并跳到对应阶段卡片逐项确认。
+      // 必须先剥掉本阶段门禁的伪阶段 key（见 SELF_GATE_KEYS），否则会给用户指一个不存在的阶段。
+      const upGroups = upstreamGroups(err.detail);
+      if (upGroups.length > 0) {
+        gateGuide(upGroups.map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
         return;
       }
-      // 反思闭环门禁（F3）：反思质量未达标（reflection_unmet）或反思已过期（reflection_stale）。
-      // 前者可弹「带责豁免」对话框（填理由后放行）；后者引导先「重新反思」。
       const blockedBy = err.detail?.blocked_by;
+      // 台账**未定稿**（还有绑定系统没调研完）：动作是去把那几家 research 跑完，
+      // 不是在台账里逐条点确认——此刻条目只有单侧依据，用户无从判断真假。
+      // 必须排在 interaction_ledger 之前判：两者可能同时存在（后端已按优先级给出主因）。
+      if (err.status === 409 && blockedBy === "ledger_provisional") {
+        const sys = (err.detail?.pending_systems || []) as { name?: string; id?: string }[];
+        const names = sys.map((s) => s.name || s.id || "").filter(Boolean).join("、");
+        await refreshLedger(selectedId, currentCodebaseId);
+        push(err.detail?.reason
+          || `跨系统交互契约尚未定稿：${names || "仍有系统"}还没完成调研，`
+            + "台账只有单侧依据。请先跑完这些系统的研究并在卡片上确认，台账会自动定稿后放行本阶段", "err");
+        return;
+      }
+      // 跨系统交互契约台账门禁：条目为 draft / conflict，动作是去台账面板逐条确认，
+      // 既不在上游阶段、也不在本阶段卡片上。
+      if (err.status === 409 && blockedBy === "interaction_ledger") {
+        const entries: { id?: string; iface?: string }[] = err.detail?.entries || [];
+        const brief = entries.slice(0, 3)
+          .map((e) => `${e.id || "?"} ${(e.iface || "").slice(0, 24)}`).join("、");
+        await refreshLedger(selectedId, currentCodebaseId);
+        push(entries.length
+          ? `跨系统交互契约台账尚有 ${entries.length} 条未闭环（${brief}${entries.length > 3 ? " 等" : ""}），请在「跨系统交互契约台账」面板逐条确认后再确认本阶段`
+          : (err.detail?.reason || "跨系统交互契约台账未闭环，请先在台账面板确认后再确认本阶段"), "err");
+        return;
+      }
+      // 构建变更一致性门禁：执行器声称完成、但 git 工作区零变更。这是确定性事实（不可豁免），
+      // 唯一出路是重跑构建；与「契约回归」（改了码但契约弄丢）是两回事，不能共用文案。
+      if (err.status === 409 && blockedBy === "build_change") {
+        const items: { text?: string }[] = err.detail?.items || [];
+        const brief = items.map((i) => i.text || "").join("；");
+        push(brief
+          || "构建阶段声称已完成，但 git 工作区未检测到任何代码变更，请重跑构建阶段后再确认", "err");
+        return;
+      }
+      // 构建后契约回归核验：已闭环的契约在改码后核不到了。与「台账条目没闭环」不同，
+      // 这里不是去逐条确认，而是「把实现补回去」或「在台账里把契约修订成代码里真实的接口」。
+      // 文案必须给出这两条出路，否则用户只会看到一句「确认失败」。
+      if (err.status === 409 && blockedBy === "contract_regression") {
+        const entries: { id?: string; iface?: string; note?: string }[] =
+          err.detail?.entries || [];
+        const brief = entries.slice(0, 3)
+          .map((e) => `${e.id || "?"} ${(e.iface || "").slice(0, 28)}`).join("、");
+        await refreshLedger(selectedId, currentCodebaseId);
+        push((err.detail?.reason
+          || `构建后有 ${entries.length} 条已确认契约在代码中核不到（${brief}${entries.length > 3 ? " 等" : ""}）`)
+          + "。请把实现补回去，或在「跨系统交互契约台账」里修订成代码里真实存在的接口后再确认",
+          "err");
+        return;
+      }
+      // 反思闭环门禁（F3）分两种，动作完全不同，不能共用一个「填理由放行」的弹窗：
+      // - reflection_stale：旧结论**没有**在当前产出 / 当前验收标准下判过（产出被改、
+      //   或验收标准被定制）。它不是「质量不合格」，只是「没判过」。此时的正确动作是重判，
+      //   弹「带责豁免」等于逼用户为一件尚未发生的事写理由，而且写了也不改变判定。
+      //   故：自动重跑一次反思，成功后把用户本来点的那个「确认」接着做完。
+      //   自动重判**失败过**就不再自动重来（LLM 冷加载数分钟，重复等是折磨），
+      //   直接落到下面的豁免框，让用户决定重试还是带责放行。
+      // - reflection_unmet：反思判过且确有未达标项，这才是需要人决策的（改产出 or 带责放行）。
+      if (err.status === 409 && blockedBy === "reflection_stale" && !opts?.reconfirm
+          && !staleAutoTriedRef.current.has(staleKey(stageId))) {
+        await reReflectAndConfirm(stageId);
+        return;
+      }
       if (err.status === 409 && (blockedBy === "reflection_unmet" || blockedBy === "reflection_stale")) {
         setExemption({
           stageId,
@@ -238,15 +359,56 @@ export function useStageActions(deps: StageActionsDeps) {
 
   // F5 重新反思：产出被编辑 / 重跑后既有反思结论过期 → 仅重跑反思（不改写产出、不进迭代），
   // 清掉「反思已过期」黄条并刷新反思面板。供卡片上的「重新反思」按钮调用。
+  // 该操作后端要等 LLM（本地 Ollama 冷加载 + 长提示词预填充）跑完才返回，耗时可达数分钟，
+  // 故用 reReflecting 暴露进行中态：按钮显示 spinner + 「反思中…」并禁用防重复点击，
+  // 避免「点击后无任何反馈」被误判为无响应（2026-11-15 实测事故）。
+  const [reReflecting, setReReflecting] = useState<string | null>(null);
+  // 重入闸用 ref 而非 state：同一渲染周期内连点两次「确定」，两处 catch 都会读到
+  // reReflecting=null 而各发一次反思请求——LLM 冷加载数分钟，重复跑等于白等两遍。
+  const reReflectingRef = useRef<string | null>(null);
+
+  // 反思过期 → 自动重判，然后接着把用户本来点的那个「确认」做完。
+  //
+  // 重判完**不直接放行**：仍走一次真实 confirm，让后端按新结论裁决。若新结论确有未达标项，
+  // 会转成 reflection_unmet 弹出改进 / 豁免框——绝不替用户跳过质量门。
+  const reReflectAndConfirm = async (stageId: string) => {
+    if (!selectedId || reReflectingRef.current) return;
+    reReflectingRef.current = stageId;
+    setReReflecting(stageId);
+    push("反思已过期：正在按当前产出与验收标准重新反思，完成后自动确认…", "info");
+    try {
+      await api.reReflect(selectedId, stageId, currentCodebaseId);
+      await refreshStages(selectedId);
+      await refreshMeta();
+      await handleConfirm(stageId, { reconfirm: true });
+      // 重判落地且续确认已走完：本次凭据不再需要（结论已按当前基准更新）
+      staleAutoTriedRef.current.delete(staleKey(stageId));
+    } catch (e) {
+      // 退路必须给足：重判失败时既不能装作已判过，也不能把用户关在这个死结里。
+      // 凭据保留 → 用户再点「确定」会直接看到豁免框（可选重试或带责放行），不再空等一轮。
+      push("重新反思失败：" + reasonLine(e)
+        + " —— 可再次点「确定」选择重试或填写理由带责放行，也可在阶段卡片上点「重新反思」。",
+        "err");
+    } finally {
+      reReflectingRef.current = null;
+      setReReflecting(null);
+    }
+  };
+
   const handleReReflect = async (stageId: string) => {
-    if (!selectedId) return;
+    if (!selectedId || reReflectingRef.current) return;
+    reReflectingRef.current = stageId;
+    setReReflecting(stageId);
     try {
       await api.reReflect(selectedId, stageId, currentCodebaseId);
       await refreshStages(selectedId);
       await refreshMeta();
       push("已重新反思：" + stageId, "ok");
     } catch (e) {
-      push("重新反思失败：" + (e as Error).message, "err");
+      push("重新反思失败：" + reasonLine(e), "err");
+    } finally {
+      reReflectingRef.current = null;
+      setReReflecting(null);
     }
   };
 
@@ -275,10 +437,10 @@ export function useStageActions(deps: StageActionsDeps) {
       setExemption(null);
     } catch (e) {
       const err = e as GateError;
-      // 豁免后仍被其它门禁拦（如仍有上游未确认）→ 重新引导
-      const up = err.detail?.upstream_pending as Record<string, { name: string; items: unknown[] }> | undefined;
-      if (up && Object.keys(up).length > 0) {
-        gateGuide(Object.entries(up).map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
+      // 豁免后仍被其它门禁拦（如仍有上游未确认）→ 重新引导（同样剥掉本阶段门禁的伪阶段 key）
+      const upGroups = upstreamGroups(err.detail);
+      if (upGroups.length > 0) {
+        gateGuide(upGroups.map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
         return;
       }
       push("豁免确认失败：" + err.message, "err");
@@ -391,6 +553,15 @@ export function useStageActions(deps: StageActionsDeps) {
 
     try {
       const confirmRes = await api.confirmPending(selectedId, stageId, text, input, currentCodebaseId);
+      // ---- 3) 权威纠偏：用后端落库后的全文覆盖本地乐观版本 ----
+      // 乐观更新只是「即时可用」的近似；后端还做了额外归一（迁移进「已确认事项」、
+      // 清掉被掏空的空壳章节、台账场景回写表格状态）。不覆盖的话，本地会永久停留在
+      // 近似版本——典型症状就是「待确认事项」标题下仍挂着一张已确认卡片，
+      // 直到用户手动刷新页面才消失。
+      const authoritative = confirmRes.confirmed_content;
+      if (typeof authoritative === "string" && authoritative.trim()) {
+        setContent((prev) => ({ ...prev, [stageId]: authoritative }));
+      }
       // 后端在确认后会自动对反思「未达标项」做局部重验；结果随 syncFromServer 回到卡片。
       // 这里把重验状态并入提示，让用户立刻知道验收门是否已解除、是否还在后台重验。
       const rv = confirmRes.reflection_revalidation;
@@ -427,9 +598,11 @@ export function useStageActions(deps: StageActionsDeps) {
     handleSave,
     handleConfirmPending,
     handleReReflect,
+    reReflecting,
     handleLLMChange,
     handleExecutionModeChange,
     handleReviewerChange,
     handleReviewerReset,
+    handleShellModelChange,
   };
 }

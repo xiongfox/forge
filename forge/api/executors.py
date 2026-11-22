@@ -11,6 +11,7 @@
 from fastapi import APIRouter
 
 from ..cli_executors import describe_all
+from ..executor_models import list_executor_models
 
 router = APIRouter(tags=["executors"])
 
@@ -25,3 +26,17 @@ async def api_executors():
         # 「自研」不是 CLI，但前端下拉要统一渲染，故一并给出标签，避免前端硬编码文案
         "self_label": "自研（内置模型）",
     }
+
+
+@router.get("/api/executors/{cli}/models")
+async def api_executor_models(cli: str, refresh: bool = False):
+    """某个执行器可选的**内建模型**清单（前端选中执行器后填充模型下拉）。
+
+    以前端卡片为例：选 codebuddy 后展示的是 CodeBuddy 自己的模型 ID
+    （deepseek-v4-pro / custom-local:chat…），而不是 forge 的 LiteLLM 别名——
+    两者填错一侧 CLI 会直接拒绝，用户看到的是「选了却不生效」。
+
+    `refresh=true` 绕过进程内缓存：换账号登录、改了自定义模型后强制重探。
+    探测失败一律降级为「空清单 + error/hint」，不让页面因为某个 CLI 版本差异而报 500。
+    """
+    return await list_executor_models(cli, refresh=refresh)

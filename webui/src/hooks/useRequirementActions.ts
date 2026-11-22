@@ -152,7 +152,8 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
   };
 
   // 需求管理 · 一键重置需求：六阶段文档（含待确认 / 已确认事项）+ 跨系统契约台账
-  // （已确认亦清空、旧条目归档）+ 评审范围待确认事项全部清空，并把需求状态回到「未开始 / 待运行」
+  // （整条记录删除：条目 / 候选 / 墓碑 / 归档 / 定稿标记一并清空，不留「待重建」中间态）
+  // + 评审范围待确认事项全部清空，并把需求状态回到「未开始 / 待运行」
   // （reset_requirement_outputs 会删除全部阶段状态记录，前端 refreshMeta 重算摘要即生效）。
   const handleResetClick = (id: string) => {
     setResetTargetId(id);
@@ -169,7 +170,7 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
     if (!window.confirm(
       "重置需求会丢弃其全部产出：\n" +
       "· 全部六个阶段的产出文档（含各自的待确认事项与已确认事项）\n" +
-      "· 跨系统交互契约台账（已确认条目也会清空，旧条目归档留存）\n" +
+      "· 跨系统交互契约台账（条目 / 候选 / 旧归档一并删除，不保留待重建状态）\n" +
       "· 评审范围待确认事项\n" +
       "· 需求状态将回到「未开始 / 待运行」\n\n" +
       "代码库绑定 / 阶段提示词配置 / 需求原文 会保留。\n此操作不可撤销，是否继续？"
@@ -186,7 +187,11 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
       await refreshMeta();
       push(
         `已重置需求：${r.stages_cleared ?? 0} 份阶段文档` +
-        (r.ledger ? `、台账 ${r.ledger.entries_before ?? 0} 条（已归档 ${r.ledger.archived_len ?? 0} 字符）` : "") +
+        (r.ledger
+          ? `、台账 ${r.ledger.entries_before ?? 0} 条契约`
+            + (r.ledger.candidates_before ? ` / ${r.ledger.candidates_before} 条候选` : "")
+            + " 已删除"
+          : "") +
         (r.review_scope_cleared ? `、${r.review_scope_cleared} 份评审范围` : "") +
         " 已清空，状态回到「未开始 / 待运行」，可重新跑各阶段。", "ok");
       setReqMgmtOpen(false);

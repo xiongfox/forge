@@ -171,7 +171,7 @@ export function CreateRequirementDialog({
             placeholder={mode === "upload"
               ? "上传文档后，这里会显示转换出的 Markdown，可直接修改再创建…"
               : "原始需求记录 / PRD 内容…\n\n支持 Markdown。内容较大也没关系，可在右侧「需求原文」面板分段阅读。"}
-            className="min-h-[280px] font-mono text-[12.5px] leading-6"
+            className="min-h-[280px] font-mono text-[13px] leading-6"
           />
         </div>
 

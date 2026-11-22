@@ -33,7 +33,8 @@ import yaml
 
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Request, Response, Header
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .llm_client import LLMClient
@@ -46,7 +47,7 @@ from .stage_config import (
     ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
-from .stage_ledger import ledger_auto_ingest_allowed
+from .ledger import ledger_auto_ingest_allowed
 from . import auth as auth_mod
 
 # 拆分后的 API router（端点契约不变，仅做编配）
@@ -68,6 +69,9 @@ from .api.overrides import router as overrides_router
 from .api.users import router as users_router
 from .api.pipeline import router as pipeline_router
 from .api.stage_templates import router as stage_templates_router
+from .api.metrics import router as metrics_router
+from .api.roles import router as roles_router
+from .api.agent import router as agent_router
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -140,6 +144,13 @@ async def lifespan(app: FastAPI):
             logger.warning(f"清理悬空需求级记录失败（不影响启动）: {e}")
     except Exception as e:
         logger.warning(f"SurrealDB 初始化失败（运行时将走文件兜底）: {e}")
+    # 运行态收敛：进程重启后 asyncio 任务已随进程消失，把 stage_runs 里遗留的 running
+    # 标记为 interrupted，避免统计与运维视图永远显示「运行中」（无法续跑，只能重跑）。
+    # 必须在周期清理之前——prune 只处理内存会话，收敛要读库。
+    try:
+        await run_manager.reconcile_orphans()
+    except Exception as e:
+        logger.warning(f"收敛遗留运行记录失败（不影响启动）: {e}")
     # P1-3：启动即清理一次（当前进程内 RunSession 表为空，调用无害），并启动周期清理
     # 后台任务，防止终态会话事件缓冲随运行次数长期驻留内存导致 RSS 增长。
     try:
@@ -182,7 +193,7 @@ app.add_middleware(
 )
 
 
-# 全局保护：除登录、静态看板（/ 与 /board）、健康检查之外的所有 /api 请求
+# 全局保护：除登录、SPA 入口（/ 与 /board）、静态资源、健康检查之外的所有 /api 请求
 # 必须携带有效会话（Authorization: Bearer <token>），否则返回 401。
 # 解析出的用户挂在 request.state.user、令牌挂在 request.state.token，供后续接口做权限判断
 # （如用户管理需 admin、登出需作废当前令牌）。
@@ -201,9 +212,27 @@ _AUTH_WHITELIST_EXACT = ("/", "/board", "/health", "/api/health", "/api/auth/log
 
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
+    response = await _auth_guard(request, call_next)
+    # /api 响应一律 no-store。这些都是动态状态（台账条目 / 候选池 / 阶段进度 / 摘要），
+    # 而 uvicorn 默认不发任何缓存头 —— 浏览器对「无缓存头 + 200」的 GET 会走启发式缓存。
+    # 后果很隐蔽：写操作（重置需求 / 合并 / 重建 / 清空）已经落库，但紧接着的 GET 命中
+    # 旧响应，面板继续显示库里早已不存在的历史状态（实测出现过「已清空 · 待重建」幽灵态：
+    # 记录已删除、接口 clear，界面仍停在旧快照，看起来像没修好）。
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+async def _auth_guard(request: Request, call_next):
     path = request.url.path
     # 放行：登录、静态看板、健康检查、CORS 预检
     if request.method == "OPTIONS" or path in _AUTH_WHITELIST_EXACT:
+        return await call_next(request)
+
+    # 执行节点通道：节点令牌不是用户会话，这一层只「放行带令牌的请求」，
+    # 真实校验在 `api/agent.py:_require_node`（对库查哈希，吊销立即失效）。
+    # 刻意不让中间件自己解析令牌：同一件事只留一处判定，避免两套鉴权口径。
+    if path.startswith("/api/agent/node/") and request.headers.get("x-forge-node-token"):
         return await call_next(request)
 
     token = ""
@@ -245,19 +274,39 @@ async def auth_middleware(request: Request, call_next):
 # 同时在需求的 references 字段保存 id → 地址（path / url）的结构化映射，供 AI 阶段取用与管理。
 # 引用不再做服务端附件落地（无 file_id / 下载），仅以结构化 JSON 随需求一起持久化。
 
-# 前端静态目录：index / board 页面路由从 web/ 读取 board.html
-WEB_DIR = Path(__file__).parent.parent / "web"
+# 前端静态目录：唯一的客户端是 webui/（React SPA），由后端同源托管其构建产物。
+# 旧的 web/board.html 单文件原型已移除，不再提供第二个界面口径。
+SPA_DIR = Path(__file__).parent.parent / "webui" / "dist"
+
+
+def _spa_index() -> Response:
+    """返回 SPA 入口；未构建时给明确提示，而不是抛 FileNotFoundError 变成 500。"""
+    index = SPA_DIR / "index.html"
+    if index.is_file():
+        return FileResponse(index)
+    return HTMLResponse(
+        "<h1>forge 前端尚未构建</h1>"
+        "<p>请执行 <code>cd webui &amp;&amp; npm run build</code> 后刷新，"
+        "或开发态访问 <a href=\"http://127.0.0.1:5173\">http://127.0.0.1:5173</a>。</p>",
+        status_code=503,
+    )
 
 
 @app.get("/")
 async def index():
-    """根路径直接返回前端看板，前端端口 = 后端端口（默认 8011）。"""
-    return FileResponse(WEB_DIR / "board.html")
+    """根路径返回三栏看板 SPA；前端端口 = 后端端口（默认 8011）。"""
+    return _spa_index()
 
 
 @app.get("/board")
 async def board_page():
-    return FileResponse(WEB_DIR / "board.html")
+    """/board 保留为兼容别名（旧链接仍可用），内容与根路径一致。"""
+    return _spa_index()
+
+
+# Vite 产物带内容哈希文件名，按 /assets/* 直接取；check_dir=False 让「未构建时启动」
+# 不会在导入期炸掉，构建完成后无需重启即可生效。
+app.mount("/assets", StaticFiles(directory=SPA_DIR / "assets", check_dir=False), name="assets")
 
 
 # 存活探针：`_AUTH_WHITELIST_EXACT` 一直放行 /health 与 /api/health，但此前并没有对应
@@ -285,6 +334,9 @@ app.include_router(overrides_router)
 app.include_router(users_router)
 app.include_router(pipeline_router)
 app.include_router(stage_templates_router)
+app.include_router(metrics_router)
+app.include_router(roles_router)
+app.include_router(agent_router)
 
 
 if __name__ == "__main__":

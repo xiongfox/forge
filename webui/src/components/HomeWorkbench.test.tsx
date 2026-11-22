@@ -19,7 +19,7 @@ function renderWb(props: Partial<Parameters<typeof HomeWorkbench>[0]> = {}) {
   const onNew = vi.fn();
   const onBrowse = vi.fn();
   const onContinue = vi.fn();
-  render(
+  const { container } = render(
     <HomeWorkbench
       summaries={[]}
       pipeline={pipeline}
@@ -31,7 +31,7 @@ function renderWb(props: Partial<Parameters<typeof HomeWorkbench>[0]> = {}) {
       {...props}
     />,
   );
-  return { onSelect, onNew, onBrowse, onContinue };
+  return { onSelect, onNew, onBrowse, onContinue, container };
 }
 
 describe("HomeWorkbench · 首页工作台", () => {
@@ -97,5 +97,49 @@ describe("HomeWorkbench · 首页工作台", () => {
   it("非管理员不显示模板管理入口", () => {
     renderWb();
     expect(screen.queryByRole("button", { name: /管理默认模板/ })).toBeNull();
+  });
+});
+
+describe("HomeWorkbench · 口径可信度", () => {
+  it("分母为 0 的需求不画进度条、不写 0/0，改说尚未编排阶段", () => {
+    renderWb({ summaries: [req({ id: "r1", name: "零阶段需求", confirmed: 0, total: 0 })] });
+    expect(screen.getByText("尚未编排阶段")).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText("0/0")).toBeNull();
+  });
+
+  it("计数为 0 时不用警示色：0 是「没有」，不是「出问题」", () => {
+    renderWb({ summaries: [req({ id: "r1" })] });
+    const pending = screen.getByLabelText("待确认事项：0 项");
+    expect(pending.className).not.toContain("text-warn-text");
+    const stale = screen.getByLabelText("需重跑阶段：0 个");
+    expect(stale.className).not.toContain("text-bad-text");
+    expect(stale.className).toContain("text-foreground");
+  });
+
+  it("进行中口径与需求级判据源一致：需重跑 / 已驳回都算未收口", () => {
+    renderWb({
+      summaries: [
+        req({ id: "r1", confirmed: 2, in_progress: true }),
+        req({ id: "r2", stale_count: 1 }),
+        req({ id: "r3", last_status: "rejected" }),
+      ],
+    });
+    expect(screen.getByLabelText("进行中：3 个")).toBeInTheDocument();
+  });
+
+  it("待我处理为空时用确认色图标而非警告三角，且两栏不再强行等高", () => {
+    const { container } = renderWb({ summaries: [req({ id: "r1", confirmed: 2, total: 6 })] });
+    expect(container.querySelector(".text-ok-line")).toBeInTheDocument();
+    // 两栏等高会逼空态的「待我处理」撑出大片空白：卡片自身不再挂 h-full
+    const blockedCard = container.querySelector('[aria-labelledby="wb-blocked-title"]')!;
+    expect(blockedCard.className).not.toContain("h-full");
+  });
+
+  it("默认阶段管道用实线卡片：虚线在本站是空态专用语言", () => {
+    const { container } = renderWb();
+    const section = container.querySelector('[aria-labelledby="wb-pipeline-title"]')!;
+    expect(section.className).toContain("border-border");
+    expect(section.className).not.toContain("border-dashed");
   });
 });

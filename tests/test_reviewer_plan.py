@@ -29,7 +29,12 @@ BASE_STAGE = {
     "acceptance": ["有可行性结论"],
 }
 
-PASS_JSON = '{"overall":"pass","summary":"满足","items":[],"suggestions":[]}'
+# 注意：`items` 不能为空。零条目的「pass」在系统里等于「没判过任何验收标准」
+# （`reflection_has_judgment`），执行器通道会因此被判零判定并降级重判——
+# 那是刻意的行为，不是本用例要测的路由问题，故样本必须带一条真实判定。
+PASS_JSON = ('{"overall":"pass","summary":"满足","items":'
+             '[{"criterion":"有可行性结论","met":true,"comment":"见「结论」节"}],'
+             '"suggestions":[]}')
 
 
 class _FakeStreamLLM:

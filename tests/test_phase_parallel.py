@@ -319,7 +319,7 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     async def _ea(stage, rid):
         return []
 
-    async def _sk(stage, rid):
+    async def _sk(stage, rid, budget_chars=None):
         return ""
 
     async def _realized(rid, codebase_id=None):
@@ -344,6 +344,8 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     s._codebase_str = _cb
     # 注入预算由 StageContentMixin 提供；本 stub 不走真实编排器，返回 None（不限制）即可
     s._repo_budget = lambda provider=None, cli=False: None
+    # 技能预算同源（StageContentMixin._skills_budget）：None = 不限制，避免本用例受窗口影响
+    s._skills_budget = lambda prompt_text, provider=None, cli=False: None
     s._confirmed_inputs = _ci
     s._effective_acceptance = _ea
     s._stage_skills_context = _sk

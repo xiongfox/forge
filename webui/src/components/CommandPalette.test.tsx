@@ -37,7 +37,7 @@ describe("CommandPalette", () => {
     expect(screen.getByText(/没有匹配的/)).toBeInTheDocument();
   });
 
-  it("↓ 移动选中项，Enter 执行并关闭", () => {
+  it("空输入无预选，Enter 不误触发操作项；↓ 后才执行", () => {
     const runA = vi.fn();
     const runB = vi.fn();
     const onClose = vi.fn();
@@ -49,13 +49,51 @@ describe("CommandPalette", () => {
       />,
     );
     const input = screen.getByLabelText("搜索需求或执行命令");
-    // 默认选中第一条，Enter 直接执行
+    // 空输入时直接回车：既不执行也不关闭，杜绝误建需求
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runA).not.toHaveBeenCalled();
+    expect(runB).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    // ↓ 选中第一项后 Enter 执行并关闭
+    fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(runA).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
     // ↑ 从第一条环绕到最后一条，执行的是 runB
     fireEvent.keyDown(input, { key: "ArrowUp" });
     fireEvent.keyDown(input, { key: "Enter" });
+    expect(runB).toHaveBeenCalledTimes(1);
+  });
+
+  it("输入关键词后自动选中首项，Enter 直接执行匹配命令", () => {
+    const run = vi.fn();
+    render(
+      <CommandPalette
+        open
+        onClose={() => {}}
+        commands={[cmd("a", "新建需求", "操作"), cmd("b", "登录鉴权改造", "需求", run)]}
+      />,
+    );
+    const input = screen.getByLabelText("搜索需求或执行命令");
+    fireEvent.change(input, { target: { value: "鉴权" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("↑ 从无预选态直接跳到最后一项", () => {
+    const runA = vi.fn();
+    const runB = vi.fn();
+    render(
+      <CommandPalette
+        open
+        onClose={() => {}}
+        commands={[cmd("a", "新建需求", "操作", runA), cmd("b", "进入专注模式", "操作", runB)]}
+      />,
+    );
+    const input = screen.getByLabelText("搜索需求或执行命令");
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runA).not.toHaveBeenCalled();
     expect(runB).toHaveBeenCalledTimes(1);
   });
 
@@ -79,6 +117,7 @@ describe("CommandPalette", () => {
     // 与面板头部融为一体的裸输入框：显式退出全局 outline 兜底，否则会套出悬空直角蓝框
     expect(screen.getByLabelText("搜索需求或执行命令").className)
       .toContain("focus-visible:outline-none");
+    fireEvent.keyDown(screen.getByLabelText("搜索需求或执行命令"), { key: "ArrowDown" });
     const selected = screen.getAllByRole("option")
       .find((el) => el.getAttribute("aria-selected") === "true");
     expect(selected?.className).toContain("bg-info-soft");
@@ -95,6 +134,11 @@ describe("CommandPalette", () => {
         commands={[cmd("a", "新建需求", "操作"), cmd("b", "提示词维护", "操作")]}
       />,
     );
+    // 打开时无预选（避免回车误建单）
+    expect(screen.getAllByRole("option").filter((el) => el.getAttribute("aria-selected") === "true"))
+      .toHaveLength(0);
+    // ↓ 之后恰好一行选中，且是第一项
+    fireEvent.keyDown(screen.getByLabelText("搜索需求或执行命令"), { key: "ArrowDown" });
     const selected = screen.getAllByRole("option").filter((el) => el.getAttribute("aria-selected") === "true");
     expect(selected).toHaveLength(1);
     expect(selected[0]).toHaveTextContent("新建需求");

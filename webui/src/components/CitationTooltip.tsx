@@ -191,7 +191,7 @@ export function CitationTooltip({
             </Button>
           </div>
           {kind === "file" && (
-            <p className="mb-2 -mt-1 text-[10px] text-muted-foreground/80">
+            <p className="mb-2 -mt-1 text-[11px] text-muted-foreground/80">
               浏览器安全限制无法读取完整本地路径；已填入文件名，请按需补全为完整路径（如 /Users/用户名/文档/x.md 或 ./docs/x.md）。
             </p>
           )}

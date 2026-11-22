@@ -106,9 +106,13 @@ def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
 
     - `anthropic`（claude）：注入 ANTHROPIC_* 使 CLI 经 LiteLLM 代理路由，做到
       「所有 LLM 调用统一走 LiteLLM」。
-    - `native`（workbuddy / qoder / trae / dsh）：**不注入**任何代理变量。这些 CLI
-      自带账号体系与模型配置，凭空覆盖它们的后端地址只会把「已登录」变成鉴权失败；
-      模型选择通过 --model（模型 ID）表达。
+    - `native` + 走网关（codebuddy / trae / dsh **默认**）：注入该 CLI 自己的端点变量
+      （`gateway_env`，如 codebuddy 的 CODEBUDDY_BASE_URL / API_KEY / MODEL），指向 LiteLLM。
+      这是「执行器兼容 forge LLM 配置」的落点：模型名、供应商目录、上下文预算全部
+      回到 providers.yaml 那一套，且不碰用户全局配置（进程级隔离）。走网关是默认值，
+      不必逐台机器声明；各 CLI 的注入通道见 gateway_inject。
+    - `native` + 显式 `use_gateway: false`（逃生口，仅当 CLI 已登录且要用自己账号）：
+      **不注入**任何代理变量；模型选择通过 --model（模型 ID）表达。
 
     ⚠️ 模型名双轨制（关键，Claude Code 2.x 客户端校验）：
     - ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL 必须是对 CLI 合法的「档位名」
@@ -119,9 +123,42 @@ def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
     """
     env: Dict[str, str] = {k: os.environ[k] for k in CLI_ALLOWED_ENV if k in os.environ}
     # 局部导入：本模块被 cli_executors 间接复用时不产生导入环
-    from ..cli_executors import get_executor
+    from ..cli_executors import get_executor, uses_gateway
     ex = get_executor(cli)
-    if ex.env_kind != "anthropic" or not base:
+    if not base:
+        return env
+    if ex.env_kind == "anthropic":
+        pass                      # claude：走下面的 ANTHROPIC_* 注入
+    elif uses_gateway(ex):
+        # 「有能力 + 已开启网关」的 CLI：按 gateway_inject 分派，但进程级隔离原则相同——
+        # 不碰用户全局配置（~/.codebuddy/models.json、traecli.toml、~/.dsh/settings），
+        # 全部通过子进程环境变量 / 命令行参数临时注入。
+        #
+        #   env（codebuddy）：base_url / api_key / model / small 全走各自的环境变量，
+        #     由 CLI 自己拼 /v1/messages 或 /v1/chat/completions。
+        #   config-args（trae）/ profile-patch（dsh）：base_url 与 model 在**构建命令**时
+        #     注入（-c 参数 / 临时 patch 文件，见 cli_executors.build_argv）；这里只负责
+        #     把 LiteLLM 的 key 塞进子进程环境，让 argv / patch 用 env_key / apiKeyEnv 引用，
+        #     避免把密钥写进命令行（ps 可见）或 patch 文件（落盘）。
+        gw = ex.gateway_env
+        if ex.gateway_inject in ("config-args", "profile-patch"):
+            if gw.get("api_key"):
+                env[gw["api_key"]] = api_key
+            return env
+        base_var = gw.get("base_url")
+        if not base_var:
+            return env
+        # 与 ANTHROPIC_BASE_URL 同口径：给根地址，不要在这里做猜测性 /v1 改写。
+        env[base_var] = base
+        if gw.get("api_key"):
+            # LiteLLM 开放模式下这个 key 仅作占位；有 master_key 时它就是真凭据
+            env[gw["api_key"]] = api_key
+        if gw.get("model") and model:
+            env[gw["model"]] = model
+        if gw.get("small_model") and small:
+            env[gw["small_model"]] = small
+        return env
+    else:
         return env
     # Claude Code 会在 ANTHROPIC_BASE_URL 之后拼接 /v1/messages；
     # 因此 base_url 末尾【不要】带 /v1（否则变成 /v1/v1/messages 双拼 404）。
@@ -188,7 +225,19 @@ def _parse_claude_result(p: dict, doc_mode: bool) -> List[Any]:
     """
     events: List[Any] = []
     rt = p.get("result", "")
-    if rt:
+    # P0-1 / M1-1：Claude Code 的 result 事件带 is_error / subtype，此前完全没读——
+    # 「exit 0 但 is_error=true」（如 subtype=error_max_turns）会被当成正常产出，正文甚至是
+    # 中间轮叙述，阶段显示「完成」。这里把 is_error 显式转成 error 事件，让 orchestrator
+    # 的 run_error 能被设置；错误文本不进草稿正文（它不是产出），但仍透传前端让用户看到原因。
+    if p.get("is_error") is True:
+        subtype = p.get("subtype") or "unknown"
+        reason = f"执行器报告失败（subtype={subtype}）：{(rt or '')[:300]}"
+        # fatal=True 让 orchestrator 的 _track_error 判为致命；reason 用结构化值
+        # （subtype 归一到 10 值之一，error_max_turns 等归 upstream_error），展示文案放 error/text。
+        fatal_reason = "nonzero_exit" if "exceed" in subtype or "max_turns" in subtype else "upstream_error"
+        events.append({"type": "error", "fatal": True, "reason": fatal_reason,
+                       "error": reason, "text": reason, "subtype": subtype})
+    elif rt:
         if doc_mode:
             # 文档类：正文只取最终 result 纯文本（不带「执行完成」前缀，避免污染文档）
             events.append(rt)

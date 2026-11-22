@@ -31,9 +31,15 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import (
+from ..ledger import (
+    PHASE_PROVISIONAL,
+    _ADMISSION_LABEL,
+    binding_display_name,
     ledger_auto_ingest_allowed, ledger_pending_cards, ledger_confirmed_cards,
+    decorate_entry, suspect_duplicates, system_pair_coverage, summarize_verdicts,
 )
+from ..repo_state import unreliable_bindings
+from ..ledger.chain import summarize_chains
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
@@ -41,6 +47,23 @@ from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["ledger"])
+
+@router.get("/api/requirements/{requirement_id}/interaction-ledger/regression")
+async def get_contract_regression(requirement_id: str,
+                                  codebase_id: Optional[str] = Query(None),
+                                  request: Request = None):
+    """构建后契约回归核验报告（只算不落库）。
+
+    与 `/interaction-ledger` 的区别：那边回答「条目现在是什么结论」，这里回答
+    「确认过的承诺有没有被后来的实现弄丢」——比的是**确认时快照**与**当前代码事实**。
+
+    纯读接口，不发起核验、不改状态：每次打开都用当前代码重算，所以「重新 clone / 切回
+    绑定分支」之后刷新即可看到结论变化。构建确认时若存在承诺失效，会以
+    `blocked_by=contract_regression` 的 409 拦住（见 api/confirm.py）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    return await orchestrator.check_contract_regression(requirement_id, codebase_id)
+
 
 @router.get("/api/requirements/{requirement_id}/interaction-ledger")
 async def get_interaction_ledger(requirement_id: str,
@@ -65,35 +88,66 @@ async def get_interaction_ledger(requirement_id: str,
             logger.warning(f"交互契约台账懒入账失败: {e}")
     st = await orchestrator.get_ledger_state(requirement_id) or {}
     entries = orchestrator.entries_with_status(st)
+    # 绑定信息只查一次：既用于悬空判定 / 系统名，也用于给存量条目补算「按系统证据归属」
+    bindings: List[Dict[str, Any]] = []
+    try:
+        bindings = await orchestrator.ledger_bindings(requirement_id)
+    except Exception:
+        bindings = []
     # 当前绑定代码库 id 集合（前端据此判断哪些条目「对端未绑定」= 悬空，给出提醒）
-    bound_system_ids: List[str] = []
-    try:
-        bound_system_ids = [b.get("id") for b in await orchestrator.ledger_bindings(requirement_id)
-                            if b.get("id")]
-    except Exception:
-        pass
+    bound_system_ids: List[str] = [b.get("id") for b in bindings if b.get("id")]
     # 条目归属系统名（前端展示用；entries 里已有 name，这里补一份 id→name 便于筛选）
-    systems: List[Dict[str, str]] = []
-    try:
-        for b in await orchestrator.ledger_bindings(requirement_id):
-            if any((b.get("id") or "") in (e.get("systems") or []) for e in entries):
-                systems.append({"id": b.get("id") or "", "name": b.get("name") or "未命名"})
-    except Exception:
-        pass
+    systems: List[Dict[str, str]] = [
+        {"id": b.get("id") or "", "name": binding_display_name(b) or "未命名"}
+        for b in bindings
+        if any((b.get("id") or "") in (e.get("systems") or []) for e in entries)
+    ]
     content = st.get("draft_content") or st.get("confirmed_content") or ""
-    unclosed = [e for e in entries if (e.get("status") or "draft") != "confirmed"]
+    bound = {i for i in bound_system_ids if i}
+    # 定稿阶段（provisional / frozen）由后端算一次，条目徽标 / 覆盖条 / 门禁共用同一口径：
+    # 未定稿时置信度一律回落单侧（对端还没调研过，谈不上「双方共识」）。
+    phase = await orchestrator.ledger_phase(requirement_id, bindings=bindings)
+    provisional = phase.get("phase") == PHASE_PROVISIONAL
+    # 派生字段一律由后端算（needs_action / blocking / confidence / missing / dangling）：
+    # 前端本地推导会与门禁口径漂移（历史 bug：前端不认「未验证」，后端拦、前端放）。
+    # 传 bindings 是为了给旧口径入库、没有 evidence_sides 的条目补算双侧佐证——
+    # 否则已确认条目会被一律标成「单侧待确认」，徽标与正文事实相反。
+    entries = [decorate_entry(e, bound, bindings, provisional=provisional) for e in entries]
+    # 候选池：还不能算契约的线索（只有一侧命中 / 有库未 clone / 两侧都查不到）。
+    # 与 entries 完全分开——不投影、不拦门禁、不能被确认；人工可「转正」或「忽略」。
+    candidates = [dict(c) for c in (st.get("candidates") or [])]
+    for c in candidates:
+        c["admission_label"] = _ADMISSION_LABEL.get(c.get("admission") or "", "候选")
+    # 计数只算**需求范围内**的条目：与需求无关的交互（如本条需求里的「离线 POS 订单同步」）
+    # 不是「待确认」，把它们计进分母会让用户以为台账还差很多活。条目本身照常下发。
+    in_scope = [e for e in entries if (e.get("scope") or "") != "out"]
+    unclosed = [e for e in in_scope if e.get("blocking")]
     confirmed_entries = [e for e in entries if (e.get("status") or "") == "confirmed"]
+    counts = summarize_verdicts(in_scope)
+    # 「跨系统契约」入口胶囊的可见性判据（与门禁 / 投影同源，只读生效 ledger_mode）：
+    # 全部生效阶段都 off（或全局关闭）时为 0 → 前端隐藏入口。用户 2026-11-17 选定口径。
+    active_stages = await orchestrator.ledger_active_stage_count(requirement_id)
     return {
         "enabled": enabled,
+        "active_stages": active_stages,
         "stage": LEDGER_STAGE_ID,
         "virtual": True,
         "status": st.get("status") or "pending",
         "revision": st.get("revision") or 0,
         "content": content,
         "entries": entries,
+        # 三态计数（已确认 / 待确认 / 有问题）：概览条与门禁用同一口径，
+        # 不再让前端自己数 status 与 confidence（两套口径必然漂移）
+        "counts": counts,
+        "candidates": candidates,
+        "candidate_count": len(candidates),
         "systems": systems,
         "total": len(entries),
         "unclosed": len(unclosed),
+        # 多库专用：系统对覆盖（零契约的有向对也列出来，只提示不拦门禁）
+        "coverage": system_pair_coverage(entries, bindings),
+        # 疑似重复：同一交互被两侧用不同叫法记成两条——提示人工「合并接口」
+        "suspects": suspect_duplicates(entries),
         # 卡片数据直接以结构化条目为事实源（一条条目一张卡），不再反解 markdown，
         # 避免一条实体条目被拆成多张已确认卡片。
         "pending_items": ledger_pending_cards(entries),
@@ -105,13 +159,31 @@ async def get_interaction_ledger(requirement_id: str,
         # 清空状态：前端据此显示「已清空，待重建」而不是「暂无条目（等 research）」
         "cleared_at": st.get("cleared_at"),
         "cleared_by": st.get("cleared_by"),
+        # 定稿阶段：provisional（还有系统没调研完）→ 条目只有单侧依据，禁止自动闭环；
+        # frozen（全部系统调研完）→ 可做终局判定 / 人工确认。
+        "phase": phase.get("phase") or "frozen",
+        "phase_reason": phase.get("reason") or "",
+        "pending_systems": phase.get("pending_systems") or [],
+        "bound_systems": phase.get("bound_systems") or 0,
+        "source_stage": phase.get("source_stage") or "",
+        "frozen_at": st.get("frozen_at"),
         "archived_len": len(st.get("archived_content") or ""),
         "removed_count": len(st.get("removed_history") or []),
         "bound_system_ids": bound_system_ids,
+        # 代码核验的可信前提：有条绑定的本地检出与绑定分支不一致（或分支不存在 / HEAD 游离）时，
+        # 「接口核到没核到」都只算参考。前端据此在面板顶部挂一条横幅，而不是让结论自己撒谎。
+        "binding_health": unreliable_bindings(bindings),
+        # 相关性：判据 = 需求链路（research 声明的业务流拓扑），标题特征词只是无链路时的兜底。
+        # `chains` 下发给前端做「链路分组 + 每条契约落在第几跳」；out 不是删除，可人工纳入。
+        "scope": {
+            "terms": st.get("scope_terms") or {},
+            "chains": summarize_chains(st.get("chains") or []),
+            "out": len([e for e in entries if (e.get("scope") or "") == "out"]),
+            "in": len(in_scope),
+            "locked": len([e for e in entries if e.get("scope_locked")]),
+        },
         "ingest": summary,
     }
-
-
 
 
 @router.post("/api/requirements/{requirement_id}/interaction-ledger/ingest")
@@ -133,6 +205,29 @@ async def ingest_interaction_ledger(requirement_id: str,
 
 
 # ============ 台账条目级确认 / 争议裁决 ============
+
+
+@router.post("/api/requirements/{requirement_id}/interaction-ledger/rejudge")
+async def rejudge_interaction_ledger_api(requirement_id: str,
+                                         dry_run: bool = Query(True),
+                                         propagate: bool = Query(True),
+                                         request: Request = None):
+    """按「双方系统代码佐证」口径重判全部条目状态（存量校准）。
+
+    用于规则变更后的历史数据：旧口径「方向 + 有代码依据」只检查产出方一侧，
+    于是出现「状态已确认、正文却写着对端未验证」的条目（C-3/C-4/C-5）。
+    默认 `dry_run=true` 只回报影响面；确认后再以 `dry_run=false` 落库。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(status_code=400,
+                            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    try:
+        summary = await orchestrator.rejudge_interaction_ledger(
+            requirement_id, dry_run=dry_run, propagate=propagate)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"状态重判失败：{e}")
+    return {"success": True, **summary}
 
 
 @router.post("/api/requirements/{requirement_id}/interaction-ledger/rebuild")
@@ -201,7 +296,7 @@ class RequirementResetOutputsReq(BaseModel):
     # 破坏性操作护栏：前端二次确认后必须显式带 confirm=true，避免误调 / 误重放把全部产出清掉
     confirm: bool = False
     operator: Optional[str] = None           # 操作者（默认 human）
-    clear_ledger: bool = True                # 是否一并清空跨系统交互契约台账（默认清空）
+    clear_ledger: bool = True                # 是否一并删除跨系统交互契约台账记录（默认删除）
 
 
 
@@ -212,7 +307,8 @@ async def reset_requirement_outputs_api(requirement_id: str,
                                        request: Request = None):
     """一键清空需求全部产出，回到「待运行」干净态（系统打磨阶段推倒重来用）。
 
-    清空范围：六阶段产出文档（含各自待确认 / 已确认事项）+ 跨系统交互契约台账（已确认亦清空、旧条目归档）
+    清空范围：六阶段产出文档（含各自待确认 / 已确认事项）+ 跨系统交互契约台账
+    （记录整条删除：条目 / 候选 / 墓碑 / 归档 / 定稿标记一并清空，不留「已清空 · 待重建」中间态）
     + 评审范围待确认事项；代码库绑定 / 阶段提示词覆盖 / 需求原文 保留。
 
     破坏性操作，必须二次确认（confirm=true）。
@@ -260,6 +356,35 @@ async def delete_ledger_entry(requirement_id: str, entry_id: str,
             "status": st.get("status") or "pending"}
 
 
+
+
+class LedgerEntryScopeReq(BaseModel):
+    scope: str   # in = 纳入本需求范围 / out = 与本次需求无关 / auto = 交回链路判定
+
+
+@router.post("/api/requirements/{requirement_id}/interaction-ledger/entries/{entry_id}/scope")
+async def set_ledger_entry_scope(requirement_id: str, entry_id: str,
+                                body: LedgerEntryScopeReq, request: Request = None):
+    """人工改判一条契约是否属于本需求范围（`in` / `out` / `auto`）。
+
+    相关性由**需求链路**判定（research 声明的 `flow X = A → B → C`，见 `ledger/chain.py`），
+    它只是提示：链路没声明到、或同一条边上还有别的业务动作时，人必须能改。改判打
+    `scope_locked`，之后重新归并不覆盖；`auto` 撤掉人工结论交回链路判定。`out` 的条目不投影、
+    不拦门禁、不计入概览；不是删除——随时可以再 `in`。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    try:
+        res = await orchestrator.set_entry_scope(requirement_id, entry_id, body.scope)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.warning(f"设置台账条目范围失败: {e}")
+        raise HTTPException(status_code=500, detail=f"设置范围失败：{e}")
+    return {"success": True, **res}
 
 
 class LedgerEntryConfirmReq(BaseModel):
@@ -370,6 +495,50 @@ async def merge_interaction_entries(requirement_id: str, body: LedgerEntryMergeR
     st = await orchestrator.get_ledger_state(requirement_id) or {}
     return {"success": True, **{k: v for k, v in res.items() if k != "content"},
             "status": st.get("status") or "pending"}
+
+
+class LedgerCandidateActionReq(BaseModel):
+    codebase_id: Optional[str] = None   # 发起系统（仅用于留痕 / 传导排除）
+
+
+@router.post("/api/requirements/{requirement_id}/interaction/candidates/{candidate_id}/promote")
+async def promote_interaction_candidate(requirement_id: str, candidate_id: str,
+                                        body: Optional[LedgerCandidateActionReq] = None,
+                                        request: Request = None):
+    """候选 → 正式契约（人工转正）。
+
+    候选池放的是「证据不足以称为契约」的线索（只有一侧命中 / 有库未 clone / 两侧都查不到）。
+    代码补齐后下次入账会自动转正；这里给人工一条显式通道——人看过对端文档、确认过接口约定，
+    可以直接背书。转正后仍不自动闭环，要走正常确认。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="未启用跨系统交互契约台账（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    try:
+        res = await orchestrator.promote_interaction_candidate(requirement_id, candidate_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"候选转正失败：{e}")
+    return {"success": True, **res}
+
+
+@router.delete("/api/requirements/{requirement_id}/interaction/candidates/{candidate_id}")
+async def dismiss_interaction_candidate(requirement_id: str, candidate_id: str,
+                                        request: Request = None):
+    """忽略一条候选（它本就不是契约，重跑 research 再出现是合理的，不写墓碑）。"""
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(status_code=400, detail="未启用跨系统交互契约台账")
+    try:
+        res = await orchestrator.dismiss_interaction_candidate(requirement_id, candidate_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"忽略候选失败：{e}")
+    return {"success": True, **res}
 
 
 # ============ 读取阶段产出 ============

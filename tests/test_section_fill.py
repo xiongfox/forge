@@ -72,11 +72,6 @@ def _setup_mocks(orch, filled_text):
     """绕过真实 LLM / 网关：注入「返回指定补写文本」的 _run_doc 与其它无副作用依赖。"""
     orch._probe_proxy = lambda: True  # 免探活网络
 
-    async def _realized_verdict(*a, **k):  # research 专用，免 DB/LLM
-        return None
-
-    orch._realized_verdict = _realized_verdict
-
     async def _no_reflection(*a, **k):  # 运行后反思，免 LLM
         if False:
             yield

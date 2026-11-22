@@ -34,10 +34,10 @@ export function ResetRequirementDialog({
           </div>
           <p className="mt-1.5 text-[12px] leading-relaxed text-rose-700/90">
             将清空该需求<strong>全部六个阶段</strong>的产出文档（含各自的待确认事项与已确认事项）、
-            <strong>跨系统交互契约台账</strong>（已确认条目也会清空，旧条目归档留存）、
+            <strong>跨系统交互契约台账</strong>（条目 / 候选 / 旧归档一并删除，不保留「待重建」状态）、
             以及<strong>评审范围待确认事项</strong>，并把<strong>需求状态</strong>一并回到「未开始 / 待运行」。
           </p>
-          <p className="mt-1.5 text-[11.5px] leading-relaxed text-rose-700/80">
+          <p className="mt-1.5 text-[12px] leading-relaxed text-rose-700/80">
             保留项：代码库绑定、阶段提示词配置、需求原文。
           </p>
           <Button

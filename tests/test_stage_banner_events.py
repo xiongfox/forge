@@ -38,11 +38,6 @@ def _setup_mocks(orch, doc=DOC):
 
     orch._reflect_on_acceptance = _no_reflection
 
-    async def _realized_verdict(*a, **k):
-        return None
-
-    orch._realized_verdict = _realized_verdict
-
     async def _fake_run_doc(stage, requirement_id, provider=None, model=None,
                             code_changes="", codebase_id=None, fix_feedback=""):
         yield {"type": "content", "text": doc}
@@ -104,3 +99,53 @@ def test_section_fill_refusal_narration_is_banner_event():
     assert any(isinstance(c, dict) and c.get("type") == "banner"
                and "缺章自愈已达上限" in c.get("text", "") for c in chunks)
     assert not any(isinstance(c, str) and "缺章自愈已达上限" in c for c in chunks)
+
+
+# ============ 4) 失败原因不得被收尾的通用提示盖掉 ============
+def test_failure_reason_not_masked_by_generic_banner():
+    """执行失败时必须留下**具体原因**，且它是最後一条 banner。
+
+    前端运行结束只保留最后一条 banner（BannerStrip collapsed），此前 finally 的 else
+    分支无条件追加「⚠️ 阶段未产生有效产出（或执行失败）」，把「预算超限 38,249 > 32,768
+    + 4 条处理建议」整段挤掉——用户只看到一句无从下手的通用文案（真实事故）。
+    """
+    orch = make_orchestrator()
+    _setup_mocks(orch)
+
+    async def _boom(*a, **k):
+        raise RuntimeError("执行器上下文预算超限：预算 ≈ 38,249 tokens 超过窗口 32,768")
+        yield  # pragma: no cover
+
+    orch._run_doc = _boom
+    chunks = asyncio.run(_collect(orch))
+
+    texts = [b.get("text", "") for b in _banners(chunks)]
+    assert any("预算 ≈ 38,249" in t for t in texts), "具体失败原因必须播报给前端"
+    assert not any("未产生有效产出" in t for t in texts), (
+        "已播报具体原因时不得再追加通用文案——它会把原因挤出收尾展示位")
+    # 收尾展示位（最后一条）必须是带原因的那条
+    assert "预算 ≈ 38,249" in texts[-1]
+
+
+# ============ 5) 无错误但产出为空 → 必须显式判零产出，不得无声通过 ============
+def test_generic_banner_kept_when_silently_empty():
+    """执行器没报错、却也没吐出任何正文（静默空跑）→ 必须报出来。
+
+    2026-11-20 调整：空跑以前只落到那条通用提示「阶段未产生有效产出」，用户看不出
+    原因（现场就表现为「有思考过程、没有任何产出」）。现在走 fatal 通道报
+    `zero_output`，banner 带具体成因，stage_runs 也能按 reason 归因。
+    """
+    orch = make_orchestrator()
+    _setup_mocks(orch)
+
+    async def _empty(*a, **k):
+        if False:
+            yield
+
+    orch._run_doc = _empty
+    chunks = asyncio.run(_collect(orch))
+
+    texts = [b.get("text", "") for b in _banners(chunks)]
+    assert any("未产生阶段产出" in t for t in texts)
+    failed = [c for c in chunks if c.get("type") == "run_failed"]
+    assert failed and failed[-1]["reason"] == "zero_output"

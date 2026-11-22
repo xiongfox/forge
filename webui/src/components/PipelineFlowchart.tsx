@@ -340,7 +340,7 @@ export function PipelineFlowchart({
       {err && (
         <div className="mt-1 rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-700">
           <p className="font-semibold">流程图渲染失败（源码已保留，可复制到 mermaid 在线编辑器排查）</p>
-          <pre className="mt-1 whitespace-pre-wrap font-mono text-[10.5px]">{chart}</pre>
+          <pre className="mt-1 whitespace-pre-wrap font-mono text-[11px]">{chart}</pre>
           <p className="mt-1 text-red-500">错误：{err}</p>
         </div>
       )}

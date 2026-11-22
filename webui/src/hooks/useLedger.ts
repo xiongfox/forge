@@ -85,8 +85,40 @@ export function useLedger(deps: LedgerDeps) {
     }
   };
 
-  // 台账「清空」：只清空、不自动重新入账（与「重建」的区别就在这里）。
-  // 用于弃用旧契约 / 想从零维护 / research 要从头再跑；清空后后端落 cleared_at
+  // 台账「校准」：按「双方系统代码佐证」口径重判存量条目状态。
+  // 规则变更（单侧证据不再算闭环）后，历史条目里会留下一批「状态=已确认、正文却写着对端
+  // 未验证」的机器自证条目。前端只在检测到这类条目（rejudge_needed）时给入口。
+  // 两步：先 dry_run 拿到影响面给人看（哪些会回落待确认、缺口是什么），确认后才落库。
+  const handleRejudgeLedger = async () => {
+    if (!selectedId) return;
+    setLedgerBusy(true);
+    try {
+      const dry = await api.rejudgeInteractionLedger(selectedId, true, true);
+      if (dry.to_draft === 0 && dry.to_confirmed === 0) {
+        push("校准完成：没有需要变更的条目", "ok");
+        return;
+      }
+      const lines = (dry.changed || []).slice(0, 8).map(
+        (c) => `· ${c.id} ${c.from} → ${c.to}：${(c.missing || []).join("、") || "—"}`);
+      const more = (dry.changed?.length ?? 0) > 8 ? `\n… 另有 ${(dry.changed?.length ?? 0) - 8} 条` : "";
+      const tail = dry.note ? `\n\n⚠ ${dry.note}` : "";
+      if (!window.confirm(
+        `按「双方系统代码佐证」口径校准台账：\n\n${lines.join("\n")}${more}\n\n` +
+        `合计：回落待确认 ${dry.to_draft} 条、转为已确认 ${dry.to_confirmed} 条。\n` +
+        `回落会让下游系统自 plan 起标记待重跑。是否落库？${tail}`
+      )) return;
+      const r = await api.rejudgeInteractionLedger(selectedId, false, true);
+      await refreshLedger(selectedId, currentCodebaseId);
+      await refreshStages(selectedId, currentCodebaseId);
+      push(`校准已落库：回落待确认 ${r.to_draft} 条、转为已确认 ${r.to_confirmed} 条`, "ok");
+    } catch (e) {
+      push("校准台账失败：" + (e as Error).message, "err");
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  // 台账「清空」：只清空、不自动重新入账（与「重建」的区别就在这里）。  // 用于弃用旧契约 / 想从零维护 / research 要从头再跑；清空后后端落 cleared_at
   // 阻止懒入账回填，并把各系统自 plan 起标 stale，门禁在重建前继续拦。
   const handleClearLedger = async () => {
     if (!selectedId) return;
@@ -216,7 +248,15 @@ export function useLedger(deps: LedgerDeps) {
   const handleMergeLedgerEntry = async (
     primaryId: string, duplicateId: string,
   ): Promise<boolean> => {
-    if (!selectedId) return false;
+    // 静默返回会让界面「点了没反应」——无法区分「没选中条目」与「合并成功但没刷新」。
+    if (!selectedId) {
+      push("合并契约条目失败：未选中需求（请先打开一个需求的跨系统交互契约台账）", "err");
+      return false;
+    }
+    if (primaryId === duplicateId) {
+      push("合并契约条目失败：主条目与被合并条目不能相同", "err");
+      return false;
+    }
     setLedgerBusy(true);
     try {
       const r = await api.mergeInteractionEntries(selectedId, primaryId, duplicateId, currentCodebaseId);
@@ -237,6 +277,77 @@ export function useLedger(deps: LedgerDeps) {
     }
   };
 
+  // 候选池：转正（人工背书进契约表）/ 忽略（本条不再提示）
+  const handlePromoteCandidate = async (candidateId: string): Promise<boolean> => {
+    if (!selectedId) {
+      push("候选转正失败：未选中需求", "err");
+      return false;
+    }
+    setLedgerBusy(true);
+    try {
+      const r = await api.promoteInteractionCandidate(selectedId, candidateId);
+      await refreshLedger(selectedId, currentCodebaseId);
+      await refreshStages(selectedId, currentCodebaseId);
+      push(`已把候选 ${r.promoted} 转正为契约（仍需确认才会放行下游）`, "ok");
+      return true;
+    } catch (e) {
+      push("候选转正失败：" + (e as Error).message, "err");
+      return false;
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  const handleDismissCandidate = async (candidateId: string): Promise<boolean> => {
+    if (!selectedId) {
+      push("忽略候选失败：未选中需求", "err");
+      return false;
+    }
+    setLedgerBusy(true);
+    try {
+      await api.dismissInteractionCandidate(selectedId, candidateId);
+      await refreshLedger(selectedId, currentCodebaseId);
+      push(`已忽略候选 ${candidateId}（重跑 research 若再出现会重新列出）`, "info");
+      return true;
+    } catch (e) {
+      push("忽略候选失败：" + (e as Error).message, "err");
+      return false;
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  // 人工改判「是否属于本需求范围」：相关性是提示不是判决，标题看不出时人要能改回来
+  const handleSetScope = async (entryId: string, scope: "in" | "out" | "auto"): Promise<boolean> => {
+    if (!selectedId) {
+      push("设置范围失败：未选中需求", "err");
+      return false;
+    }
+    setLedgerBusy(true);
+    try {
+      await api.setLedgerEntryScope(selectedId, entryId, scope);
+      await refreshLedger(selectedId, currentCodebaseId);
+      await refreshStages(selectedId, currentCodebaseId);
+      push(
+        scope === "in"
+          ? `已把 ${entryId} 纳入本次需求范围`
+          : scope === "out"
+            ? `已把 ${entryId} 标记为与本次需求无关`
+            : `已把 ${entryId} 交回链路判定`,
+        "ok",
+      );
+      return true;
+    } catch (e) {
+      push("设置范围失败：" + (e as Error).message, "err");
+      return false;
+    } finally {
+      setLedgerBusy(false);
+    }
+  };
+
+  // 构建依赖覆盖（pom / SDK）：面板展开时才调用。要走仓库，首次约数秒（后端按仓库缓存
+  // 10 分钟），所以不并进 refreshLedger——否则每次打开台账都等它。
+
   return {
     ledger, setLedger,
     ledgerOpen, setLedgerOpen,
@@ -245,11 +356,15 @@ export function useLedger(deps: LedgerDeps) {
     handleConfirmLedgerItem,
     handleReingestLedger,
     handleRebuildLedger,
+    handleRejudgeLedger,
     handleClearLedger,
     handleDeleteLedgerEntry,
     handleEditLedgerEntry,
     handleConfirmLedgerEntry,
     handleResolveLedgerEntry,
     handleMergeLedgerEntry,
+    handlePromoteCandidate,
+    handleDismissCandidate,
+    handleSetScope,
   };
 }

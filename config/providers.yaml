@@ -28,7 +28,11 @@
 #   - FORGE_LLM_PROVIDER  覆盖全局默认供应商（默认取下方 default_provider）
 # =============================================================================
 
-default_provider: ollama
+# 默认供应商 = 裸别名（chat 等）归属哪一家。
+# 2026-11-16 改回 vllm：11-13 的上游网关故障已恢复（实测 /health/readiness healthy、
+# chat 接收 135k tokens 正常），且本机 Ollama 已停服。若仍留 ollama，执行器路径发裸名
+# `chat` 会被路由到已停的 Ollama（连接失败 500），页面选 vllm+chat 也救不回来。
+default_provider: vllm
 
 providers:
 
@@ -46,12 +50,23 @@ providers:
     default_model: qwen3:14b
     # 逻辑模型名 → 真实本地模型（临时回落：上游 vLLM 网关 no_db_connection，
     # 统一落本地 Ollama qwen3:14b；上游恢复后删掉本段 model_aliases 即可）。
+    # 2026-11-18（P0-5⑤ / M0-2）：删除 qwen2.5-72b-instruct → qwen3:14b 假别名——
+    # 名不副实（名字是 72B，实际路由到 14B），且上游网关实测该模型返回 400 Invalid model name，
+    # 全仓无任何生效配置引用它（仅测试 fixture 与注释示例用到，不依赖本别名存在）。
+    # sonnet/opus/haiku 档位别名由 builder 生成，执行器路径依赖，不在此删除。
     model_aliases:
       chat: qwen3:14b
       chat-nothink: qwen3:14b
-      qwen2.5-72b-instruct: qwen3:14b
-    # 本地 14B 模型：冷加载 + 超长提示词预填充都慢，读超时放宽到 10 分钟
-    timeout: 600
+    # 本地 14B 模型：读超时放宽。**1800 是实测得出的下限**：验收反思一次调用 ≈
+    # 输入 8-10k tokens（prompt_eval 91 tok/s ≈ 100s）+ 思考型输出 2000+ tokens
+    # （生成 9.7 tok/s ≈ 200-400s），总耗时 300-620s，恰好卡在旧值 600s 的边缘
+    # ——17:41 成功过一次、之后连续 5 次 600s 超时。注意：代理超时放弃后 Ollama
+    # 仍会把该请求跑完，僵尸请求在 OLLAMA_NUM_PARALLEL=1 下串行堵死后续所有
+    # 请求（22:06 实测连 1k 字小请求都 300s 无响应）。因此这里同时配
+    # proxy_num_retries: 0 —— LiteLLM 默认重试 2 次，一次失败等于 3 个僵尸请求。
+    timeout: 1800
+    # 透传为 LiteLLM 路由的 num_retries（0 = 超时不重试，避免僵尸请求翻倍）
+    proxy_num_retries: 0
     # 生成上限。**与提示词预算直接抢窗口**：ollama 窗口 32768，输出预留每多 1000 tokens，
     # 提示词就少 1000（research 的固定注入实测已达 ≈18,000 tokens，见 forge/stage_repo.py）。
     # 默认 16384 会让 research 的「固定注入 + 代码库素材」必然溢出 → 自研路径被预检拦下。
@@ -71,52 +86,66 @@ providers:
     type: claude_cli
     proxy_url: http://127.0.0.1:4000        # LiteLLM 代理地址（默认端口 4000，不带 /v1）
     api_key: ${FORGE_LLM_KEY}   # 执行器（Claude Code）所需的 ANTHROPIC_API_KEY 占位；本地代理开放模式不校验此值，留空时回退 "local"
-    # 临时回落（2026-11-13）：上游网关 no_db_connection，执行器默认模型改落本地 Ollama qwen3:14b
-    # （已加入 models 以便生成器登记裸别名 qwen3:14b，否则执行器选 qwen3:14b 会报 Invalid model name）。
-    # 上游恢复后把 default_model/small_fast_model 改回 chat 并移除 models 里的 qwen3:14b 即可。
-    default_model: qwen3:14b                 # LiteLLM model_name 别名（→ 本地 Ollama qwen3:14b）
-    small_fast_model: qwen3:14b              # 子任务/快速分类模型（Claude Code 必填）
+    # 2026-11-16：11-13 的临时回落已撤销（上游 vllm 网关实测健康，chat 可接收 135k tokens）。
+    # 裸别名 chat / chat-nothink 由 default_provider=vllm 解析到 vllm 真实后端。
+    default_model: chat                      # LiteLLM model_name 别名（→ vllm/chat）
+    small_fast_model: chat-nothink           # 子任务/快速分类模型（Claude Code 必填，免思考更快）
     # 上下文预算（执行器路径准入校验，详见 forge/runners/common.py 的常量说明）：
-    #   context_limit    执行器实际落地模型的窗口。当前 default_model 回落本地 qwen3:14b
-    #                    （num_ctx=32768），故与 ollama 段保持一致；换云端大窗口模型时须同步调大。
-    #   max_output_tokens Claude Code 的 max_tokens。默认 32000 会把 32k 窗口挤到只剩几百
-    #                    token 给提示词，任务描述被整段截断——必须压到「窗口 - 固有开销 - 提示词」
-    #                    的合理区间。调大可换来更长产出，但会挤压提示词预算。
-    context_limit: 32768
-    max_output_tokens: 6000
+    #   context_limit    执行器实际落地模型的窗口。**必须跟随真实后端**：此处曾是 32768
+    #                    （本地 qwen3:14b 回落期的值），回落撤销后没跟着改，导致执行器路径
+    #                    按 32k 判、把本来装得下的请求（实测 42k 提示词）直接拦下。
+    #                    现与 vllm 段对齐（实测 ≥135k，取 262144）。
+    #   max_output_tokens Claude Code 的 max_tokens。窗口已够大，不必再压到 6000；
+    #                    但过大会显著拉长生成时间，取 16000（≈1.6 万字）平衡产出与耗时。
+    context_limit: 262144
+    max_output_tokens: 16000
+    # 只登记真实存在的模型。此前把 qwen3:14b / qwen2.5:7b / llama3.1 / deepseek-r1:7b /
+    # qwen2.5-72b-instruct 也列在这里——它们都会被解析到已停的 Ollama（或网关不存在的模型，
+    # 实测 qwen2.5-72b-instruct 返回 400 Invalid model name），选了就是 500/400。
     models:
       - chat
       - chat-nothink
-      - qwen3:14b
-      - qwen2.5:7b
-      - qwen2.5:14b
-      - llama3.1
-      - deepseek-r1:7b
-      - qwen2.5-72b-instruct
 
   # ---------------------------------------------------- DeepSeek（云端）
   deepseek:
     label: "DeepSeek"
     category: cloud
     type: openai
-    provider_url: "xxxxx"
-    api_key: "xxxx"
-    default_model: "test"
+    # 未注入密钥时 api_key 解析为空 → litellm_config_builder 按 F6 跳过该云厂商路由，
+    # 不登记「永不生效的占位路由」（旧版这里写 xxxxx/xxxx 假值，会被当成可用供应商）。
+    # provider_url 带默认值：只注入 DEEPSEEK_API_KEY 也能落到官方端点，避免空 api_base
+    # 被 LiteLLM 兜到 api.openai.com（那是另一个供应商，报错信息会误导排查）。
+    provider_url: ${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+    api_key: ${DEEPSEEK_API_KEY}
+    default_model: "deepseek-chat"
     models:
-      - "test"
+      - "deepseek-chat"
 
   # ---------------------------------------------------- vllm（局域网）
   vllm:
     label: "vllm"
     category: lan
     type: openai
-    provider_url: "http://your-vllm-host:4000/v1"
-    api_key: "${VLLM_API_KEY}"   # 本地 vLLM 免鉴权可留空；需鉴权时在 .env 注入
+    provider_url: "${FORGE_LAN_GATEWAY_URL:-http://127.0.0.1:4000/v1}"
+    # 地址与密钥只经环境变量注入（.env / 部署侧 secret），**不写字面量**——
+    # 本文件会随开源基线同步，故真实内网地址与密钥一律走插值（见 .env.example）。
+    # 密钥解析为空表示部署环境未注入 VLLM_API_KEY：llm_client 启动时会告警，
+    # UI 供应商页 has_api_key=false，请求会因上游 401 失败而非静默降级。
+    api_key: "${VLLM_API_KEY:-}"
     default_model: "chat"
     models:
       - "chat"
       - "chat-nothink"
-      - "qwen2.5-72b-instruct"
+    # ── 上下文预算（2026-11-16 实测校准）─────────────────────────────────────
+    # 该网关上 chat 的真实窗口此前一直是「未配置」状态（预检不启用、无保护）。实测
+    # 逐级加压：42,010 / 126,010 / 135,010 prompt tokens 全部正常返回，故窗口远大于
+    # 32768（旧 claude_litellm 里那个值是本地 qwen3:14b 回落的遗留）。
+    # 取值 262144（256k）：不小于实测值，且留足余量。vLLM 对超限请求返回 400 明确报错
+    # （不像 Ollama 静默截断），故此处预检只作「提前给友好提示」，即便估高也安全。
+    context_limit: 262144
+    # 单次生成上限。默认 16384 对长文档够用；vllm 窗口充裕，抬到 32000 减少长文档截断。
+    max_tokens: 32000
+    timeout: 1800
 
 
 

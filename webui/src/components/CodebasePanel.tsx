@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { GitBranch, Plus, Trash2, Loader2, FolderGit2, ChevronDown, ChevronRight, Pencil, Check, X } from "lucide-react";
-import { api, type CodebaseBinding, type User } from "../lib/api";
+import { api, type CodebaseBinding, type CodebaseLocalState, type User } from "../lib/api";
 import { Button, Input } from "./ui";
 
 // 需求 ↔ 代码库绑定面板：一个需求可绑定多个代码库（git 地址 + 分支 + 可选本地路径 + 负责人），
@@ -8,6 +8,44 @@ import { Button, Input } from "./ui";
 // 负责人（owner）用于团队协作：每个代码库（=系统）指定负责人，前端胶囊系统条据此展示
 // 负责人头像、并作为 stale 通知的归属。
 // 支持收起/展开：点头部整行切换；已绑定数量在收起时仍可见。
+
+// 「本地就绪」必须是算出来的，不是「填了路径」的同义词：
+// 真实案例（2026-11-17）绑定写 yas-master_yeshang、工作区停在 yas-master_jpy，界面却一片绿，
+// 台账拿另一条分支的代码核验接口，全程没有痕迹。这里只显示后端算出的实况。
+function localBadge(st?: CodebaseLocalState): { label: string; cls: string; title: string } | null {
+  if (!st || st.state === "no_path") return null;
+  const path = st.path || "";
+  switch (st.state) {
+    case "ready":
+      return {
+        label: "本地就绪",
+        cls: "text-ok bg-ok-soft",
+        title: st.local_branch ? `${path}\n检出分支：${st.local_branch}` : path,
+      };
+    case "branch_mismatch":
+      return {
+        label: `分支不一致 · ${st.local_branch || "?"}`,
+        cls: "text-amber-700 bg-amber-100",
+        title: `${st.note || ""}\n绑定写的是 ${st.bound_branch || "（未指定）"}，工作区停在 ${st.local_branch || "?"}。\n`
+          + `台账的接口核验读的是工作区文件——这份代码不是绑定分支的，结论不可信。\n\n`
+          + `修正：git -C ${path} checkout ${st.bound_branch || "<分支>"}（或把绑定分支改成 ${st.local_branch || "当前分支"}）`,
+      };
+    case "branch_missing":
+      return {
+        label: "分支不存在",
+        cls: "text-bad bg-bad/10",
+        title: `${st.note || ""}\n绑定分支在本地与 origin 都找不到，分支名可能写错。`,
+      };
+    case "missing":
+      return { label: "路径不存在", cls: "text-bad bg-bad/10", title: st.note || `本地路径不存在：${path}` };
+    case "not_git":
+      return { label: "非 git 仓库", cls: "text-amber-700 bg-amber-100", title: st.note || "目录在，但不是 git 仓库" };
+    case "detached":
+      return { label: "游离 HEAD", cls: "text-amber-700 bg-amber-100", title: st.note || "HEAD 不在任何分支上" };
+    default:
+      return null;
+  }
+}
 export function CodebasePanel({ requirementId, defaultCollapsed = false, onChanged, onCodebasesChange, users = [] }: {
   requirementId: string; defaultCollapsed?: boolean;
   onChanged?: () => void | Promise<void>;
@@ -154,30 +192,30 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
                     value={editForm.name}
                     onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
                     placeholder="名称（留空默认取仓库名）"
-                    className="h-8 flex-1 min-w-[140px] text-[12.5px]"
+                    className="h-8 flex-1 min-w-[140px] text-[13px]"
                   />
                   <Input
                     value={editForm.git_url}
                     onChange={(e) => setEditForm({ ...editForm, git_url: e.target.value })}
                     placeholder="git 地址"
-                    className="h-8 flex-[2] min-w-[220px] text-[12.5px] font-mono"
+                    className="h-8 flex-[2] min-w-[220px] text-[13px] font-mono"
                   />
                   <Input
                     value={editForm.branch}
                     onChange={(e) => setEditForm({ ...editForm, branch: e.target.value })}
                     placeholder="分支（选填）"
-                    className="h-8 w-[130px] text-[12.5px]"
+                    className="h-8 w-[130px] text-[13px]"
                   />
                   <Input
                     value={editForm.local_path}
                     onChange={(e) => setEditForm({ ...editForm, local_path: e.target.value })}
                     placeholder="本地路径（选填，供 Build 改码）"
-                    className="h-8 flex-1 min-w-[180px] text-[12.5px] font-mono"
+                    className="h-8 flex-1 min-w-[180px] text-[13px] font-mono"
                   />
                   <select
                     value={editForm.owner}
                     onChange={(e) => setEditForm({ ...editForm, owner: e.target.value })}
-                    className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
+                    className="h-8 px-2 rounded-lg border border-border bg-card text-[13px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
                     title="系统负责人"
                   >
                     <option value="">负责人（选填）</option>
@@ -204,22 +242,29 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
           return (
           <div key={cb.id} className="flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2">
             <GitBranch className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-            <span className="text-[12.5px] font-semibold text-foreground shrink-0">{cb.name}</span>
-            <span className="text-[11.5px] text-muted-foreground truncate flex-1 font-mono">{cb.git_url}</span>
-            {cb.local_path ? (
-              <span className="text-[10.5px] font-bold text-ok bg-ok-soft rounded-full px-2 py-0.5 shrink-0" title={cb.local_path}>
-                本地就绪
-              </span>
-            ) : null}
+            <span className="text-[13px] font-semibold text-foreground shrink-0">{cb.name}</span>
+            <span className="text-[12px] text-muted-foreground truncate flex-1 font-mono">{cb.git_url}</span>
+            {(() => {
+              const lb = localBadge(cb.local_state);
+              if (!lb) return null;
+              return (
+                <span
+                  className={`text-[11px] font-bold rounded-full px-2 py-0.5 shrink-0 ${lb.cls}`}
+                  title={lb.title}
+                >
+                  {lb.label}
+                </span>
+              );
+            })()}
             {cb.branch ? (
-              <span className="text-[10.5px] font-bold text-brand bg-brand/10 rounded-full px-2 py-0.5 shrink-0">
+              <span className="text-[11px] font-bold text-brand bg-brand/10 rounded-full px-2 py-0.5 shrink-0">
                 {cb.branch}
               </span>
             ) : (
-              <span className="text-[10.5px] text-muted-foreground shrink-0">默认分支</span>
+              <span className="text-[11px] text-muted-foreground shrink-0">默认分支</span>
             )}
             {cb.owner ? (
-              <span className="text-[10.5px] font-semibold text-foreground bg-muted rounded-full px-2 py-0.5 shrink-0" title={`负责人：${ow?.display_name ?? cb.owner}`}>
+              <span className="text-[11px] font-semibold text-foreground bg-muted rounded-full px-2 py-0.5 shrink-0" title={`负责人：${ow?.display_name ?? cb.owner}`}>
                 负责：{ow?.display_name ?? cb.owner}
               </span>
             ) : null}
@@ -245,33 +290,33 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="名称（选填，默认取仓库名）"
-            className="h-8 flex-1 min-w-[140px] text-[12.5px]"
+            className="h-8 flex-1 min-w-[140px] text-[13px]"
           />
           <Input
             value={gitUrl}
             onChange={(e) => setGitUrl(e.target.value)}
             placeholder="git 地址，如 git@github.com:org/repo.git"
-            className="h-8 flex-[2] min-w-[220px] text-[12.5px] font-mono"
+            className="h-8 flex-[2] min-w-[220px] text-[13px] font-mono"
             onKeyDown={(e) => e.key === "Enter" && doAdd()}
           />
           <Input
             value={branch}
             onChange={(e) => setBranch(e.target.value)}
             placeholder="分支（选填）"
-            className="h-8 w-[130px] text-[12.5px]"
+            className="h-8 w-[130px] text-[13px]"
             onKeyDown={(e) => e.key === "Enter" && doAdd()}
           />
           <Input
             value={localPath}
             onChange={(e) => setLocalPath(e.target.value)}
             placeholder="本地路径（选填，供 Build 改码）"
-            className="h-8 flex-1 min-w-[180px] text-[12.5px] font-mono"
+            className="h-8 flex-1 min-w-[180px] text-[13px] font-mono"
             onKeyDown={(e) => e.key === "Enter" && doAdd()}
           />
           <select
             value={owner}
             onChange={(e) => setOwner(e.target.value)}
-            className="h-8 px-2 rounded-lg border border-border bg-card text-[12.5px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
+            className="h-8 px-2 rounded-lg border border-border bg-card text-[13px] outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring min-w-[120px]"
             title="系统负责人（选填，团队协作场景指定该代码库的负责人）"
           >
             <option value="">负责人（选填）</option>
@@ -284,7 +329,7 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
             绑定
           </Button>
         </div>
-        {err && <p className="text-[11.5px] text-bad font-semibold">{err}</p>}
+        {err && <p className="text-[12px] text-bad font-semibold">{err}</p>}
         </div>
       )}
     </div>

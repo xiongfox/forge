@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { MarkdownView } from "./MarkdownView";
+import { markPendingConfirmed } from "../lib/pendingMark";
 import type { PendingItem } from "../lib/api";
 
 // 真实文档结构：两个「待确认事项」章节 + 两个「已确认事项」章节（模型分两次产出合并），
@@ -96,5 +97,24 @@ describe("MarkdownView 待确认事项交互", () => {
     expect((adoptBtns[0] as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(adoptBtns[0]);
     expect(onAdopt).toHaveBeenCalled();
+  });
+
+  it("空壳「待确认事项」章节不渲染，避免只剩一个没有内容的标题", () => {
+    // 回归：条目被确认迁走后，文档里常残留「## 待确认事项」+ 空行。
+    // 渲染出来会让用户以为还有一章待确认却什么都没有。
+    const doc = "## 待确认事项\n\n\n## 已确认事项\n\n- [x] 甲\n  - 决策意见：A\n";
+    render(<MarkdownView content={doc} pendingItems={[]} confirmedItems={[{ text: "甲", decision: "A" }]} />);
+    expect(screen.queryByText("待确认事项")).toBeNull();
+    expect(screen.getByText("已确认事项")).toBeInTheDocument();
+  });
+
+  it("经乐观更新迁移后的文档不再出现「待确认事项」空标题", () => {
+    // 端到端串起来：点击确认 → markPendingConfirmed 迁移章节 → 渲染。
+    // 这是截图缺陷的完整回归路径（旧实现只勾选不迁移，导致待确认标题下挂已确认卡片）。
+    const before = "## 待确认事项\n\n- [ ] 甲\n  - 建议：A\n";
+    const after = markPendingConfirmed(before, "甲");
+    render(<MarkdownView content={after} pendingItems={[]} confirmedItems={[{ text: "甲", decision: "A" }]} />);
+    expect(screen.queryByText("待确认事项")).toBeNull();
+    expect(screen.getByText("已确认事项")).toBeInTheDocument();
   });
 });

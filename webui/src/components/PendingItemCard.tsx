@@ -51,20 +51,34 @@ export function PendingItemCard({
             : "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
         } />
         <div className="min-w-0 flex-1">
-          <div className="text-[12.5px] leading-6 text-foreground">{renderRich(item.text)}</div>
+          <div className="text-[13px] leading-6 text-foreground">{renderRich(item.text)}</div>
           {confirmed && (
-            <span className="mt-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700 bg-emerald-100">
+            <span className="mt-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700 bg-emerald-100">
               已确认
             </span>
           )}
           {/* 建议只在「待确认」时展示；已确认项展示的是最终结论（决策意见） */}
-          {!confirmed && item.suggestion && (
+          {!confirmed && item.suggestion && (() => {
+            // 提取局部变量：TS 对属性窄化不跨闭包保持
+            const suggestion = item.suggestion;
+            return (
             <div className="mt-1 flex items-start gap-1.5 text-[12px] leading-5 text-muted-foreground">
               <Lightbulb className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-500" />
-              <span className="flex-1 min-w-0"><span className="font-semibold text-amber-700">建议：</span>{renderRich(item.suggestion)}</span>
-              {/* 「采纳」= 一键把建议作为决策意见确认（等同于留空确认，沿用建议原文）；
-                  仅非「需输入」类事项提供——需用户补充资料的事项无建议可采纳 */}
-              {!item.needs_input && (
+              <span className="flex-1 min-w-0"><span className="font-semibold text-amber-700">建议：</span>{renderRich(suggestion)}</span>
+              {/* 采纳：非「需输入」事项 = 一键按建议确认（等同于留空确认，沿用建议原文）；
+                  「需输入」事项 = 把建议填入输入框作草稿——必填项不能只靠建议直接确认，
+                  用户在草稿上补充所需资料后再提交（此前无入口，只能手动复制建议全文）。 */}
+              {item.needs_input ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="shrink-0 px-2"
+                  onClick={() => setInput(suggestion)}
+                  title="把建议填入下方确认信息，作为草稿继续补充所需资料"
+                >
+                  <Check className="h-3 w-3" /> 采纳
+                </Button>
+              ) : (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -77,7 +91,8 @@ export function PendingItemCard({
                 </Button>
               )}
             </div>
-          )}
+            );
+          })()}
           {item.needs_input && (
             <div className="mt-1 flex items-start gap-1.5 text-[12px] leading-5 text-amber-700">
               <PenLine className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-600" />
@@ -118,7 +133,7 @@ export function PendingItemCard({
                     ? "留空则按建议值确认；也可填写自定义值覆盖…"
                     : "输入你的决策意见 / 补充说明（可选，留空则仅勾选确认）…"
             }
-            className="mt-2 w-full resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-[12.5px] leading-6 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring"
+            className="mt-2 w-full resize-y rounded-md border border-input bg-background px-2.5 py-1.5 text-[13px] leading-6 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring"
           />
           <div className="mt-1.5 flex items-center justify-end gap-2">
             {required && !trimmed && (

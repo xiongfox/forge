@@ -31,6 +31,9 @@ from .backend import (
     FileStorageBackend,
     SurrealStorageBackend,
 )
+# 纯文本处理走顶层无状态模块：依赖方向恒为 store → pending_text（单向）。
+# 不再从 `..stage_pending` 反向导入业务 Mixin，避免层次倒置与函数内延迟 import。
+from ..pending_text import separate_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +77,11 @@ class StageStateStore:
         # 待确认/已确认分离兜底：阶段运行自动保存前，把「待确认事项」章节内误写的
         # `- [x]` 已确认项迁到独立的「已确认事项」章节，杜绝「标题叫待确认、内容却已确认」
         # 的歧义（幂等：已分离的文档原样返回）。
+        # 纯文本处理不涉 IO；仍保留兜底以免格式化缺陷连累草稿落库，但记录完整堆栈而非静默降级。
         try:
-            from ..stage_pending import StagePendingMixin
-            content = StagePendingMixin.separate_confirmed(content or "")
-        except Exception as e:
-            logger.warning(f"保存草稿时待确认/已确认分离失败（按原文保存）: {e}")
+            content = separate_confirmed(content or "")
+        except Exception:  # noqa: BLE001 —— 兜底保存，异常必须留痕
+            logger.exception("保存草稿时待确认/已确认分离失败，按原文保存")
         state.update({
             "requirement_id": requirement_id,
             "stage_id": stage_id,
@@ -196,6 +199,47 @@ class StageStateStore:
         await self._persist(requirement_id, stage_id, state, codebase_id=codebase_id)
         return state
 
+    async def mark_reflection_stale(self, requirement_id: str, stage_id: str) -> int:
+        """判定基准变更（验收标准被定制 / 恢复默认）后，标记该阶段各系统既有反思过期。
+
+        反思结论 = 「产出」对「验收标准」的判定。两者任一变化，旧结论就不再代表当前
+        判定——与「产出被人工编辑」同一条通道（`REFLECTION_STALE_KEY`），确认门据此
+        拦截并引导 `re-reflect`，重新评估后由 `update_reflection` 清除。
+
+        只标记**确有反思**的记录：没有反思就没有「过期」可言（尚未运行的阶段改标准，
+        不该凭空多出一条黄条）。多代码库下各系统产出独立，逐条标记。
+        返回被标记的记录数；读状态失败时返回 0（宁可不标记，也不阻断标准保存本身）。
+        """
+        marked = 0
+        try:
+            states = await self.list_states(requirement_id)
+        except Exception as e:  # noqa: BLE001 —— 标记失败不能连累标准保存
+            logger.warning(f"读取阶段状态失败，跳过反思过期标记（req={requirement_id}）: {e}")
+            return 0
+        now = datetime.now().isoformat()
+        for (sid, cb), rec in (states or {}).items():
+            if sid != stage_id:
+                continue
+            if not rec.get("reflection") or rec.get(REFLECTION_STALE_KEY):
+                continue
+            rec[REFLECTION_STALE_KEY] = True
+            # 「多轮未收敛」看的是连续两轮 unmet 是否下降——基准已换，该预警不再成立；
+            # 收敛轨迹本身保留（它是历史事实，不是判定）。
+            rec.pop(REFLECTION_STALLED_KEY, None)
+            rec["updated_at"] = now
+            try:
+                await self._persist(requirement_id, stage_id, rec, codebase_id=cb or None)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(
+                    f"标记反思过期失败（req={requirement_id} stage={stage_id} "
+                    f"cb={cb or '-'}），继续其余记录: {e}")
+                continue
+            marked += 1
+        if marked:
+            logger.info(
+                f"验收标准变更 → 标记反思过期：{stage_id} 共 {marked} 条记录（req={requirement_id}）")
+        return marked
+
     # ---- 确认：把 draft 固化为 confirmed ----
     async def confirm(self, requirement_id: str, stage_id: str, by: str = None,
                      codebase_id: str = None, confirm_exemptions: Dict[str, Any] = None):
@@ -207,11 +251,11 @@ class StageStateStore:
         # 待确认/已确认分离兜底（幂等）：draft 保存时通常已分离，这里对「手动编辑草稿 /
         # 历史数据」再兜底一次，确保固化的 confirmed_content 中「待确认事项」章节
         # 不含 `- [x]` 已确认项（避免下游读到标题与内容语义冲突的文档）。
+        draft = state.get("draft_content")
         try:
-            from ..stage_pending import StagePendingMixin
-            draft = StagePendingMixin.separate_confirmed(state.get("draft_content") or "")
-        except Exception as e:
-            logger.warning(f"确认时待确认/已确认分离失败（按原文固化）: {e}")
+            draft = separate_confirmed(draft or "")
+        except Exception:  # noqa: BLE001 —— 兜底固化，异常必须留痕
+            logger.exception("确认时待确认/已确认分离失败，按原文固化")
             draft = state.get("draft_content")
         state.update({
             "requirement_id": requirement_id,
@@ -421,6 +465,10 @@ class StageStateStore:
         "review_configs",
         "review_findings",
         "review_scope_states",
+        # 产出历史与需求锁：都挂在需求下。不清理的话「建需求 → 删需求」会留下
+        # 孤儿版本链（其中含完整正文，是实打实的存储泄漏）。
+        "stage_doc_revisions",
+        "requirement_locks",
     )
 
     @staticmethod

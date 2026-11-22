@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { cn, fmtDate } from "../lib/utils";
 import { stageLabel } from "../lib/stageView";
+import { summarizeRequirements } from "../lib/reqStats";
 import { Badge, Button, Card, Hint } from "./ui";
 import type { RequirementSummary } from "../lib/api";
 
@@ -44,17 +45,18 @@ export function HomeWorkbench({
   /** 仅管理员传入：默认管道区块的「管理默认模板」一级入口（与顶栏按钮同一回调） */
   onOpenStageTemplates?: () => void;
 }) {
+  // 需求分桶（进行中 / 已完成 / 未开始）与顶栏摘要、侧栏筛选同源：
+  // 全部走 lib/reqStats.ts → lib/stageState.ts 的 deriveRequirementExec，
+  // 不再在本页另写一份 confirmed/total 组合条件（硬约束 3「单一判据源」）。
+  // 「进行中」= doing + error（需重跑 / 已驳回同样属于未收口），与顶栏口径一致。
   const stats = useMemo(() => {
-    let doing = 0, done = 0, pending = 0, stale = 0;
+    const b = summarizeRequirements(summaries);
+    let pending = 0, stale = 0;
     for (const s of summaries) {
-      const started = s.confirmed > 0 || !!s.in_progress;
-      const finished = s.total > 0 && s.confirmed >= s.total;
-      if (finished) done++;
-      else if (started) doing++;
       pending += s.pending_count ?? 0;
       stale += s.stale_count ?? 0;
     }
-    return { total: summaries.length, doing, done, pending, stale };
+    return { ...b, pending, stale };
   }, [summaries]);
 
   // 待我处理：有待确认事项或需重跑阶段的需求，按卡点数量降序（最多 3 条，避免首页变列表页）
@@ -132,20 +134,33 @@ export function HomeWorkbench({
             <div className="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-4">
               <Stat label="需求总数" value={stats.total} unit="个" note={`已完成 ${stats.done} 个`}
                 icon={<Layers className="h-3.5 w-3.5" aria-hidden="true" />} />
-              <Stat label="进行中" value={stats.doing} unit="个" note="已有阶段产出" tone="info"
+              {/* 警示色只在真有值时出现：0 是「没有」不是「有问题」，
+                  否则两个彩色 0 会盖过真实数字，还和下方「进展正常」自相矛盾。 */}
+              <Stat label="进行中" value={stats.doing} unit="个"
+                note={stats.error > 0 ? `未收口 · ${stats.error} 个异常` : "未收口的需求"}
+                tone={stats.doing > 0 ? "info" : "neutral"}
                 icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />} />
-              <Stat label="待确认事项" value={stats.pending} unit="项" note="跨需求累计" tone="warn"
+              <Stat label="待确认事项" value={stats.pending} unit="项" note="跨需求累计"
+                tone={stats.pending > 0 ? "warn" : "neutral"}
                 icon={<ListTodo className="h-3.5 w-3.5" aria-hidden="true" />} />
-              <Stat label="需重跑阶段" value={stats.stale} unit="个" note="上游变更后失效" tone="bad"
+              <Stat label="需重跑阶段" value={stats.stale} unit="个" note="上游变更后失效"
+                tone={stats.stale > 0 ? "bad" : "neutral"}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />} />
             </div>
           </section>
 
-          <div className="grid gap-4 md:grid-cols-2">
+          {/* 两栏不再强制等高：左侧「待我处理」常为空态，强行撑到右侧高度会留出大片空白，
+              视线第一落点反而是全屏信息量最低的那块。 */}
+          <div className="grid items-start gap-4 md:grid-cols-2">
             {/* 待我处理：把散落在各需求的卡点提到首屏 */}
-            <Card role="region" aria-labelledby="wb-blocked-title" className="h-full">
+            <Card role="region" aria-labelledby="wb-blocked-title">
               <div className="flex items-center gap-2 border-b border-border px-3.5 py-2.5">
-                <AlertTriangle className="h-3.5 w-3.5 text-warn-line" aria-hidden="true" />
+                {/* 图标跟着语义走：没有卡点时是「一切正常」的确认色，不是警告三角 */}
+                {blocked.length > 0 ? (
+                  <AlertTriangle className="h-3.5 w-3.5 text-warn-line" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 text-ok-line" aria-hidden="true" />
+                )}
                 <h3 id="wb-blocked-title" className="text-[13px] font-medium text-foreground">待我处理</h3>
                 <Badge tone={blocked.length > 0 ? "warn" : "ok"}>{blocked.length} 个需求</Badge>
                 <span className="ml-auto text-[11px] text-fg-3">按卡点数排序</span>
@@ -186,7 +201,7 @@ export function HomeWorkbench({
             </Card>
 
             {/* 最近需求：继续手头工作的最短路径 */}
-            <Card role="region" aria-labelledby="wb-recent-title" className="h-full">
+            <Card role="region" aria-labelledby="wb-recent-title">
               <div className="flex items-center gap-2 border-b border-border px-3.5 py-2.5">
                 <h3 id="wb-recent-title" className="text-[13px] font-medium text-foreground">最近需求</h3>
                 <button
@@ -202,13 +217,19 @@ export function HomeWorkbench({
                   <p className="px-2 py-4 text-[12px] text-fg-2">其余需求都在「待我处理」中。</p>
                 )}
                 {recent.map((s) => {
-                  const pct = s.total > 0 ? Math.round((s.confirmed / s.total) * 100) : 0;
+                  // total=0 表示还没生成生效阶段，不等于「进度 0%」：
+                  // 不画空进度条、不写 0/0，改说「尚未编排阶段」——把「没有」当成 0 上报
+                  // 会让分母为 0 的需求看起来像「一个阶段都没确认」（硬约束 7 不编数）。
+                  const hasStages = s.total > 0;
+                  const pct = hasStages ? Math.round((s.confirmed / s.total) * 100) : 0;
                   return (
                     <button
                       key={s.id}
                       type="button"
                       onClick={() => onSelect(s.id)}
-                      title={`打开「${s.name}」· 已确认 ${s.confirmed} / ${s.total} 个阶段`}
+                      title={hasStages
+                        ? `打开「${s.name}」· 已确认 ${s.confirmed} / ${s.total} 个阶段`
+                        : `打开「${s.name}」· 尚未生成阶段管道`}
                       className="group flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
                     >
                       <span className="min-w-0 flex-1">
@@ -217,20 +238,26 @@ export function HomeWorkbench({
                           {fmtDate(s.created_at) || "—"}
                         </span>
                       </span>
-                      <span
-                        role="progressbar"
-                        aria-label={`「${s.name}」阶段确认进度`}
-                        aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
-                        className="h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-muted"
-                      >
-                        <span
-                          className={cn("block h-full rounded-full", pct >= 100 ? "bg-ok-line" : "bg-brand")}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </span>
-                      <span className="shrink-0 text-[11px] tabular-nums text-fg-2">
-                        {s.confirmed}/{s.total}
-                      </span>
+                      {hasStages ? (
+                        <>
+                          <span
+                            role="progressbar"
+                            aria-label={`「${s.name}」阶段确认进度`}
+                            aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+                            className="h-1.5 w-14 shrink-0 overflow-hidden rounded-full bg-muted"
+                          >
+                            <span
+                              className={cn("block h-full rounded-full", pct >= 100 ? "bg-ok-line" : "bg-brand")}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </span>
+                          <span className="shrink-0 text-[11px] tabular-nums text-fg-2">
+                            {s.confirmed}/{s.total}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="shrink-0 text-[11px] text-fg-3">尚未编排阶段</span>
+                      )}
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3 group-hover:text-brand" aria-hidden="true" />
                     </button>
                   );
@@ -260,9 +287,11 @@ export function HomeWorkbench({
         </section>
       )}
 
-      {/* 默认管道预览：编号与流程编排页节点一一对应，让新用户不用点开弹窗就知道产品怎么跑 */}
+      {/* 默认管道预览：编号与流程编排页节点一一对应，让新用户不用点开弹窗就知道产品怎么跑。
+          样式与上方两张卡统一为实线卡片——虚线在本站是「空态 / 提示」的专用语言，
+          这里承载的是实体内容（阶段序列 + 管理按钮），不应占用同一视觉符号。 */}
       {pipeline.length > 0 && (
-        <section aria-labelledby="wb-pipeline-title" className="rounded-xl border border-dashed border-border bg-muted/30 px-3.5 py-3">
+        <section aria-labelledby="wb-pipeline-title" className="rounded-xl border border-border bg-card shadow-sm px-3.5 py-3">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <GitBranch className="h-3.5 w-3.5 shrink-0 self-center text-brand" aria-hidden="true" />
             <h3 id="wb-pipeline-title" className="text-[13px] font-medium text-foreground">默认阶段管道</h3>
@@ -280,7 +309,7 @@ export function HomeWorkbench({
             {pipeline.map((s, i) => (
               <li key={s.id} className="flex items-center gap-1.5">
                 {i > 0 && <ChevronRight className="h-3 w-3 text-fg-3" aria-hidden="true" />}
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2 py-1">
+                <span className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-muted px-2 py-1">
                   <span className="text-[11px] tabular-nums text-fg-3">{String(i + 1).padStart(2, "0")}</span>
                   <span className="text-[12px] font-medium text-foreground">{stageLabel(s)}</span>
                 </span>
@@ -331,7 +360,10 @@ function Stat({ label, value, unit, note, tone = "neutral", icon }: {
         <span className={cn("shrink-0", t.icon)}>{icon}</span>
       </div>
       <div className="mt-2 flex items-baseline gap-1">
-        <span className={cn("text-[26px] font-medium leading-none tabular-nums tracking-tight", t.value)}>
+        <span
+          aria-label={`${label}：${value} ${unit}`}
+          className={cn("text-[26px] font-medium leading-none tabular-nums tracking-tight", t.value)}
+        >
           {value}
         </span>
         <span className="text-[11px] text-fg-3">{unit}</span>

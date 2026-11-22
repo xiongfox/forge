@@ -228,10 +228,11 @@ async def test_research_fix_after_delete_is_accepted():
     orch = await _seeded()
     e = await _entry(orch, REFUND)
     await orch.remove_interaction_entry(REQ, e["id"], allow_confirmed=True)
-    fixed = RESEARCH_PAY.replace(
+    # 修正必须落在申报方（订单系统）的 research 上：被调方不再替调用方申报契约。
+    fixed = RESEARCH_ORDER.replace(
         "字段：tradeNo/amount（PayRefundReq）",
         "字段：tradeNo/amount/currency（PayRefundReq）")
-    orch.state.put("research", CB_PAY, fixed, status="confirmed")
+    orch.state.put("research", CB_ORDER, fixed, status="confirmed")
 
     res = await orch.ingest_interaction_ledger(REQ, force=True)
     assert res.get("suppressed") == 0

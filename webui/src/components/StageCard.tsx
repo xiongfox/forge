@@ -3,6 +3,7 @@ import { Play, Check, RotateCcw, Pencil, Save, Maximize2, Lock, Loader2, AlertTr
 import { cn, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
 import { stageLabel, parallelSystemChips } from "../lib/stageView";
 import { deriveStageState } from "../lib/stageState";
+import { runNotice } from "../lib/runStatus";
 import { Button, Badge, Modal } from "./ui";
 import { MarkdownView } from "./MarkdownView";
 import { ThoughtPanel } from "./ThoughtPanel";
@@ -13,10 +14,13 @@ import { BuildVerifyPanel, TestVerifyPanel } from "./BuildVerifyPanel";
 import type { ObjectiveCheck } from "./ReflectionPanel";
 import { ReflectionPanel } from "./ReflectionPanel";
 import { ModelPlanSummary } from "./modelPlan/ModelPlanSummary";
+import { DocMetaBar } from "./DocMetaBar";
+import { RevisionPanel } from "./RevisionPanel";
+import { CliModelSelect } from "./modelPlan/CliModelSelect";
 import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
 import { PLAN_SELECT_CLASS, type PlanWriteResult } from "./modelPlan/modelPlanSelect";
 import { modelPlanKey, useModelPlanDisclosure } from "./modelPlan/useModelPlanDisclosure";
-import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo } from "../lib/api";
+import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo, type ExecutorModels } from "../lib/api";
 
 // token 数格式化：>=10000 用 k 缩写，否则加千分位
 function fmtTokens(n?: number): string {
@@ -57,13 +61,14 @@ export function StageCard({
   editing, onEditingChange, onDirtyChange,
   onRun, onConfirm, onReject, onSave, onFullscreen,
   // 反思闭环：改进重跑（F2/F7，依据上一轮反思差分反馈重跑）/ 重新反思（F5，仅重跑反思不清迭代）
-  onReRunFix, onReReflect,
+  onReRunFix, onReReflect, reReflecting,
   // 待确认项确认入口：逐项确认（可附带用户填写的决策意见 / 需输入类事项的确认信息）
   onConfirmPending,
   // 每阶段独立 LLM：当前生效的 provider/model + 可选项 + 变更回调
   llm, providers, modelsByProvider, onLLMChange,
   // 执行模式（自研 self / 执行器 shell）与执行器 CLI（claude）：决定下拉是模型还是执行器芯片
   executionMode, shellCli, executors, selfLabel,
+  executorModels, loadExecutorModels, onShellModelChange,
   // 验收方案（谁判产出是否达标）：与执行方案独立，可各自选执行器 / 供应商 / 模型。
   // 生效值来自后端 stages 响应里的 stage.reviewer（已按四层优先级解析好），
   // 组件内不再单独接一份 props，避免「两处来源不一致」。
@@ -72,7 +77,8 @@ export function StageCard({
   onExecutionModeChange,
   onCustomize,
   // 评审范围（仅 review 阶段使用）：从需求绑定代码库解析出的范围 + 打开代码库绑定入口
-  reviewScope, onBindCodebase,
+  // + 一键采纳范围建议值（逐项确认仍保留，要改时间窗 / 关键字的人走那条路）
+  reviewScope, reviewScopeLoading, onConfirmReviewScope, onBindCodebase,
   // 需求 id（评审发现抽取 / 采纳修复需要）
   requirementId,
   // 需求标题（作为阶段文档下载文件名前缀）
@@ -84,6 +90,8 @@ export function StageCard({
   stages,
   // 并行运行（跨系统扇出）：已绑定系统清单 + 逐系统运行状态 + 并行入口 / 全部停止
   codebases, systemRuns, onRunAll, onCancelAll,
+  // 采用历史版本后回调：正文换了、阶段回到 draft，必须重新拉阶段数据
+  onDocAdopted,
 }: {
   stage: StageInfo;
   content: string | null;
@@ -103,26 +111,44 @@ export function StageCard({
   // 反思闭环：改进重跑（依据上一轮反思差分反馈重跑）/ 重新反思（仅重跑反思、不进迭代）
   onReRunFix?: () => void;
   onReReflect?: () => void;
+  /** 重新反思进行中（后端等 LLM 冷加载 + 长提示词预填充，可达数分钟）：按钮转 spinner + 禁用 */
+  reReflecting?: boolean;
   onConfirmPending?: (text: string, input?: string) => void;
   llm: { provider: string; model: string };
   providers: { name: string; label: string; type?: string; default_model?: string }[];
   modelsByProvider: Record<string, string[]>;
   onLLMChange: (provider: string, model: string) => PlanWriteResult;
   executionMode?: string;   // self（自研）/ shell（执行器）
-  shellCli?: string;         // 执行器时借用的外部 CLI（claude / workbuddy / qoder / trae / dsh）
+  shellCli?: string;         // 执行器时借用的外部 CLI（claude / codebuddy / trae / dsh）
   onExecutionModeChange?: (mode: string, cli?: string, clear?: boolean) => PlanWriteResult;
   /** 外部 CLI 执行器清单（含本机安装探测），由 /api/executors 下发 */
   executors?: ExecutorInfo[];
+  /** 各执行器的**内建模型**清单（懒加载结果，key = executor id） */
+  executorModels?: Record<string, ExecutorModels>;
+  /** 懒加载某执行器的内建模型清单（按 id 去重，可重复调用） */
+  loadExecutorModels?: (cli: string, refresh?: boolean) => void;
+  /** 保存执行器内建模型（native 且未开启网关时使用；空串 = 用 CLI 默认模型） */
+  onShellModelChange?: (model: string) => PlanWriteResult;
   /** 「自研」项展示名（后端下发，避免前端重复硬编码文案） */
   selfLabel?: string;
   /** 局部修改验收方案（只传需要改的维度，其余继续向外回落） */
   onReviewerChange?: (patch: {
-    execution_mode?: string; shell_cli?: string; provider?: string; model?: string;
+    execution_mode?: string; shell_cli?: string; provider?: string;
+    model?: string; shell_model?: string;
   }) => PlanWriteResult;
   /** 清除本阶段验收方案的全部覆盖，恢复「跟随执行方案」 */
   onReviewerReset?: () => PlanWriteResult;
   onCustomize?: () => void;
   reviewScope?: ReviewScope | null;
+  /** 评审范围正在采集（git 采集慢，已拆出主加载链路）：为真时 review 卡片显示"正在采集"而非错误引导 */
+  reviewScopeLoading?: boolean;
+  /**
+   * 一键采纳「评审范围 4 要素」的建议值（代码分支 / 本地代码库地址 / 代码时间范围 /
+   * 提交记录匹配关键字）。多系统时每库 4 项，逐项点一遍既慢又容易漏一项就运行不了；
+   * 建议值本来就是从绑定与需求名自动解析出来的，采纳即「按解析结果评审」。
+   * 要改范围的人仍走逐项确认（时间窗 / 关键字可填自定义值）。
+   */
+  onConfirmReviewScope?: () => Promise<unknown> | unknown;
   onBindCodebase?: () => void;
   requirementId?: string;
   requirementName?: string;
@@ -141,6 +167,8 @@ export function StageCard({
   onRunAll?: () => void;
   /** 停止全部系统正在运行的执行器（自研路径无长驻子进程，后端会如实返回 0） */
   onCancelAll?: () => void;
+  /** 采用了某个历史版本之后（阶段回到 draft）：由 App 重新拉取阶段数据 */
+  onDocAdopted?: () => void;
 }) {
   // 作用域匹配后的实际展示内容：选中具体系统但本阶段产出不归属该系统时，强制视为无内容（清空看板）
   const shownContent = scopeMismatch ? null : content;
@@ -150,6 +178,8 @@ export function StageCard({
   const [extConfirmOpen, setExtConfirmOpen] = useState(false);
   // 构建阶段（有变更文件清单时）内容视图切换：默认「变更文件」清单，可切到「构建文档」回看全量产出
   const [buildView, setBuildView] = useState<"changes" | "doc">("changes");
+  // 产出历史（版本链）面板：只在用户点「历史版本」时才拉取，不随卡片渲染预取
+  const [revisionOpen, setRevisionOpen] = useState(false);
 
   // 评审发现（静态审查问题清单）：仅在 review 阶段、有产出时加载；逐条采纳修复状态内嵌 items
   const [findings, setFindings] = useState<ReviewFinding[]>([]);
@@ -299,6 +329,10 @@ export function StageCard({
   // 主状态统一走 8 态派生（运行态作为上下文传入），本卡片不再自定义状态文案 / 色档。
   // 下方的 canConfirm / canReject / 门禁判断属于「操作权限」，仍按后端同源的 status + runnable 判定。
   const state = deriveStageState(stage, { runningStageId: running ? stage.id : null });
+  // 最近一次运行的留痕（失败 / 中断 / 被拦截 / 降级）：与 8 态主状态**正交**——
+  // 失败不改写「未运行 / 草稿待确认 / 已确认」这些产出状态，只叠加一条说明。
+  // 没有它，失败只剩 3 秒 toast，事后无从追问「为什么失败 / 试了几次 / 是不是被打断」。
+  const runInfo = runNotice(stage.last_run);
   const locked = !stage.runnable && stage.status === "pending";
   // build 阶段（sdlc.yaml: confirm_without_run: true）允许「未运行直接确认」：代码修改可能通过
   // 外部工具（自有 Claude Code 会话 / IDE）完成，使用者确认后即解锁下游。
@@ -351,7 +385,8 @@ export function StageCard({
   // 直接禁用会把这条路径堵死；改为降级 CTA 权重 + 明确告知下一步。
   const confirmGate = [
     state.key === "stale" && "产出已标为需重做：建议重新运行并再次确认",
-    stage.reflection_stale && "反思已过期：请先「重新反思」；若仍需确认，需填写带责豁免理由",
+    // 「反思过期」不在此列：卡片上方已有专属黄条 + 重判按钮（同屏只留一条同类提示），
+    // 且确认动作本身会先自动重判再裁决，不再是「点下去必被 409 拦」，不该降权主按钮。
     stage.reflection_stalled && "多轮反思未收敛：建议人工核查验收标准或产出",
   ].filter(Boolean) as string[];
   const confirmDegraded = confirmGate.length > 0;
@@ -372,7 +407,7 @@ export function StageCard({
   // 且 confirm_without_run 的外部直接确认同样不豁免（未确认设计就确认构建属状态倒挂）。
   const buildUpstreamGate = isBuild && (stage.gate_missing || []).length > 0;
   // review 阶段：「评审范围 4 要素」（代码分支 / 本地代码库地址 / 代码时间范围 /
-  // 提交记录匹配关键字，scope_key 非空）虽由 build 结束后的代码库绑定自动解析，但其
+  // 提交记录匹配关键字，scope_key 非空）虽由代码库绑定自动解析（上游确认后才注入），但其
   // 「确认动作」发生在评审阶段，是评审阶段自己的待确认事项——在标准「待确认 / 已确认
   // 事项」区与其它阶段事项同构展示（建议值可直接采纳、需输入项支持自定义），不单独
   // 用状态卡片呈现。这里仅保留「未全部确认 → 禁止运行」的门禁判定（后端 run_stage
@@ -386,6 +421,14 @@ export function StageCard({
   const ownPendingCount = (stage.pending_items || []).length;
   const ownAllConfirmed = ownPendingCount === 0;
   const opBlocked = !ownAllConfirmed;
+  // 评审范围 4 要素（`scope_key` 非空）中尚未确认的项：review 阶段专用的**独立事实源**
+  // （由代码库绑定自动解析，不写在阶段产出文档里）。多系统时每库 4 项，逐项点一遍很啰嗦，
+  // 漏一项就运行不了——故在门禁提示区旁边给「全部采纳建议值」入口。
+  const scopePending = stage.id === "review"
+    ? (stage.pending_items || []).filter((it) => !!it.scope_key)
+    : [];
+  // 一键采纳进行中（避免重复点击发出多个确认请求）
+  const [confirmingScope, setConfirmingScope] = useState(false);
   // 是否已有产出（草稿 / 已确认 / 已驳回）：决定显示「运行」还是「重新运行」
   const hasOutput = !!shownContent || (scopeMismatch ? false : (stage.has_draft || stage.status !== "pending"));
 
@@ -403,7 +446,7 @@ export function StageCard({
   // 生效执行模式：后端已按 覆盖 > sdlc.yaml > 默认 解析并随 stages 返回；缺失时按 kind 兜底
   const effMode = executionMode || (stage.kind === "claude_code" ? "shell" : "self");
   const effShell = effMode === "shell";
-  // 执行器展示名：跟着实际执行器走（原来写死 "Claude CLI"，换成 qoder 后徽标仍显示 Claude）
+  // 执行器展示名：跟着实际执行器走（原来写死 "Claude CLI"，换成别的执行器后徽标仍显示 Claude）
   const cliLabel =
     (executors || []).find((e) => e.id === (shellCli || "claude"))?.label || "Claude CLI";
   // 执行器后端（claude_cli）的模型清单：执行器模式下模型由其经 LiteLLM 决定，但仍可在卡片选择
@@ -468,10 +511,12 @@ export function StageCard({
         routes_via_proxy: true, env_kind: "anthropic",
       }];
   const execMeta = cliList.find((e) => e.id === (shellCli || "claude"));
-  // 自带账号体系的 CLI（workbuddy / qoder / trae / dsh）：forge 不注入代理、
-  // 模型在 CLI 自身配置里，卡片上不该再展示 LiteLLM 的供应商/模型下拉——那会让人
-  // 误以为选了 `ollama/chat` 就能给 qoder 用（实际会被 CLI 当未知模型拒绝）。
-  const execNative = !!execMeta && !execMeta.routes_via_proxy;
+  // 走网关时（claude 恒走 / codebuddy·trae·dsh 默认走，仅显式 use_gateway:false 关闭）
+  // 模型回到 providers.yaml 那套，与「自研」完全一致 —— 这正是「执行器兼容 forge LLM
+  // 配置」的落点。
+  // 仅对显式退出网关的 native 执行器才展示 CLI 内建模型下拉：forge 不注入代理、模型在
+  // CLI 自身配置里；此时展示 LiteLLM 供应商下拉会误导（CLI 会当未知模型拒绝）。
+  const execNative = !!execMeta && !execMeta.routes_via_proxy && !execMeta.gateway_enabled;
 
   // ---- 验收方案（谁判产出是否达标）：与执行方案完全独立 ----
   const reviewer = stage.reviewer;
@@ -479,7 +524,7 @@ export function StageCard({
   const rvMode = reviewer?.execution_mode || effMode;
   const rvShell = rvMode === "shell";
   const rvMeta = cliList.find((e) => e.id === (reviewer?.shell_cli || "claude"));
-  const rvNative = !!rvMeta && !rvMeta.routes_via_proxy;
+  const rvNative = !!rvMeta && !rvMeta.routes_via_proxy && !rvMeta.gateway_enabled;
   const rvModel = reviewer?.model || "";
   // 验收侧供应商下拉为本地态：执行器态下 provider 仅作「模型筛选器」不持久化，
   // 自研态下才会写 reviewer_provider 覆盖。初始值由生效供应商 / 生效模型反查。
@@ -557,10 +602,14 @@ export function StageCard({
 
   const execModeText = effShell ? cliLabel : "自研";
   const execModelText = effShell
-    ? (execNative ? "CLI 自带模型" : (stage.model || cliDefaultModel || "—"))
+    ? (execNative
+        ? (stage.shell_model || "CLI 默认模型")
+        : (stage.model || cliDefaultModel || "—"))
     : (llm.model || stage.model || "—");
   const reviewModeText = rvShell ? (rvMeta?.label || "执行器") : "自研";
-  const reviewModelText = rvNative ? "CLI 自带模型" : (rvModel || "跟随执行方案");
+  const reviewModelText = rvNative
+    ? (reviewer?.shell_model || "CLI 默认模型")
+    : (rvModel || "跟随执行方案");
   const planExecText = `${execModeText} · ${execModelText}`;
   const planReviewText = `${reviewModeText} · ${reviewModelText}`;
 
@@ -595,7 +644,7 @@ export function StageCard({
             <div className="font-bold text-[17px] leading-tight tracking-tight text-foreground">{stageLabel(stage)}</div>
             {currentSystemName ? (
               <span
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold text-brand bg-brand/10 border border-brand/30 whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold text-brand bg-brand/10 border border-brand/30 whitespace-nowrap shrink-0"
                 title="当前系统：本阶段将仅基于该代码库运行 / 查看，而非跨库合一"
               >
                 <FolderGit2 className="h-3 w-3" /> {currentSystemName}
@@ -613,7 +662,7 @@ export function StageCard({
           {effShell ? (
             <span
               className={cn(
-                "inline-flex items-center gap-1 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-bold text-brand bg-brand/10 max-w-[300px] truncate",
+                "inline-flex items-center gap-1 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold text-brand bg-brand/10 max-w-[300px] truncate",
                 stage.customized && "ring-1 ring-brand/30"
               )}
               title={[
@@ -634,7 +683,7 @@ export function StageCard({
             <span
               className={cn(
                 // 已定制仍以 brand 蓝底区分（不再写「已定制」文字），未定制为中性灰
-                "inline-flex items-center gap-1 shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-bold max-w-[300px] truncate",
+                "inline-flex items-center gap-1 shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold max-w-[300px] truncate",
                 stage.customized ? "text-brand bg-brand/10" : "text-muted-foreground bg-muted"
               )}
               title={[
@@ -658,6 +707,20 @@ export function StageCard({
           {locked && <Lock className="h-3.5 w-3.5 text-warn" />}
           {/* 状态徽标：8 态主状态唯一来源（含运行态），不再用「进行中」覆盖状态色 */}
           <Badge className={state.badgeCls}>{state.label}</Badge>
+          {/* 最近一次运行的失败留痕：与主状态正交（不改写产出状态），常驻到下一次成功运行为止 */}
+          {runInfo && (
+            <Badge
+              className={cn(
+                "gap-1",
+                runInfo.tone === "bad"
+                  ? "bg-bad-soft text-bad-text border border-bad-line/60"
+                  : "bg-warn-soft text-warn-text border border-warn-line/60"
+              )}
+              title={runInfo.tooltip}
+            >
+              <AlertTriangle className="h-3 w-3" /> {runInfo.label}
+            </Badge>
+          )}
           {/* 缺章自愈环标记：本阶段已执行过一次自动补章（最多 1 次），确认被拦时不再提示自动补章 */}
           {stage.section_fill_applied && (
             <Badge className="bg-sky-100 text-sky-700 border border-sky-300/60">
@@ -670,6 +733,26 @@ export function StageCard({
       {/* 产出区（全宽，中间看板直接查看 / 修改，无弹窗）
           验收标准 / 门禁提示已移至右侧「流程进度」面板底部，此处只聚焦产出 */}
       <div className="px-4 py-3 flex flex-col gap-2">
+          {/* 最近一次运行的留痕（失败 / 中断 / 被拦截 / 降级）：常驻在卡片上，
+              不随 toast 消失——「为什么失败、试了几次、是不是被打断」必须事后可查。 */}
+          {runInfo && (
+            <div
+              className={cn(
+                "flex items-start gap-2 rounded-lg border px-3 py-2",
+                runInfo.tone === "bad" ? "border-bad/40 bg-bad-soft" : "border-warn/40 bg-warn-soft"
+              )}
+            >
+              <AlertTriangle
+                className={cn("h-4 w-4 shrink-0 mt-0.5", runInfo.tone === "bad" ? "text-bad" : "text-warn")}
+              />
+              <div className="text-[12px] leading-6 text-foreground/90">
+                <span className={cn("font-bold", runInfo.tone === "bad" ? "text-bad-text" : "text-warn-text")}>
+                  {runInfo.title}
+                </span>
+                <span className="ml-2 text-muted-foreground">{runInfo.detail}</span>
+              </div>
+            </div>
+          )}
           {/* 需重跑的详细原因（上游 / 需求变更来源）属于修饰信息，单独展示，不改写主状态名 */}
           {state.key === "stale" && (
             <div className="flex items-start gap-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2">
@@ -692,18 +775,23 @@ export function StageCard({
             </div>
           )}
 
-          {/* 反思闭环（F5）：反思已过期——产出被人工编辑 / 重跑后，既有反思结论不再代表当前产出。
-              黄色提示 + 「重新反思」按钮（仅基于当前产出重跑反思，不进迭代、不改写产出）。 */}
+          {/* 反思闭环（F5）：反思已过期——产出被人工编辑 / 重跑、或验收标准被定制改动后，
+              既有反思结论不再代表当前判定。黄色提示 + 「重新反思」按钮
+              （仅基于当前产出与当前标准重跑反思，不进迭代、不改写产出）。 */}
           {stage.reflection_stale && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/60 px-3 py-2">
               <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="flex-1 text-[12px] text-foreground/90">
                 <span className="font-bold text-amber-700">反思已过期</span>
-                <span className="ml-1">产出已变更，既有反思结论不再代表当前产出。请先「重新反思」；若仍需确认，需在确认时填写带责豁免理由。</span>
+                <span className="ml-1">产出或验收标准已变更，既有反思结论不再代表当前判定。点「确定」会先自动重新反思再判定；也可现在重判。</span>
               </div>
               {onReReflect && !running && (
-                <Button size="sm" variant="ok" onClick={onReReflect} title="仅基于当前产出重新跑一遍验收反思，不重写产出、不进迭代">
-                  <RotateCcw className="h-3.5 w-3.5" /> 重新反思
+                <Button size="sm" variant="ok" loading={reReflecting}
+                  onClick={onReReflect}
+                  title={reReflecting
+                    ? "反思进行中：本地模型冷加载 + 长提示词预填充，可能耗时数分钟，请稍候"
+                    : "仅基于当前产出重新跑一遍验收反思，不重写产出、不进迭代"}>
+                  {reReflecting ? "反思中…" : (<><RotateCcw className="h-3.5 w-3.5" /> 重新反思</>)}
                 </Button>
               )}
             </div>
@@ -741,7 +829,7 @@ export function StageCard({
               <div className="relative">
                 <div className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-950 text-[11px] font-semibold text-slate-300 border border-border border-b-0 rounded-t-lg">
                   <Sparkles className="h-3.5 w-3.5 text-brand" /> 实时产出
-                  <span className="ml-auto text-[10px] font-normal text-muted-foreground">
+                  <span className="ml-auto text-[11px] font-normal text-muted-foreground">
                     {liveOutputStarted ? "正在生成文档…" : "等待输出…"}
                   </span>
                 </div>
@@ -749,7 +837,7 @@ export function StageCard({
                   <pre
                     ref={outRef}
                     onScroll={onConsoleScroll}
-                    className="text-[12.5px] leading-6 font-mono whitespace-pre-wrap text-slate-100 min-h-[240px] max-h-[360px] overflow-auto thin-scroll bg-slate-950 rounded-b-lg p-4 border border-t-0 border-border"
+                    className="text-[13px] leading-6 font-mono whitespace-pre-wrap text-slate-100 min-h-[240px] max-h-[360px] overflow-auto thin-scroll bg-slate-950 rounded-b-lg p-4 border border-t-0 border-border"
                   >
                     {out}
                     <span className="inline-block w-2 h-4 bg-brand/70 animate-pulse align-middle" />
@@ -781,6 +869,12 @@ export function StageCard({
               {/* 思考过程回看（本次运行）：阶段结束后保留为折叠块，供对照「文档为何如此写」；
                   区别于运行期随进度自动展开/收起。无思考内容（无 thinking 的模型 / 未跑过）时不渲染。 */}
               {thought && <ThoughtPanel thought={thought} running={false} />}
+              {/* 产出署名与版本入口：谁 / 哪台机器 / 哪个模型 / 第几版。
+                  元信息不进正文——拼进去会污染 content_hash 与下一次提示词。 */}
+              <DocMetaBar
+                meta={stage.doc_meta}
+                onOpenHistory={requirementId ? () => setRevisionOpen(true) : undefined}
+              />
               {isBuild && stage.changed_files ? (
                 // 构建阶段（执行器直接改码）有变更文件清单时：默认以「变更文件」清单呈现产出，
                 // 与文档类阶段（调研/设计/评审）明显区分；可切到「构建文档」回看全量产出。
@@ -802,11 +896,11 @@ export function StageCard({
                     >构建文档</button>
                   </div>
                   {buildView === "changes" ? (
-                    <div className="max-h-[560px] overflow-auto thin-scroll rounded-lg p-4 border border-border bg-muted/40">
+                    <div className="rounded-lg p-4 border border-border bg-muted/40">
                       <BuildChangesPanel changedFiles={stage.changed_files} />
                     </div>
                   ) : (
-                    <div className="max-h-[560px] overflow-auto thin-scroll bg-muted/40 rounded-lg p-4 border border-border">
+                    <div className="bg-muted/40 rounded-lg p-4 border border-border">
                       <MarkdownView
                         content={shownContent}
                         pendingItems={stage.pending_items}
@@ -817,7 +911,11 @@ export function StageCard({
                   )}
                 </div>
               ) : (
-                <div className="max-h-[560px] overflow-auto thin-scroll bg-muted/40 rounded-lg p-4 border border-border">
+                // 产出正文：不再自带 max-h + 内层滚动。
+                // 主区已改成「上段单滚动 + 下段日志常驻」的两段式，产出再套一层
+                // 560px 高的滚动框就会形成双层滚动——读一半时内外两个滚动条同时
+                // 动，阅读位置反复被打断。滚动统一交给主区上段。
+                <div className="bg-muted/40 rounded-lg p-4 border border-border">
                   <MarkdownView
                     content={content ?? ""}
                     pendingItems={stage.pending_items}
@@ -928,22 +1026,25 @@ export function StageCard({
             </select>
             {effShell ? (
               <>
-                <span className="font-semibold text-brand">· {cliLabel}</span>
                 {execMeta && !execMeta.installed && (
                   <span
-                    className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700"
+                    className="rounded bg-amber-500/10 px-1 py-0.5 text-[11px] font-semibold text-amber-700"
                     title={`未在 PATH 中发现 ${execMeta.bins.join(" / ")}。安装：${execMeta.install_hint}；也可设置环境变量 FORGE_CLI_${execMeta.id.toUpperCase()}_BIN 或在 config/executors.yaml 的 overrides.${execMeta.id}.bin 指定路径`}
                   >
                     ⚠ 未安装
                   </span>
                 )}
                 {execNative ? (
-                  <span
-                    className="text-[10px] text-fg-3"
-                    title={execMeta?.note || "该 CLI 自带账号与模型配置，forge 不注入代理地址"}
-                  >
-                    · 模型由 CLI 自身配置（不经 LiteLLM 代理）
-                  </span>
+                  <CliModelSelect
+                    cli={shellCli || "claude"}
+                    value={stage.shell_model || ""}
+                    disabled={planBusy}
+                    meta={executorModels?.[shellCli || "claude"]}
+                    onLoad={(c) => loadExecutorModels?.(c)}
+                    onRefresh={(c) => loadExecutorModels?.(c, true)}
+                    onChange={(m) => void commitPlan(() => onShellModelChange?.(m))}
+                    ariaLabel={`${execMeta?.label || "执行器"} 模型`}
+                  />
                 ) : (
                 <>
                 <span>/</span>
@@ -1081,7 +1182,7 @@ export function StageCard({
                       分别是「预测」和「既成事实」，用中性色，不做成可撤销的告警。 */}
                   {reviewer?.independent === false && (
                     <span
-                      className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-300"
+                      className="rounded bg-amber-500/10 px-1 py-0.5 text-[11px] font-semibold text-amber-700 dark:text-amber-300"
                       title="当前验收与执行共用同一模型，结论可能存在自评偏差；换一个模型做验收更可信"
                     >
                       ⚠ 建议换验收模型
@@ -1092,7 +1193,7 @@ export function StageCard({
                       type="button"
                       disabled={planBusy}
                       onClick={() => void commitPlan(() => onReviewerReset?.())}
-                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
+                      className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[11px] text-emerald-700 hover:bg-emerald-500/10 disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-info"
                       title="清除本阶段验收方案的定制，恢复为「跟随执行方案」"
                     >
                       <RotateCcw className="h-2.5 w-2.5" /> 跟随执行
@@ -1100,7 +1201,7 @@ export function StageCard({
                   )}
                   <span
                     className={cn(
-                      "rounded px-1 py-0.5 text-[10px]",
+                      "rounded px-1 py-0.5 text-[11px]",
                       reviewer?.independent
                         ? "bg-emerald-500/10 text-emerald-700"
                         : "bg-muted text-fg-2 ring-1 ring-border"
@@ -1137,19 +1238,23 @@ export function StageCard({
             </select>
             {rvMeta && !rvMeta.installed && (
               <span
-                className="rounded bg-amber-500/10 px-1 py-0.5 text-[10px] font-semibold text-amber-700"
+                className="rounded bg-amber-500/10 px-1 py-0.5 text-[11px] font-semibold text-amber-700"
                 title={`未在 PATH 中发现 ${rvMeta.bins.join(" / ")}。安装：${rvMeta.install_hint}；也可设置环境变量 FORGE_CLI_${rvMeta.id.toUpperCase()}_BIN 或在 config/executors.yaml 的 overrides.${rvMeta.id}.bin 指定路径`}
               >
                 ⚠ 未安装
               </span>
             )}
             {rvNative ? (
-              <span
-                className="text-[10px] text-fg-3"
-                title={rvMeta?.note || "该 CLI 自带账号与模型配置，forge 不注入代理地址"}
-              >
-                · 模型由 CLI 自身配置（不经 LiteLLM 代理）
-              </span>
+              <CliModelSelect
+                cli={reviewer?.shell_cli || "claude"}
+                value={reviewer?.shell_model || ""}
+                disabled={planBusy}
+                meta={executorModels?.[reviewer?.shell_cli || "claude"]}
+                onLoad={(c) => loadExecutorModels?.(c)}
+                onRefresh={(c) => loadExecutorModels?.(c, true)}
+                onChange={(m) => void commitPlan(() => onReviewerChange?.({ shell_model: m }))}
+                ariaLabel={`${rvMeta?.label || "验收执行器"} 模型`}
+              />
             ) : (
             <>
             <span>/</span>
@@ -1202,15 +1307,27 @@ export function StageCard({
             </>
             )}
             </ModelPlanRow>
-            <p className="px-1 text-[10px] leading-5 text-fg-3">
+            <p className="px-1 text-[11px] leading-5 text-fg-3">
               选择后立即写入本需求的阶段覆盖，无需保存；改动影响下一次运行 / 重新反思，不会改写已生成的结论。
             </p>
             </div>
           </section>
 
           {/* review 阶段：未绑定可用代码库 / 采集失败时引导去绑定（绑定后范围自动解析）；
-              评审范围 4 要素会在上方标准「待确认 / 已确认事项」区随确认进度自动出现。 */}
-          {stage.id === "review" && !(reviewScope && reviewScope.ok) && (
+              评审范围 4 要素会在上方标准「待确认 / 已确认事项」区随确认进度自动出现。
+
+              评审范围要跑 git 采集（本机 200~500ms），已从主链路拆成并行加载：采集期间
+              reviewScope 还是 null，若直接按 null 判定就会先闪一句「评审需要先绑定代码库」
+              再被真实结果替换 —— 所以先给一条中性的"正在采集"，采集完再分对错。 */}
+          {stage.id === "review" && reviewScopeLoading && !(reviewScope && reviewScope.ok) && (
+            <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
+              <div className="text-[12px] leading-6 text-muted-foreground">
+                正在采集评审范围（解析代码库分支、时间窗与提交关键字）…
+              </div>
+            </div>
+          )}
+          {stage.id === "review" && !reviewScopeLoading && !(reviewScope && reviewScope.ok) && (
             <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/60 px-3 py-2">
               <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
               <div className="text-[12px] leading-6 text-foreground/90">
@@ -1221,6 +1338,39 @@ export function StageCard({
                   ? `：${reviewScope.message}`
                   : "（在「代码库」中绑定本需求的 git 仓库，填写本地路径与分支；评审将自动按整条分支 + 需求名称关键词确定范围）——点「绑定代码库」前往。"}
               </div>
+            </div>
+          )}
+
+          {/* review 阶段：评审范围 4 要素待确认时给「全部采纳建议值」。
+              这几项不写在产出文档里（独立事实源），逐项确认入口在下方正文里，但多系统时
+              有 8 项、且一旦漏一项「运行」就一直不可用——建议值本来是由绑定与需求名自动
+              解析出来的，采纳即「按解析结果评审」，需要改时间窗 / 关键字的人仍可逐项确认。 */}
+          {scopePending.length > 0 && onConfirmReviewScope && (
+            <div className="flex items-start gap-2 rounded-lg border border-brand/30 bg-brand/5 px-3 py-2">
+              <Scale className="h-4 w-4 text-brand shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 text-[12px] leading-6 text-foreground/90">
+                <span className="font-bold text-brand">评审范围待确认</span>
+                （{scopePending.length} 项：{scopePending.slice(0, 4).map((it) => it.text).join("、")}
+                {scopePending.length > 4 ? "…" : ""}）
+                ——采纳建议值即按自动解析的分支 / 本地路径 / 时间窗 / 关键词评审；
+                要改时间窗或关键字，请在下方「待确认事项」区逐项确认时填写。
+              </div>
+              <Button
+                size="sm"
+                variant="primary"
+                disabled={confirmingScope || running}
+                onClick={async () => {
+                  setConfirmingScope(true);
+                  try { await onConfirmReviewScope(); } finally { setConfirmingScope(false); }
+                }}
+                title="把 4 项评审范围按建议值一次性确认（可逐项重新确认 / 撤销）"
+                className="shrink-0"
+              >
+                {confirmingScope
+                  ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  : <Check className="h-3.5 w-3.5" />}
+                全部采纳建议值
+              </Button>
             </div>
           )}
 
@@ -1250,7 +1400,7 @@ export function StageCard({
                     title={sr?.error
                       || (st === "blocked" ? "上游阶段未确认，该系统的本阶段未启动" : `${c.name}：${c.label}`)}
                     className={cn(
-                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] border whitespace-nowrap",
+                      "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] border whitespace-nowrap",
                       st === "running" && "border-brand/40 bg-brand/10 text-brand",
                       st === "done" && "border-emerald-300 bg-emerald-50 text-emerald-700",
                       st === "error" && "border-red-300 bg-red-50 text-red-700",
@@ -1396,6 +1546,9 @@ export function StageCard({
               </Button>
             )}
 
+            {/* 主操作（运行 / 并行 / 确认）与工具操作（定制 / 驳回 / 编辑 / 全屏 / 下载）分组：
+                仅加一条 1px 分隔线表达层级，不隐藏任何按钮、不改变可达性。 */}
+            <span aria-hidden="true" className="mx-0.5 h-5 w-px shrink-0 bg-border" />
             {onCustomize && (
               <Button size="sm" variant="ghost" onClick={onCustomize} title="定制本阶段：提示词 / 模型 / 验收标准（按需求生效）">
                 <Settings2 className="h-3.5 w-3.5" /> 定制
@@ -1512,6 +1665,20 @@ export function StageCard({
           </div>
         )}
       </Modal>
+
+      {/* 产出历史（不可变版本链）：查看 / 采用 / 导出。采用后由 App 刷新阶段数据——
+          草稿指针变了，不刷新会让用户继续看着旧正文。 */}
+      {requirementId && (
+        <RevisionPanel
+          open={revisionOpen}
+          onClose={() => setRevisionOpen(false)}
+          requirementId={requirementId}
+          stageId={stage.id}
+          stageLabel={stage.label || stage.name}
+          codebaseId={stage.codebase_id || null}
+          onAdopted={onDocAdopted}
+        />
+      )}
     </div>
   );
 }

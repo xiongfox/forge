@@ -32,7 +32,7 @@ from ..stage_config import (
     REVIEWER_OVERRIDE_KEYS,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_ledger import ledger_auto_ingest_allowed
+from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
@@ -136,11 +136,15 @@ class StageOverrideReq(BaseModel):
     model: Optional[str] = None
     execution_mode: Optional[str] = None  # self(自研) / shell(执行器)；null=恢复默认
     shell_cli: Optional[str] = None       # 执行器 CLI：claude；null=恢复默认
+    # CLI 内建模型（native 执行器专用）：与上面的 model **不是同一命名空间**，
+    # model 是自研 / LiteLLM 别名（chat），shell_model 是 CLI 认的 ID（deepseek-v4-pro）。
+    shell_model: Optional[str] = None
     # ---- 验收方案（与执行方案解耦：谁判产出是否达标，可与谁写产出不同）----
     reviewer_execution_mode: Optional[str] = None  # self / shell；""=清除覆盖
     reviewer_shell_cli: Optional[str] = None       # claude；""=清除覆盖
     reviewer_provider: Optional[str] = None        # 供应商；""=清除覆盖
     reviewer_model: Optional[str] = None           # 模型；""=清除覆盖
+    reviewer_shell_model: Optional[str] = None     # CLI 内建模型（native 验收执行器）；""=清除
     acceptance: Optional[List[str]] = None   # 每项一行验收标准；null=恢复默认
     prompts: Optional[Dict[str, str]] = None  # key(main/子阶段角色) -> 提示词；null=恢复默认
     skills: Optional[List[str]] = None       # 本阶段生效技能（config/skills 目录名）；[]=不使用任何技能；null=恢复默认
@@ -205,6 +209,7 @@ async def get_stage_override(requirement_id: str, stage: str):
         "llm_overridden": bool(ov.get("provider") or ov.get("model")),
         "execution_mode": ov.get("execution_mode"),
         "shell_cli": ov.get("shell_cli"),
+        "shell_model": ov.get("shell_model"),
         "execution_mode_default": orchestrator.get_stage(stage).get("execution_mode")
         or ("shell" if orchestrator.get_stage(stage).get("kind") == "claude_code" else "self"),
         "shell_cli_default": orchestrator.get_stage(stage).get("shell_cli")
@@ -222,6 +227,7 @@ async def get_stage_override(requirement_id: str, stage: str):
             "shell_cli": rv_cli,
             "provider": rv_provider,
             "model": rv_model,
+            "shell_model": rv_meta.get("shell_model") or "",
             "source": rv_meta.get("source"),
             "source_label": rv_meta.get("source_label"),
             "independent": rv_meta.get("independent"),
@@ -244,9 +250,18 @@ async def save_stage_override(requirement_id: str, stage: str, body: StageOverri
     某字段传 JSON null 表示清除该覆盖（恢复默认）。"""
     await _require_requirement_access(request, requirement_id)
     try:
-        orchestrator.get_stage(stage)
+        stage_def = orchestrator.get_stage(stage)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    # 验收标准是反思的判定基准：保存前后各取一次生效值，真的变了才让旧反思失效
+    # （同值保存 / 只改提示词技能都不该产生一条「反思已过期」黄条）。
+    before_acceptance: Optional[List[str]] = None
+    if body.acceptance is not None:
+        try:
+            before_acceptance = list(
+                await orchestrator._effective_acceptance(stage_def, requirement_id) or [])
+        except Exception as e:  # noqa: BLE001 —— 取不到就不判，不误标
+            logger.warning(f"读取生效验收标准失败（保存前），跳过反思失效判定: {e}")
     patch: Dict[str, Any] = {}
     # 注意：provider/model/acceptance/prompts 为 Optional；用 _has 区分「未传」与「传 null」
     if body.provider is not None:
@@ -260,14 +275,20 @@ async def save_stage_override(requirement_id: str, stage: str, body: StageOverri
     if body.shell_cli is not None:
         # 仅允许白名单 CLI；空字符串视为清除覆盖
         sc = (body.shell_cli or "").strip()
-        # 白名单由执行器注册表派生（claude / workbuddy / qoder / trae / dsh）
+        # 白名单由执行器注册表派生（claude / codebuddy / trae / dsh）
         patch["shell_cli"] = sc if sc in SHELL_CLIS else None
+    if body.shell_model is not None:
+        # CLI 内建模型：不做白名单（各 CLI 的模型 ID 无法在 forge 侧穷举，
+        # 也不能用 LiteLLM 别名表校验），空字符串 = 清除覆盖 → 回落到 CLI 默认模型
+        sm = (body.shell_model or "").strip()
+        patch["shell_model"] = sm or None
     # 验收方案（reviewer_*）：空字符串 / 非白名单值 → 清除该字段（恢复向外回落）
     for field, allowed in (
         ("reviewer_execution_mode", ("self", "shell")),
         ("reviewer_shell_cli", SHELL_CLIS),
         ("reviewer_provider", None),
         ("reviewer_model", None),
+        ("reviewer_shell_model", None),
     ):
         val = getattr(body, field)
         if val is None:
@@ -295,7 +316,20 @@ async def save_stage_override(requirement_id: str, stage: str, body: StageOverri
         rec = await db.save_stage_override(requirement_id, stage, patch)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"保存覆盖失败: {e}")
-    return {"success": True, "stage": stage, "requirement_id": requirement_id, "override": rec}
+    # 判定基准变了 → 既有反思不再代表当前判定，标记过期（确认门会引导「重新反思」）。
+    # 复用与「产出被人工编辑」同一条通道，不新造状态；界面上的黄条与入口随之出现。
+    invalidated = 0
+    if before_acceptance is not None:
+        try:
+            after_acceptance = list(
+                await orchestrator._effective_acceptance(stage_def, requirement_id) or [])
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"读取生效验收标准失败（保存后），跳过反思失效判定: {e}")
+            after_acceptance = None
+        if after_acceptance is not None and after_acceptance != before_acceptance:
+            invalidated = await state.mark_reflection_stale(requirement_id, stage)
+    return {"success": True, "stage": stage, "requirement_id": requirement_id,
+            "override": rec, "reflection_invalidated": invalidated}
 
 
 
@@ -304,11 +338,30 @@ async def save_stage_override(requirement_id: str, stage: str, body: StageOverri
 async def delete_stage_override(requirement_id: str, stage: str, request: Request = None):
     """清除某需求某阶段的全部定制，恢复 sdlc.yaml 默认。"""
     await _require_requirement_access(request, requirement_id)
+    # 清除覆盖也会让验收标准回落默认（判定基准变更）→ 与保存同口径比较前后生效值
+    stage_def, before_acceptance = None, None
+    try:
+        stage_def = orchestrator.get_stage(stage)
+        before_acceptance = list(
+            await orchestrator._effective_acceptance(stage_def, requirement_id) or [])
+    except Exception as e:  # noqa: BLE001 —— 取不到就不判，不误标
+        logger.warning(f"读取生效验收标准失败（清除前），跳过反思失效判定: {e}")
     try:
         await db.delete_stage_override(requirement_id, stage)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清除覆盖失败: {e}")
-    return {"success": True, "stage": stage, "requirement_id": requirement_id, "customized": False}
+    invalidated = 0
+    if stage_def is not None and before_acceptance is not None:
+        try:
+            after_acceptance = list(
+                await orchestrator._effective_acceptance(stage_def, requirement_id) or [])
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"读取生效验收标准失败（清除后），跳过反思失效判定: {e}")
+            after_acceptance = None
+        if after_acceptance is not None and after_acceptance != before_acceptance:
+            invalidated = await state.mark_reflection_stale(requirement_id, stage)
+    return {"success": True, "stage": stage, "requirement_id": requirement_id,
+            "customized": False, "reflection_invalidated": invalidated}
 
 
 

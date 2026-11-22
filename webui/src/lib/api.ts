@@ -21,6 +21,15 @@ export interface Requirement {
   references?: RequirementReference[];
   // 协作人员：users 表 record id 列表（谁参与本需求）。
   collaborators?: string[];
+  // intake 澄清轮：独立于 content 的澄清字段（创建「标题型需求」时自动生成）。
+  clarification?: Clarification;
+}
+
+/** intake 澄清轮字段：questions 为题，answers 为 {key: 文本}，status=pending/answered/skipped。 */
+export interface Clarification {
+  questions: { key: string; label: string; question: string }[];
+  answers: Record<string, string>;
+  status: "pending" | "answered" | "skipped";
 }
 
 // 需求级引用：两种类型
@@ -46,6 +55,58 @@ export interface RequirementReference {
   snapshot?: ReferenceSnapshot; // kind=url：服务端预取的快照缓存（注入 prompt 的是快照正文而非裸 URL）
 }
 
+/**
+ * 需求流程编排的健康度（GET /api/stages 随阶段总览下发）。
+ * 后端读有效管道 + 原始 needs 声明判定；ok=false 表示用户配的节点 / 依赖
+ * 被静默收敛（空流程、自指、悬空 / 后序上游、环、子阶段 DAG 非法）。
+ */
+export interface PipelineHealthIssue {
+  code: string;
+  message: string;
+  stage?: string;
+  upstream?: string;
+}
+export interface PipelineHealth {
+  ok: boolean;
+  issues: PipelineHealthIssue[];
+}
+
+/**
+ * 「最近一次运行」的归一化结果（后端 forge/store/runs_store.py:summarize_run 产出）。
+ *
+ * 这是运行维度的结论，与阶段产出状态（StageInfo.status：未运行 / 草稿待确认 /
+ * 已确认 / 已驳回）**正交**：一次失败运行不会把阶段状态改成「已驳回」，
+ * 但它必须留痕——否则失败只剩一枚 3 秒 toast，事后无从追问「为什么失败、试了几次」。
+ */
+export interface RunSummary {
+  /** 归一化结论（后端唯一事实源，前端不自行组合 status/outcome） */
+  result:
+    | "running"
+    | "success"
+    | "partial"
+    | "degraded"
+    | "failed"
+    | "blocked"
+    | "cancelled"
+    | "interrupted"
+    | "unknown";
+  status?: string | null;
+  outcome?: string | null;
+  /** 失败归因（后端 10 值闭集之一）；中断不带此字段 */
+  failure_reason?: string | null;
+  /** 失败细节（截断后的原始信息） */
+  reason_detail?: string | null;
+  /** 被拦截的类型（如契约台账） */
+  blocked_type?: string | null;
+  attempt_no?: string | null;
+  /** 该阶段累计尝试次数（去重 attempt_no 条数） */
+  attempts: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  /** 耗时（毫秒）；起止时间缺失时为 null，不猜不填 0 */
+  duration_ms?: number | null;
+}
+
 export interface StageInfo {
   id: string;
   order: number;
@@ -59,6 +120,9 @@ export interface StageInfo {
   input_doc_types: string[];
   status: StageStatus;
   has_draft: boolean;
+  // 最近一次运行的归一化结果（失败 / 中断 / 被拦截的痕迹据此常驻在卡片上）；
+  // 无运行历史时为 null。字段含义见 RunSummary。
+  last_run?: RunSummary | null;
   confirmed_at?: string;
   confirmed_by?: string;
   stale?: boolean;
@@ -71,6 +135,11 @@ export interface StageInfo {
   // 本阶段产出所基于的代码库（系统）id：多代码库需求下阶段按系统运行，前端据此按系统
   // 计算进度（胶囊状态：等待执行 / 进行中 / 全部完成）。旧数据或未指定系统时为 null。
   codebase_id?: string | null;
+  /**
+   * 产出署名（谁 / 哪个节点 / 哪个模型 / 第几版）。
+   * 为 null 表示**没有版本记录**（历史数据或单机直跑），不要渲染成「第 0 版」。
+   */
+  doc_meta?: DocMeta | null;
   runnable: boolean;
   gate_missing: string[];
   // 上游阶段（input_doc_types）中仍未确认的待确认事项：确认本阶段前的门禁。
@@ -100,6 +169,12 @@ export interface StageInfo {
   // 由运行入口的定制弹窗或卡片模式徽章展示；执行器时模型由 CLI 后端决定，不在此展示下拉。
   execution_mode?: string;
   shell_cli?: string;
+  /**
+   * 执行器 CLI 的内建模型（native 执行器专用，如 `deepseek-v4-pro`）。
+   * 与 `model` 是两套命名空间：`model` 是自研 / LiteLLM 别名（`chat`），
+   * 传给 codebuddy 之类的 CLI 会被当未知模型拒绝。
+   */
+  shell_model?: string;
   // 验收方案（谁判本阶段产出是否达标）：执行器 / 供应商 / 模型 + 来源。
   // 与上面的 provider / model / execution_mode（执行方案）相互独立——执行方案决定谁写产出，
   // 验收方案决定谁判产出。source: requirement=需求定制 / stage=阶段定义 /
@@ -109,6 +184,8 @@ export interface StageInfo {
     shell_cli?: string | null;
     provider?: string;
     model?: string;
+    /** 验收侧 CLI 内建模型（native 验收执行器）；空 = 跟随该 CLI 的默认模型 */
+    shell_model?: string;
     source?: string;
     source_label?: string;
     independent?: boolean;
@@ -287,12 +364,33 @@ export interface PendingItem {
   custom_hint?: string;
 }
 
+// 绑定代码库的本地实况（后端算，不是存的）。
+// 上一版前端把「local_path 非空」当成「本地就绪」：绑着 yas-master_yeshang、工作区停在
+// yas-master_jpy 时界面照样一片绿，台账拿错分支核验却没有任何痕迹。
+export type LocalRepoState =
+  | "no_path"          // 未配置本地路径
+  | "missing"          // 路径不存在
+  | "not_git"          // 不是 git 仓库
+  | "branch_missing"   // 绑定分支在本地/远端都不存在
+  | "branch_mismatch"  // 检出分支 ≠ 绑定分支（核验读的不是这份代码）
+  | "detached"         // HEAD 游离
+  | "ready";
+
+export interface CodebaseLocalState {
+  state: LocalRepoState;
+  local_branch?: string;   // 实际检出的分支
+  bound_branch?: string;   // 绑定里写的分支
+  path?: string;
+  note?: string;           // 一句话说清「为什么不可信 / 该怎么办」
+}
+
 export interface CodebaseBinding {
   id: string;
   name: string;
   git_url: string;
   branch?: string;
   local_path?: string;
+  local_state?: CodebaseLocalState;
   // 系统负责人（协作人 user id 或展示名）；团队协作场景下每个代码库有各自负责人。
   // 前端胶囊系统条据此展示负责人头像、并作为 stale 通知归属。
   owner?: string;
@@ -303,6 +401,28 @@ export interface CodebaseBinding {
 // 需求级共享产物：由各系统 Research 的「跨代码库数据交互」章节归并而来，条目级确认后放行下游。
 // 状态：draft=待确认 / conflict=两侧描述不一致（争议）/ confirmed=已确认。
 export type LedgerEntryStatus = "draft" | "conflict" | "confirmed";
+
+// 一条契约的结论（后端 verdict.evaluate 产出，读一次算一次）。
+// 全表只有这一个判据：state 三选一 + 一句原因 + 一句动作，界面不再并排渲染
+// 准入 / 置信度 / 缺口 / 悬空 / 准入待重判 五套徽标。
+export interface LedgerVerdict {
+  state: "confirmed" | "pending" | "problem";
+  label: string;                    // 已确认 / 待确认 / 有问题
+  reason: string;                   // 一句话说清为什么
+  action: string;                   // 该做什么（已确认时为空）
+  iface: {
+    kind: string;                   // rest / mq / rpc / ""（识别不出）
+    key: string;
+    verified: boolean | null;       // null = 无从核实（不是「不存在」）
+    note: string;
+  };
+  sides: Record<string, { name: string; code: boolean }>;
+  caller: { id: string; name: string };
+  callee: { id: string; name: string };
+  dangling: boolean;                // 对端系统未绑定代码库
+  stale_bindings?: { name: string; state: LocalRepoState; local_branch?: string; bound_branch?: string }[];
+  confirmed_by: "human" | "code" | "";  // 谁背的书
+}
 
 export interface LedgerEntry {
   id: string;                       // 条目 ID：路径编码 C-<流码>.<系统路由>.<接口码>（前缀即上游依赖；旧条目可能是 C-序号）
@@ -331,16 +451,100 @@ export interface LedgerEntry {
   // 悬空：对端系统（peer_id）已不在绑定代码库列表中——无法在 forge 内闭环，
   // 不投影进任何系统报告、不拦门禁，前端给出提醒，仍作为事实源展示给人工。
   dangling?: boolean;
+  // 以下派生字段由后端统一计算（前端不得本地推导，否则会与门禁口径漂移）
+  needs_action?: boolean;           // 仍需人工拍板（含悬空条目的「接受契约」）
+  blocking?: boolean;               // 是否拦门禁（悬空条目不拦）
+  confidence?: "both_sides_code" | "adjudicated" | "single_side" | "conflict";
+  missing?: string[];               // 还差什么才能自动闭环（方向 / 某侧代码依据 / 某维度待确认）
+  both_sides_code?: boolean;        // 双方系统代码都已佐证
+  // 接口声明能否在绑定代码库里核到：true=核到；false=所有可查库都没有（疑似杜撰）；
+  // null/缺省=无法判定（库未 clone / 识别不出接口形态）。false 时不自动闭环、不可施工式采用。
+  iface_verified?: boolean | null;
+  // 准入通道（bilateral / designed / external / unverifiable / accepted）：
+  // 说明这条凭什么算契约。designed=本轮新增、external=外部系统，二者没有代码可核属正常。
+  admission?: string;
+  // 该准入结论是**读侧补算**的（旧条目没有这个字段）：条目仍留在契约表里，
+  // 「重建台账」才会真正按准入把它搬进候选池
+  admission_pending?: boolean;
+  // 代码反推的方向（哪侧是 Feign Client / producer）
+  code_direction?: { caller?: { id: string; name: string }; callee?: { id: string; name: string } } | null;
+  // 双侧结论来自哪条证据链："" / 缺省 = 代码索引命中；"sdk" = 被调方发布的 SDK 请求类
+  // （调用方源码里没有 URL 字面量，靠「引用了哪个请求类」补齐调用方一侧）
+  // 旧口径遗留：状态=已确认，但既无双方代码佐证、也无人工背书（机器自证）。
+  // 只作提示，不改状态——走一次「校准」重判即可修正。
+  rejudge_needed?: boolean;
+  // 台账尚未定稿（还有绑定系统没跑完 research）：只影响投影措辞的保守程度，
+  // **不再压低条目结论**（上一版据此把已确认条目显示成「单侧待确认」，与事实相反）。
+  provisional?: boolean;
+  // 与需求的相关性（后端判，见 ledger/chain.py）：主判据是**需求链路**——
+  // research 声明的 `flow X = A → B → C` 就是本需求的实现路径，落在链路上的交互即相关。
+  // 没有链路声明时才退回标题特征词兜底（scope_basis = "title"）。
+  // out = 不在需求链路上：默认折叠、不计入门禁与概览，可一键「纳入范围」。
+  scope?: "in" | "out" | "unknown";
+  scope_reason?: string;
+  scope_matched?: string[];
+  /** 判据来源：chain = 需求链路 / title = 标题特征词兜底 */
+  scope_basis?: "chain" | "title";
+  /** 落在哪条链路、第几跳（无链路归属时缺省） */
+  scope_chain?: { name: string; hop?: string; nodes?: string };
+  /** 人工改判过（重新归并不覆盖） */
+  scope_locked?: boolean;
+  // 结论（唯一读模型）：state 三态 + 原因 + 动作
+  verdict?: LedgerVerdict;
+  state?: "confirmed" | "pending" | "problem";
+}
+
+// 需求链路（research 显式声明的业务流 `flow X = A → B → C`）：
+// nodes = 节点并集，topo = 主变体拓扑（不拼凑变体），variants = 各系统的写法。
+export interface LedgerScopeChain {
+  name: string;
+  nodes: string[];
+  topo: string;
+  variants?: string[];
+  systems?: string[];
+  sources?: string[];
+  hops?: number;
+}
+
+// 系统对覆盖：多库场景下每个有向系统对的契约数与状态分布（零契约的对也列出，只提示不拦）
+export interface LedgerCoverageRow {
+  caller: string;
+  callee: string;
+  caller_id: string;
+  callee_id: string;
+  total: number;
+  confirmed: number;
+  pending: number;
+  conflict: number;
+}
+
+// 疑似重复：同一交互被两侧用不同叫法记成两条（只提示，合并仍走人工「合并接口」）
+export interface LedgerSuspect {
+  a: string;
+  b: string;
+  a_iface: string;
+  b_iface: string;
+  shared: string[];
+  reason: string;
 }
 
 export interface InteractionLedger {
   enabled: boolean;
+  /** 生效管道里实际消费台账的阶段数（ledger_mode != off）。全部 off / 全局关闭为 0。
+   *  主看板「跨系统契约」入口据此隐藏；旧后端不返回该字段时前端按 enabled 兼容显示。 */
+  active_stages?: number;
   stage: string;
   virtual: true;
   status: string;                   // draft / confirmed / pending
   revision: number;
   content: string;
   entries: LedgerEntry[];
+  // 三态计数（与门禁同口径）：概览条不再自己数 status / confidence
+  counts?: { confirmed: number; pending: number; problem: number };
+  // 候选池：还不能算契约的线索（只有一侧命中 / 有库未 clone / 两侧都查不到）。
+  // 不投影、不拦门禁、不能被确认；人工可「转正」或「忽略」，代码补齐后下次入账自动转正。
+  candidates?: LedgerCandidate[];
+  candidate_count?: number;
   systems: { id: string; name: string }[];
   total: number;
   unclosed: number;
@@ -357,6 +561,54 @@ export interface InteractionLedger {
   removed_count?: number;
   // 当前绑定代码库 id 集合（前端据此判断条目是否「对端未绑定」= 悬空）
   bound_system_ids?: string[];
+  // 代码核验的可信前提：非空说明有条绑定的本地检出与绑定分支不一致（或分支不存在 /
+  // HEAD 游离）。这时「核到 / 没核到」都只算参考——面板顶部要挂横幅说明，不能让结论自己撒谎。
+  // 相关性判据与折叠条数：主判据是需求链路（chains），terms 只在无链路时兜底
+  scope?: {
+    terms?: { name?: string; core?: string[]; usable?: boolean; basis?: "chain" | "title" };
+    /** 需求链路（research 声明的业务流）：台账按它分组、按跳数归属 */
+    chains?: LedgerScopeChain[];
+    out?: number;
+    in?: number;
+    /** 人工改判过的条目数 */
+    locked?: number;
+  };
+  binding_health?: {
+    id: string; name: string; state: LocalRepoState;
+    local_branch?: string; bound_branch?: string; note?: string;
+  }[];
+  // 多库专用：系统对覆盖矩阵（零契约的有向对也返回，用于提示「可能是漏调研」）
+  coverage?: LedgerCoverageRow[];
+  // 疑似重复条目对：同一交互两侧叫法不同导致没归并（提示人工合并）
+  suspects?: LedgerSuspect[];
+  // 定稿阶段（时序闸门）：provisional = 还有绑定系统没调研完，条目只有单侧依据、
+  // 不允许自动闭环、下游阶段被拦（blocked_by=ledger_provisional）；
+  // frozen = 全部系统调研完成，可做终局判定与人工确认。
+  phase?: "provisional" | "frozen";
+  phase_reason?: string;            // disabled / single_system 等「为什么恒为 frozen」
+  pending_systems?: { id: string; name: string }[];   // 还没完成来源阶段调研的绑定系统
+  bound_systems?: number;
+  source_stage?: string;            // 台账来源阶段（默认 research）
+  frozen_at?: string | null;
+}
+
+/** 台账候选条目（admission = single / unreadable / absent） */
+export interface LedgerCandidate {
+  id: string;                       // K-xxxxxxxx（内容指纹派生，稳定）
+  iface: string;
+  detail?: string;
+  admission: "single" | "unreadable" | "absent";
+  admission_label?: string;
+  admission_reason?: string;
+  file?: string;
+  source?: string;
+  source_id?: string;
+  peer?: string;
+  peer_id?: string;
+  systems?: string[];
+  evidence?: string[];
+  first_seen_at?: string;
+  updated_at?: string;
 }
 
 // 评审范围（review 阶段）：从需求绑定的代码库自动确定——整条分支 + 需求名称关键词匹配。
@@ -394,10 +646,25 @@ export interface ReviewScope {
   total_commit_count?: number;
   total_diff_chars?: number;      // 仅 collect 接口返回
   truncated?: boolean;
-  // 评审范围确认门禁：build 结束后，4 个要素（代码分支 / 本地代码库地址 / 代码时间范围 /
+  // 评审范围确认门禁：上游确认后，4 个要素（代码分支 / 本地代码库地址 / 代码时间范围 /
   // 提交记录匹配关键字）须用户确认后方可运行评审。绑定变更导致签名不一致时自动回退为 false。
   confirmed?: boolean;
   confirmed_at?: string;
+  // 4 项待确认事项本身（多系统时每库 4 项）。带 confirmed 标记：运行门禁被拦时前端据此
+  // 说清「还差哪几项」，而不是甩一句「范围尚未确认」让人去找。
+  items?: ReviewScopeItem[];
+}
+
+/**
+ * 评审范围事项：与阶段待确认事项同构（text / suggestion / impact / custom_hint），
+ * 另带 `scope_key`（类别：branch / local_path / time_range / keywords）与已确认标记。
+ * 它是**独立事实源**——不写在阶段产出文档里，所以既不能靠解析 `- [ ]` 得到，
+ * 也不能靠刷新正文来更新确认状态。
+ */
+export interface ReviewScopeItem extends PendingItem {
+  scope_key: string;
+  confirmed?: boolean;
+  confirmed_at?: string | null;
 }
 
 // 评审发现（从评审报告抽取「静态审查问题清单」的结构化条目 + 逐条采纳修复状态）
@@ -463,6 +730,26 @@ export interface StageTemplateFieldView<T> {
   customized: boolean;
 }
 
+/** 执行配置字段的默认值 / 模板值视图（template=null=未定制）。 */
+export interface StageTemplateExecFieldView<T> {
+  default: T;
+  template: T | null;
+  customized: boolean;
+}
+
+/** 阶段模板执行配置块：执行角色（单独）+ 执行器/模型 + 反思验收方案（新建需求时播种）。 */
+export interface StageTemplateExecView {
+  roles: StageTemplateExecFieldView<string[]>;
+  execution_mode: StageTemplateExecFieldView<string>;
+  shell_cli: StageTemplateExecFieldView<string>;
+  provider: StageTemplateExecFieldView<string>;
+  model: StageTemplateExecFieldView<string>;
+  reviewer_execution_mode: StageTemplateExecFieldView<string>;
+  reviewer_shell_cli: StageTemplateExecFieldView<string>;
+  reviewer_provider: StageTemplateExecFieldView<string>;
+  reviewer_model: StageTemplateExecFieldView<string>;
+}
+
 export interface StageTemplateEntry {
   stage_id: string;
   name: string;
@@ -472,7 +759,21 @@ export interface StageTemplateEntry {
   placeholders?: StageTemplatePlaceholder[];
   acceptance: StageTemplateFieldView<string[]>;
   skills: StageTemplateFieldView<string[]>;
+  /** 执行配置（角色 / 执行器 / 模型）；旧后端无此字段时为 undefined，UI 隐藏区块 */
+  exec?: StageTemplateExecView;
+  /** 子阶段角色绑定（仅 multi_doc；key=子阶段 role）：有值 → 角色绑定按子阶段维度渲染；
+   *  null/undefined → 按阶段级 roles 绑定。 */
+  phase_roles?: Record<string, StageTemplatePhaseRoleView> | null;
   customized: boolean;          // 任一内容字段相对默认有定制
+}
+
+/** 单个子阶段的角色绑定视图：default=子阶段声明角色，template=模板绑定的新角色。 */
+export interface StageTemplatePhaseRoleView {
+  label: string;
+  role: string;               // 子阶段键（提示词存储键 / {phase.*} 锚点，不可改）
+  default: string;
+  template: string | null;
+  customized: boolean;
 }
 
 export interface StageTemplateList {
@@ -492,6 +793,20 @@ export interface ProviderInfo {
   proxy_url?: string;     // 代理地址（LiteLLM 代理，默认 http://127.0.0.1:4000/v1）
   provider_url?: string;  // 供应商真实地址
   route?: string;         // 生效路由：proxy / provider
+  context_limit?: number | null;  // 上下文窗口（tokens）；null / 缺省 = 未配置
+  max_tokens?: number | null;     // 单次输出上限（tokens，自研路径）
+  max_output_tokens?: number | null;  // 输出上限（tokens，执行器后端 claude_cli 专用）
+}
+
+/** 内置角色（角色人格管理 + 自定义阶段关联下拉用）。人格由管理员维护。 */
+export interface RoleInfo {
+  name: string;             // 角色 id（不可改：提示词文件名 / 覆盖键 / 依赖图键）
+  label?: string;           // 中文名（agents.yaml label；缺失时后端回落为 name）
+  has_persona: boolean;     // 是否有非空人格
+  system_prompt: string;    // 人格全文（仅管理员界面展示/编辑）
+  allowed_tools?: string[]; // 工具白名单（dev_engineer 等 shell 角色）
+  used_by_stages: string[]; // 关联的内置阶段 id
+  builtin: boolean;
 }
 
 /**
@@ -515,6 +830,46 @@ export interface ExecutorInfo {
   routes_via_proxy: boolean;
   env_kind: string;            // anthropic / native
   note?: string;
+  /** 该 CLI 是否接受命令行指定模型（dsh headless 为 false —— 前端不该给假下拉） */
+  supports_model_selection?: boolean;
+  /** 传模型用的开关（--model / -m），仅作展示与提示 */
+  model_flag?: string;
+  /** 清单探测方式：help / cli / none / proxy */
+  models_probe?: string;
+  /** 拿不到清单 / 该留空时的说明 */
+  model_hint?: string;
+  /**
+   * 该 CLI 是否有自定义端点入口（能力，不代表在用）。
+   * 有能力且有 gateway_enabled = 服从 forge 的 LiteLLM 代理与 providers.yaml 模型目录。
+   */
+  supports_gateway?: boolean;
+  /** 是否走 forge 的 LiteLLM 代理：默认 true，仅显式 use_gateway:false 关闭 */
+  gateway_enabled?: boolean;
+  /** 网关注入用到的环境变量维度（base_url / api_key / model），仅作提示 */
+  gateway_env_keys?: string[];
+  /** 网关注入通道：env（codebuddy）/ config-args（trae）/ profile-patch（dsh） */
+  gateway_inject?: string;
+}
+
+/**
+ * 某个执行器的**内建模型**清单（`GET /api/executors/{id}/models`）。
+ *
+ * 与 providers 目录里的模型是两套命名空间：这里是 CLI 自己认识的 ID
+ * （deepseek-v4-pro、custom-local:chat），那里是 LiteLLM 别名（chat、qwen3:14b）。
+ * 填错一侧 CLI 会直接以「未知模型」拒绝。
+ */
+export interface ExecutorModels {
+  executor: string;
+  label: string;
+  installed: boolean;
+  executable: string;
+  supports_model_selection: boolean;
+  model_flag: string;
+  models: { id: string; label: string; source: string }[];
+  /** help / cli（枚举成功）· proxy（走 LiteLLM，不在这里选）· none（无法枚举） */
+  source: string;
+  error: string;
+  hint: string;
 }
 
 export interface ProviderDetail {
@@ -529,6 +884,22 @@ export interface ProviderDetail {
   api_key_masked: string;   // 脱敏后的密钥（首尾各 4 位）；空串=未配置
   default_model: string;
   models: string[];
+  context_limit?: number | null;  // 上下文窗口（tokens）；null / 缺省 = 未配置
+  max_tokens?: number | null;     // 单次输出上限（tokens）
+  max_output_tokens?: number | null;  // 执行器后端专用输出上限（可编辑，见执行器后端预算区块）
+}
+
+/** 上游网关手工探测结果（POST /api/providers/{name}/probe）。
+ * reason 是稳定的机器码，hint 是可直接展示给用户的原因说明；后端不回显密钥。 */
+export interface ProviderProbeResult {
+  ok: boolean;
+  reason: "ok" | "no_target" | "timeout" | "unreachable" | "no_db_connection"
+        | "auth_error" | "model_not_found" | "upstream_error" | "http_error" | string;
+  hint: string;
+  status: number | null;
+  latency_ms: number | null;
+  target: string;   // 脱敏后的上游地址
+  label: string;
 }
 
 // ============ 认证：令牌管理 + 全局请求拦截 ============
@@ -706,12 +1077,36 @@ export interface PipelineStageConfig {
   skills?: string[];
   shell_cli?: string;
   confirm_without_run?: boolean;
+  /**
+   * 跨系统契约台账参与模式（生效值，后端按「需求覆盖 > 阶段定义 > 全局」解析）：
+   * off=不涉及（不注入投影、不拦门禁）/ consume=只读对齐（注入但不拦）/ require=强制对齐。
+   */
+  ledger_mode?: LedgerMode;
+  /** 本需求是否显式写过覆盖（true=编排里配过；false=跟随阶段定义 / 全局默认） */
+  ledger_mode_declared?: boolean;
+}
+
+/**
+ * 跨系统契约台账参与模式。不是所有阶段都需要契约台账：
+ * 调研 / 规划 / 设计要对齐契约，构建 / 评审 / 测试多半只是按契约执行与复核。
+ */
+export type LedgerMode = "off" | "consume" | "require";
+
+/** 流程编排面板顶部用的台账全局口径（全局关闭时阶段开关只读）。 */
+export interface PipelineLedgerMeta {
+  enabled: boolean;
+  gate: boolean;
+  source_stage: string;
+  modes: LedgerMode[];
+  labels: Record<LedgerMode, string>;
 }
 
 export interface PipelineConfig {
   stages: PipelineStageConfig[];
   disabled: string[];
   custom: string[];
+  /** 台账全局口径；旧后端不返回时按「未启用」展示，不阻塞面板 */
+  ledger?: PipelineLedgerMeta;
   catalog: { id: string; order: number; name: string; label: string }[];
 }
 
@@ -732,7 +1127,10 @@ export interface CustomStagePayload {
   acceptance: string[];
   // 不提交 input_doc_types：阶段依赖由后端按编排顺序即时推导，不在新建时固定
   doc_type?: string;
+  /** 关联的内置角色（执行 agent 人设，管理员在角色管理里维护人格） */
   roles?: string[];
+  /** 阶段级人格覆盖（doc 阶段有效）：优先于关联角色的人格 */
+  persona_override?: string;
   skills?: string[];
   shell_cli?: string;
   required_sections?: Record<string, unknown>[];
@@ -867,8 +1265,19 @@ export interface FanoutResult {
   already_running: FanoutSystem[];
   /** 上游未确认而被拦下的系统（不会启动运行） */
   blocked: FanoutBlockedSystem[];
+  /** 被别的执行占着需求锁、未启动的系统（message 由后端给出，前端不拼装） */
+  locked: FanoutLockedSystem[];
   /** 本次参与扇出的系统总数 */
   total: number;
+}
+
+/** 扇出时因需求锁被占而未启动的系统。 */
+export interface FanoutLockedSystem {
+  codebase_id: string | null;
+  name: string;
+  /** 占用说明（后端 lock_message 唯一实现） */
+  message?: string;
+  holder?: RequirementLock | null;
 }
 
 /** 单系统运行状态：idle=从未运行（含已清理），blocked=门禁拦截未真正执行。 */
@@ -934,6 +1343,21 @@ export const api = {
     return (await r.json()).requirement as Requirement;
   },
 
+  // intake 澄清轮：提交答案（answers 为 {key: 文本}）或跳过（skip=true）。
+  updateClarification: async (
+    requirementId: string,
+    answers: Record<string, string> | null,
+    skip: boolean,
+  ) => {
+    const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}/clarification`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ answers, skip }),
+    });
+    if (!r.ok) throw new Error(await errDetail(r, `提交澄清失败 ${r.status}`));
+    return (await r.json()).requirement as Requirement;
+  },
+
   // 一步式「上传文档 → 新建需求」：创建主记录 + 文档落盘原子完成，不再有两步式中间态。
   // file 字段是浏览器侧已转换为 Markdown 的纯文本；sourceNames 仅用于标题兜底与日志。
   createRequirementFromDoc: async (
@@ -976,6 +1400,8 @@ export const api = {
         stages: d.stages as StageInfo[],
         codebaseStatuses: (d.codebase_statuses || {}) as Record<string, "done" | "running" | "waiting">,
         currentCodebaseId: (d.current_codebase_id ?? null) as string | null,
+        // 旧后端缺字段时回落 null：工作台不显示横幅，保持升级期兼容
+        pipelineHealth: (d.pipeline_health ?? null) as PipelineHealth | null,
       })
     ),
 
@@ -1022,6 +1448,16 @@ export const api = {
   bulkSetStageNeeds: (requirementId: string, mode: "chain" | "clear") =>
     jreq("POST", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/needs/bulk`,
       { mode }).then((d) => d as PipelineConfig),
+
+  /**
+   * 设置某阶段参与跨系统契约台账的模式（off / consume / require；null = 恢复默认）。
+   *
+   * 不是所有阶段都需要契约台账：build / review / test 往往只是「按已有契约执行 / 复核」，
+   * 对它们用 require 会把确认反复卡在台账面板上；off 则连投影都不注入。
+   */
+  setStageLedgerMode: (requirementId: string, stageId: string, mode: LedgerMode | null) =>
+    jreq("PUT", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/ledger-mode`,
+      { stage_id: stageId, mode }).then((d) => d as PipelineConfig),
 
   createCustomStage: (requirementId: string, payload: CustomStagePayload) =>
     jreq("POST", `/api/requirements/${encodeURIComponent(requirementId)}/pipeline/stages`, payload)
@@ -1146,11 +1582,14 @@ export const api = {
 
   // F5 重新反思：产出被编辑 / 重跑后既有反思过期 → 仅基于当前产出重跑反思（不改写产出、不进迭代），
   // 返回的 reflection 即最新判定。前端据此清掉「反思已过期」黄条并刷新反思面板。
+  // 该请求后端要等 LLM（本地 Ollama 冷加载 + 长提示词预填充）跑完才返回，耗时可达数分钟
+  // （providers.yaml 已把 ollama 读超时放宽到 600s）；前端套用默认 60s 超时必然早于后端中断，
+  // 故 forgeTimeoutMs=0 豁免，改由按钮 loading 态 + 后端自身超时兜底。
   reReflect: async (requirementId: string, stage: string, codebaseId?: string | null) => {
     const r = await fetch(
       `/api/stages/${encodeURIComponent(stage)}/re-reflect?requirement_id=${encodeURIComponent(requirementId)}` +
         (codebaseId ? `&codebase_id=${encodeURIComponent(codebaseId)}` : ""),
-      { method: "POST" }
+      { method: "POST", forgeTimeoutMs: 0 } as ForgeRequestInit
     );
     const body = await r.json().catch(() => ({}));
     if (!r.ok) {
@@ -1194,11 +1633,19 @@ export const api = {
   listModels: (name: string) =>
     jget(`/api/providers/${name}/models`).then((d) => d.models as string[]),
 
+  /**
+   * 某执行器的内建模型清单。`refresh` 绕过后端进程内缓存（换账号登录 / 改自定义模型后用）。
+   * 后端探测失败时返回空清单 + error/hint，不会抛 500。
+   */
+  listExecutorModels: (cli: string, refresh = false) =>
+    jget(`/api/executors/${encodeURIComponent(cli)}/models${refresh ? "?refresh=true" : ""}`)
+      .then((d) => d as ExecutorModels),
+
   // ---- 供应商配置维护（base_url / api_key / default_model）----
   getProvider: (name: string) =>
     jget(`/api/providers/${encodeURIComponent(name)}`).then((d) => d as ProviderDetail),
 
-  saveProvider: async (name: string, patch: { api_key?: string; default_model?: string; provider_url?: string; label?: string; category?: string; models?: string[] }) => {
+  saveProvider: async (name: string, patch: { api_key?: string; default_model?: string; provider_url?: string; label?: string; category?: string; models?: string[]; context_limit?: number; max_tokens?: number; max_output_tokens?: number }) => {
     const r = await fetch(`/api/providers/${encodeURIComponent(name)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -1218,6 +1665,8 @@ export const api = {
     api_key?: string;
     default_model: string;
     models?: string[];
+    context_limit?: number;
+    max_tokens?: number;
   }) => {
     const r = await fetch("/api/providers", {
       method: "POST",
@@ -1234,6 +1683,22 @@ export const api = {
       method: "DELETE",
     });
     if (!r.ok) throw new Error((await r.json()).detail || `删除供应商失败 ${r.status}`);
+    return r.json();
+  },
+
+  /**
+   * 手工探测某供应商的上游网关是否就绪（LLM 配置页「探测网关」按钮）。
+   * 后端带该供应商密钥打最小 chat 请求，回报状态/延迟/原因，不回显密钥。
+   * 探测本身有 8s 超时，这里给 12s 上限留出网络与序列化余量。
+   */
+  probeProvider: async (name: string): Promise<ProviderProbeResult> => {
+    const r = await fetch(`/api/providers/${encodeURIComponent(name)}/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+      forgeTimeoutMs: 12_000,
+    } as ForgeRequestInit);
+    if (!r.ok) throw new Error(await errDetail(r, `探测上游网关失败 ${r.status}`));
     return r.json();
   },
 
@@ -1434,6 +1899,17 @@ export const api = {
     return (await resp.json()) as { ok: boolean; finding_id: string; fix_status: "pending" | "kept" };
   },
 
+  // ---- 角色人格（列表任意登录用户可读；编辑仅管理员）----
+  /** 列出内置角色 + 人格 + 内置阶段引用（新建阶段的角色关联下拉用） */
+  getRoles: (): Promise<{ roles: RoleInfo[] }> =>
+    jget("/api/roles").then((d) => d as { roles: RoleInfo[] }),
+
+  /** 管理员改角色人格：写回 agents.yaml + 热重载，无需重启后端 */
+  updateRolePrompt: (name: string, systemPrompt: string) =>
+    jreq("PUT", `/api/admin/roles/${encodeURIComponent(name)}/prompt`, {
+      system_prompt: systemPrompt,
+    }).then((d) => d as { ok: boolean; name: string; changed: boolean; roles_loaded: number }),
+
   // ---- 管理员阶段模板（仅内置阶段内容字段；仅新需求模板；须管理员）----
   getStageTemplates: (): Promise<StageTemplateList> =>
     jget("/api/admin/stage-templates").then((d) => d as StageTemplateList),
@@ -1444,7 +1920,18 @@ export const api = {
       prompts?: Record<string, string>;
       acceptance?: string[] | null;
       skills?: string[] | null;
+      // 执行角色 + 执行配置 + 反思验收方案：undefined=不动；null=清除模板覆盖；值=写入
       roles?: string[] | null;
+      // 子阶段角色绑定（multi_doc）：整体替换；null=清除全部绑定
+      phase_roles?: Record<string, string> | null;
+      execution_mode?: string | null;
+      shell_cli?: string | null;
+      provider?: string | null;
+      model?: string | null;
+      reviewer_execution_mode?: string | null;
+      reviewer_shell_cli?: string | null;
+      reviewer_provider?: string | null;
+      reviewer_model?: string | null;
     }
   ): Promise<{ success: boolean; stage: string; template: unknown }> => {
     const r = await fetch(`/api/admin/stage-templates/${encodeURIComponent(stage)}`, {
@@ -1478,11 +1965,14 @@ export const api = {
       model?: string | null;
       execution_mode?: string | null;   // self / shell
       shell_cli?: string | null;         // claude
+      /** CLI 内建模型（native 执行器）：空串 = 清除 → 用 CLI 自身默认模型 */
+      shell_model?: string | null;
       // 验收方案（与执行方案解耦）：reviewer_* 前缀，空串 = 清除该字段的覆盖
       reviewer_execution_mode?: string | null;  // self / shell
       reviewer_shell_cli?: string | null;       // claude
       reviewer_provider?: string | null;
       reviewer_model?: string | null;
+      reviewer_shell_model?: string | null;     // CLI 内建模型（native 验收执行器）
       acceptance?: string[] | null;
       prompts?: Record<string, string> | null;
       skills?: string[] | null;   // 本阶段生效技能；[]=不使用任何技能；null=恢复默认
@@ -1517,7 +2007,14 @@ export const api = {
     text: string,
     input?: string,
     codebaseId?: string | null
-  ): Promise<{ success: boolean; reflection_revalidation?: ReflectionRevalidation }> => {
+  ): Promise<{
+    success: boolean;
+    reflection_revalidation?: ReflectionRevalidation;
+    // 落库后的阶段产出全文：后端在确认时已把该条从「待确认事项」整块迁入「已确认事项」，
+    // 并用 separate_confirmed 清掉了被掏空的空壳章节。前端据此覆盖本地乐观版本，
+    // 保证「界面看到的文档结构」与「库里的文档结构」不会各说各话。
+    confirmed_content?: string | null;
+  }> => {
     const r = await fetch(
       `/api/stage/pending/confirm?requirement_id=${encodeURIComponent(requirementId)}` +
         (codebaseId ? `&codebase_id=${encodeURIComponent(codebaseId)}` : ""),
@@ -1558,6 +2055,27 @@ export const api = {
 
   // 重建台账：清空既有条目（含已确认）后按各系统现有 research 重新入账，ID 从 C-1 重排。
   // 用于历史条目由旧提示词 / 旧解析规则生成（缺方向、缺代码依据、iface 解析错）的场景。
+  // 按「双方系统代码佐证」口径重判全部条目状态（存量校准）。
+  // dryRun=true 只回报影响面；规则变更后用它先看「哪些已确认会回落待确认」再落库。
+  rejudgeInteractionLedger: async (
+    requirementId: string, dryRun = true, propagate = true
+  ): Promise<{
+    success: boolean; total: number; dry_run: boolean;
+    to_draft: number; to_confirmed: number;
+    // 无法核实的绑定库（未 clone / 路径失效）：此时「全降级」可能只是没核实，不是真缺证据
+    cannot_verify?: string[];
+    note?: string;
+    changed: { id: string; iface: string; from: string; to: string; confidence: string; missing: string[] }[];
+  }> => {
+    const qs = `dry_run=${dryRun ? "true" : "false"}&propagate=${propagate ? "true" : "false"}`;
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction-ledger/rejudge?${qs}`,
+      { method: "POST" }
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `状态重判失败 ${r.status}`));
+    return r.json();
+  },
+
   rebuildInteractionLedger: async (requirementId: string) => {
     const r = await fetch(
       `/api/requirements/${encodeURIComponent(requirementId)}/interaction-ledger/rebuild`,
@@ -1583,8 +2101,8 @@ export const api = {
   },
 
   // 一键重置需求：六阶段文档（含待确认 / 已确认事项）+ 跨系统交互契约台账
-  // （已确认亦清空、旧条目归档）+ 评审范围待确认事项全部清空，并把需求状态回到「未开始 / 待运行」。
-  // 破坏性操作：后端要求显式 confirm=true。
+  // （整条记录删除：条目 / 候选 / 墓碑 / 归档 / 定稿标记一并清空）+ 评审范围待确认事项全部清空，
+  // 并把需求状态回到「未开始 / 待运行」。破坏性操作：后端要求显式 confirm=true。
   resetRequirementOutputs: async (
     requirementId: string,
     opts?: { clearLedger?: boolean; operator?: string }
@@ -1693,6 +2211,44 @@ export const api = {
     };
   },
 
+  // 候选 → 正式契约（人工转正）：人看过对端文档 / 确认过接口约定，直接背书。
+  // 转正后仍不自动闭环，走正常确认；代码补齐时后端也会自动转正。
+  // 人工改判条目「是否属于本需求范围」：链路判定只是提示，人必须能改回来。
+  // out 不删除条目，只是不投影 / 不拦门禁 / 不计入概览；auto = 撤掉人工结论交回链路判定。
+  setLedgerEntryScope: async (requirementId: string, entryId: string, scope: "in" | "out" | "auto") => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction-ledger/entries/` +
+        `${encodeURIComponent(entryId)}/scope`,
+      { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope }) }
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `设置范围失败 ${r.status}`));
+    return (await r.json()) as {
+      success: boolean; entry_id: string; scope: string; locked?: boolean;
+    };
+  },
+
+  promoteInteractionCandidate: async (requirementId: string, candidateId: string) => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction/candidates/` +
+        `${encodeURIComponent(candidateId)}/promote`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `候选转正失败 ${r.status}`));
+    return (await r.json()) as { success: boolean; promoted: string; entries: number };
+  },
+
+  // 忽略一条候选（它本就不是契约，重跑 research 再出现是合理的）
+  dismissInteractionCandidate: async (requirementId: string, candidateId: string) => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction/candidates/` +
+        `${encodeURIComponent(candidateId)}`,
+      { method: "DELETE" }
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `忽略候选失败 ${r.status}`));
+    return (await r.json()) as { success: boolean; dismissed: string };
+  },
+
   // 合并两条「其实是同一个接口」的契约：保留 primaryId，删除 duplicateId（合并要点/依据/来源）
   mergeInteractionEntries: async (
     requirementId: string,
@@ -1797,5 +2353,144 @@ export const api = {
   deleteUser: async (id: string): Promise<void> => {
     const r = await fetch(`/api/users/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (!r.ok) throw new Error((await r.json()).detail || `删除用户失败 ${r.status}`);
+  },
+};
+
+// ============ 产出署名与版本链 ============
+/**
+ * 阶段产出的署名（谁在哪个节点、用哪个模型、产出的第几版）。
+ *
+ * 来源是 `stage_states` 上的 `last_*` 字段（服务端在写入时补齐），
+ * **不是**前端按运行记录拼出来的——同一条事实只允许有一个来源。
+ */
+export interface DocMeta {
+  revision_no?: number | null;
+  content_hash?: string | null;
+  actor?: string | null;
+  actor_label?: string | null;
+  node?: string | null;
+  node_label?: string | null;
+  model?: string | null;
+  run_id?: string | null;
+  at?: string | null;
+  requested_by?: string | null;
+  /** 节点未绑定执行人时的如实说明（不拿发起人冒充执行人） */
+  note?: string | null;
+}
+
+export interface StageRevision {
+  id: string;
+  revision_no: number;
+  stage_id: string;
+  codebase_id?: string;
+  content_hash: string;
+  content_length?: number;
+  status: "current" | "superseded" | "conflict";
+  source: "agent" | "manual" | "fix" | "repair" | "adopt";
+  actor_user?: string | null;
+  actor_label?: string | null;
+  actor_node?: string | null;
+  node_label?: string | null;
+  model?: string | null;
+  provider?: string | null;
+  execution_id?: string | null;
+  config_version?: string | null;
+  note?: string | null;
+  created_at: string;
+  diff?: {
+    added_lines?: number;
+    removed_lines?: number;
+    added_sections?: string[];
+    removed_sections?: string[];
+    first?: boolean;
+  };
+  content?: string;
+}
+
+export interface RequirementLock {
+  requirement_id: string;
+  scope_key?: string;
+  holder_task_id: string;
+  holder_node?: string | null;
+  holder_user?: string | null;
+  holder_stage?: string | null;
+  acquired_at?: string;
+  expires_at?: string;
+  status: string;
+  /** 占用说明：后端 lock_message 生成，前端只显示不拼装（避免出现第二份措辞） */
+  message?: string;
+}
+
+/** 建任务被 409 拒绝时带回的占用信息（不是异常，是「谁在跑」这个事实）。 */
+export interface RequirementLockDetail {
+  code?: string;
+  message?: string;
+  holder?: RequirementLock;
+}
+
+function revisionQuery(requirementId: string, stage: string, codebaseId?: string | null) {
+  const q = new URLSearchParams({ requirement_id: requirementId, stage });
+  if (codebaseId) q.set("codebase_id", codebaseId);
+  return q.toString();
+}
+
+export const revisionsApi = {
+  list: async (
+    requirementId: string,
+    stage: string,
+    codebaseId?: string | null,
+  ): Promise<{ revisions: StageRevision[]; current_revision_no?: number | null }> =>
+    jget(`/api/agent/revisions?${revisionQuery(requirementId, stage, codebaseId)}`),
+
+  get: async (
+    requirementId: string,
+    stage: string,
+    revisionNo: number,
+    codebaseId?: string | null,
+  ): Promise<StageRevision> =>
+    jget(`/api/agent/revisions/${revisionNo}?${revisionQuery(requirementId, stage, codebaseId)}`),
+
+  /** 采用某一历史版本：该版变 current，草稿指针跟随，状态回 draft（需重新确认）。 */
+  adopt: async (
+    requirementId: string,
+    stage: string,
+    revisionNo: number,
+    codebaseId?: string | null,
+  ): Promise<{ ok: boolean; revision_no: number; status: string }> =>
+    jreq("POST", `/api/agent/revisions/${revisionNo}/adopt?${revisionQuery(requirementId, stage, codebaseId)}`),
+
+  /** 带署名与变更记录的 Markdown 文本（front-matter + 末尾变更表）。 */
+  exportText: async (
+    requirementId: string,
+    stage: string,
+    revisionNo?: number | null,
+    codebaseId?: string | null,
+  ): Promise<string> => {
+    const q = new URLSearchParams(revisionQuery(requirementId, stage, codebaseId));
+    if (revisionNo != null) q.set("revision_no", String(revisionNo));
+    const r = await fetch(`/api/agent/revisions/export?${q.toString()}`);
+    if (!r.ok) throw new Error(await errDetail(r, `导出失败 ${r.status}`));
+    return r.text();
+  },
+};
+
+export const locksApi = {
+  list: async (requirementId?: string): Promise<{ locks: RequirementLock[] }> => {
+    const q = requirementId ? `?requirement_id=${encodeURIComponent(requirementId)}` : "";
+    return jget(`/api/agent/locks${q}`);
+  },
+  /** 管理员强制释放（节点失联时唯一出路）。
+   *
+   * `scopeKey` 必须带上锁自身的 scope：锁按 (需求, scope) 生成 rid，需求级是空串、
+   * 代码库级是 codebase_id；漏传会去释放另一把（不存在的）锁并静默返回 false。 */
+  forceRelease: async (
+    requirementId: string,
+    opts?: { scopeKey?: string | null; reason?: string },
+  ): Promise<{ ok: boolean }> => {
+    const q = new URLSearchParams();
+    if (opts?.scopeKey) q.set("scope_key", opts.scopeKey);
+    if (opts?.reason) q.set("reason", opts.reason);
+    const s = q.toString();
+    return jreq("DELETE", `/api/agent/locks/${encodeURIComponent(requirementId)}${s ? `?${s}` : ""}`);
   },
 };

@@ -4,7 +4,7 @@ import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
 
 // forge 后端默认 8011；这里把 /api 代理过去，前端无需关心跨域。
-// 同时代理 /board 与根路径（若后端将来托管构建产物）。
+// 构建产物可由后端同源托管（/、/board、/assets；容器部署走独立 nginx），开发态仍走本端口 5173。
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {

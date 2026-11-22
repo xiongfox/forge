@@ -157,15 +157,81 @@ async def test_prompt_items_expose_role_and_placeholders(wired):
     assert "{code_changes}" not in {p["token"] for p in by_id["plan"]["placeholders"]}
 
 
-async def test_roles_removed_from_templates(wired):
-    """关联角色已下线：不再出现在模板视图里（角色由 sdlc.yaml 决定，不进新需求模板）。"""
+async def test_exec_config_save_and_list(wired):
+    """执行配置（绑定角色 / 执行器 / 模型）纳入模板：保存 → 列表展示 → 清除。
+
+    语义：设值写入；显式 null = 清除模板覆盖（回落 sdlc 默认）；未传 = 不动。
+    """
+    orch, db = wired
+    # 合法角色 + 执行器 + 模型（research 默认角色是 requirement_researcher，
+    # 换一个不同角色才能体现「已定制」）
+    await st.save_stage_template(
+        "research",
+        st.StageTemplateReq(**{
+            "roles": ["general_doc_writer"],
+            "execution_mode": "self",
+            "provider": "vllm",
+            "model": "chat",
+        }),
+        admin_request(),
+    )
     resp = await st.list_stage_templates(admin_request())
-    assert all("roles" not in s for s in resp["stages"])
-    # 只发 roles 等于没有可保存字段 → 400（不会被静默写回）
-    with pytest.raises(Exception) as ei:
-        await st.save_stage_template(
-            "research", st.StageTemplateReq(**{"roles": ["requirement_researcher"]}), admin_request())
-    assert ei.value.status_code == 400
+    research = next(s for s in resp["stages"] if s["stage_id"] == "research")
+    ex = research["exec"]
+    assert ex["roles"]["template"] == ["general_doc_writer"]
+    assert ex["roles"]["customized"] is True
+    assert ex["execution_mode"]["template"] == "self"
+    assert ex["provider"]["template"] == "vllm"
+    # 反思验收方案：与执行配置解耦，独立保存与展示
+    assert ex["reviewer_provider"]["template"] is None
+    assert "shell_model" not in ex, "CLI 内建模型已从模板层撤掉"
+    assert research["customized"] is True
+
+    # 显式 null 清除：只清 provider，其它保留
+    await st.save_stage_template(
+        "research", st.StageTemplateReq(**{"provider": None}), admin_request())
+    rec = db.data["research"]
+    assert "provider" not in rec
+    assert rec["model"] == "chat"
+    assert rec["roles"] == ["general_doc_writer"]
+
+    # 空串 / 空列表同样规范化为清除
+    await st.save_stage_template(
+        "research", st.StageTemplateReq(**{"model": "", "roles": []}), admin_request())
+    rec = db.data["research"]
+    assert "model" not in rec and "roles" not in rec
+    assert rec["execution_mode"] == "self"
+
+
+async def test_exec_config_validation(wired):
+    """写入即合法：未知角色 / 非法执行模式 / 未注册供应商 → 400，不落库。
+    反思验收方案沿用同一套校验口径（执行模式枚举 / CLI 白名单 / 供应商注册）。"""
+    for body, needle in (
+        ({"roles": ["ghost_role"]}, "未知角色"),
+        ({"execution_mode": "weird"}, "self / shell"),
+        ({"provider": "no_such_provider"}, "未知供应商"),
+        ({"reviewer_execution_mode": "weird"}, "reviewer_execution_mode 仅支持"),
+        ({"reviewer_shell_cli": "no_such_cli"}, "不在 CLI 白名单"),
+        ({"reviewer_provider": "no_such_provider"}, "未知供应商"),
+    ):
+        with pytest.raises(Exception) as ei:
+            await st.save_stage_template(
+                "research", st.StageTemplateReq(**body), admin_request())
+        assert ei.value.status_code == 400
+        assert needle in ei.value.detail
+
+
+async def test_exec_config_view_defaults(wired):
+    """列表视图给出阶段默认执行配置（供前端「默认：X」展示与 diff 比对）。"""
+    orch, _ = wired
+    resp = await st.list_stage_templates(admin_request())
+    by_id = {s["stage_id"]: s for s in resp["stages"]}
+    for sid, view in by_id.items():
+        ex = view["exec"]
+        stage = orch.stages[sid]
+        assert ex["roles"]["default"] == list(stage.get("roles") or [])
+        # 模板为空时 customized=False（不误标已定制）
+        assert all(not v["customized"] for v in ex.values())
 
 
 async def test_prompt_item_carries_health_warning(wired):
@@ -180,3 +246,59 @@ async def test_prompt_item_carries_health_warning(wired):
     h = research["prompts"][0]["health"]
     assert h["degraded"] is True
     assert "multi_codebase_guidance" in h["missing_placeholders"]
+
+
+async def test_phase_roles_save_and_view(wired):
+    """子阶段角色绑定（multi_doc）：保存 → 视图 → 清除；doc 阶段视图为 None。"""
+    orch, db = wired
+    # design 是 multi_doc：code_analyst → product_designer（合法注册角色）
+    await st.save_stage_template(
+        "design",
+        st.StageTemplateReq(**{"phase_roles": {"code_analyst": "product_designer"}}),
+        admin_request(),
+    )
+    resp = await st.list_stage_templates(admin_request())
+    design = next(s for s in resp["stages"] if s["stage_id"] == "design")
+    pr = design["phase_roles"]
+    assert pr is not None and "code_analyst" in pr
+    assert pr["code_analyst"]["default"] == "code_analyst"
+    assert pr["code_analyst"]["template"] == "product_designer"
+    assert pr["code_analyst"]["customized"] is True
+    # 未绑定的子阶段 template=None
+    assert pr["system_architect"]["template"] is None
+    assert design["customized"] is True
+    # doc 阶段（research）视图为 None
+    research = next(s for s in resp["stages"] if s["stage_id"] == "research")
+    assert research["phase_roles"] is None
+
+    # 显式 null 清除全部绑定
+    await st.save_stage_template(
+        "design", st.StageTemplateReq(**{"phase_roles": None}), admin_request())
+    assert "phase_roles" not in db.data["design"]
+
+
+async def test_phase_roles_validation(wired):
+    """子阶段绑定写入即合法：未知子阶段 key / 未知角色 / doc 阶段误用 → 400。"""
+    _, db = wired
+    for body, needle in (
+        ({"phase_roles": {"ghost_phase": "product_designer"}}, "未知子阶段"),
+        ({"phase_roles": {"code_analyst": "ghost_role"}}, "未知角色"),
+    ):
+        with pytest.raises(Exception) as ei:
+            await st.save_stage_template(
+                "design", st.StageTemplateReq(**body), admin_request())
+        assert ei.value.status_code == 400
+        assert needle in ei.value.detail
+    # 空 map 规范化为显式 null = 清除全部绑定（合法，与 model="" 同口径）
+    await st.save_stage_template(
+        "design", st.StageTemplateReq(**{"phase_roles": {}}), admin_request())
+    assert "phase_roles" not in db.data["design"]
+    # research 是 doc 阶段：不支持子阶段绑定
+    with pytest.raises(Exception) as ei:
+        await st.save_stage_template(
+            "research",
+            st.StageTemplateReq(**{"phase_roles": {"main": "product_designer"}}),
+            admin_request(),
+        )
+    assert ei.value.status_code == 400
+    assert "没有子阶段" in ei.value.detail

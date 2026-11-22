@@ -249,7 +249,7 @@ def test_build_cli_command_rejects_unknown_cli():
 
 def test_patch_missing_placeholders_noop_without_degradation():
     orch = make_orchestrator()
-    orch._prompt_health_cache = {}
+    orch.ctx.cache.prompt_health = {}
     tpl = "自定义正文 {missing_ph}"
     assert orch._patch_missing_placeholders({"id": "plan"}, "main", tpl) == tpl
     assert orch._prompt_health_notice({"id": "plan"}, "main") == ""
@@ -257,7 +257,7 @@ def test_patch_missing_placeholders_noop_without_degradation():
 
 def test_patch_missing_placeholders_appends_missing_ones():
     orch = make_orchestrator()
-    orch._prompt_health_cache = {
+    orch.ctx.cache.prompt_health = {
         ("plan", "main"): {"missing_placeholders": ["multi_codebase_guidance"],
                            "warning": "缺少多代码库指引"}
     }
@@ -673,3 +673,35 @@ def test_run_shell_stream_requires_base_url_and_model():
     with pytest.raises(RuntimeError) as ei:
         asyncio.run(_run({"type": "claude_cli", "base_url": "http://x"}))
     assert "default_model" in str(ei.value)
+
+
+def test_build_unified_workspace_rewrites_real_paths_to_sandbox(tmp_path):
+    """构建隔离：文档里的**原始绝对路径**必须改写到副本目录。
+
+    否则执行器照设计文档往 `/real/repo/...` 写文件，就绕过 worktree 直接改了原件——
+    隔离形同虚设，而且没有任何报错（改完看起来一切正常）。
+    """
+    orch = make_orchestrator()
+    real = tmp_path / "order"
+    sandbox = tmp_path / "sandbox" / "order"
+    real.mkdir()
+    sandbox.mkdir(parents=True)
+    req = f"requirements:ws{uuid.uuid4().hex[:8]}"
+    workspace = None
+    try:
+        dev_doc = f"请修改 {real}/src/main 下的逻辑"
+        workspace, mapping = orch._build_unified_workspace(
+            req,
+            [{"name": "订单系统", "local_path": str(sandbox), "real_local_path": str(real),
+              "sandboxed": True}],
+            dev_doc)
+        ws = Path(workspace)
+        assert mapping == {"order": str(sandbox)}
+        assert (ws / "order").resolve() == sandbox.resolve()
+        claude_md = (ws / "CLAUDE.md").read_text(encoding="utf-8")
+        assert str(real) not in claude_md, "原始路径不得出现在提示词里（等于给执行器指了绕过副本的路）"
+        assert "./order/src/main" in claude_md
+        assert "隔离副本" in claude_md
+    finally:
+        if workspace:
+            orch._cleanup_workspace(workspace)

@@ -33,6 +33,15 @@ from .common import (
 )
 from .forge_db import ForgeDB
 from .state_store import StageStateStore
+from .runs_store import (
+    StageRunStore,
+    compute_run_stats,
+    new_attempt_no,
+    FAILURE_REASONS,
+    INTERCEPT_REASONS,
+    TERMINAL_OUTCOMES,
+    PENDING_FIELDS,
+)
 from .backend import (
     StorageBackend,
     FileStorageBackend,
@@ -42,6 +51,13 @@ from .backend import (
 __all__ = [
     "ForgeDB",
     "StageStateStore",
+    "StageRunStore",
+    "compute_run_stats",
+    "new_attempt_no",
+    "FAILURE_REASONS",
+    "INTERCEPT_REASONS",
+    "TERMINAL_OUTCOMES",
+    "PENDING_FIELDS",
     "StorageBackend",
     "FileStorageBackend",
     "SurrealStorageBackend",

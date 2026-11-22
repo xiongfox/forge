@@ -21,12 +21,14 @@ from .direction import (
     direction_complete,
     parse_declared_direction,
 )
+from .endpoints import NEW_IFACE_HINT_RE, iface_verdict
 from .entries import (
     has_code_evidence,
+    iface_check_required_of,
     parse_code_evidence,
 )
 from .flow import _derive_iface_code
-from .render import render_ledger_doc
+from .render import all_in_scope_confirmed, render_ledger_doc
 from .rows import parse_ledger_rows
 
 logger = logging.getLogger(__name__)
@@ -104,11 +106,17 @@ class LedgerConfirmMixin:
                 })
                 # 方向修订后同步对端派生字段：pair / systems / peer / peer_id
                 # —— 否则传导仍指向旧对端、悬空判定也滞后于真实对端。
+                # 对端 = 本系统之外的那一方（不是无条件的「被调方」）：本系统被调用时，
+                # 对端是调用方；写成被调方会让影响文案自指、让待确认归属错位。
                 _tgt_sys = target.get("source_id") or ""
-                target["peer"] = probe["callee"]
-                target["peer_id"] = probe["callee_id"]
-                target["pair"] = sorted([_tgt_sys, probe["callee_id"]])
-                target["systems"] = [_tgt_sys, probe["callee_id"]]
+                if probe["caller_id"] == _tgt_sys:
+                    _peer, _peer_id = probe["callee"], probe["callee_id"]
+                else:
+                    _peer, _peer_id = probe["caller"], probe["caller_id"]
+                target["peer"] = _peer
+                target["peer_id"] = _peer_id
+                target["pair"] = sorted([s for s in (_tgt_sys, _peer_id) if s])
+                target["systems"] = [s for s in (_tgt_sys, _peer_id) if s]
         final_detail = resolution or (target.get("detail") or "")
         if self.ledger_require_direction() and not direction_complete(target):
             raise ValueError(
@@ -152,6 +160,33 @@ class LedgerConfirmMixin:
             target["iface"] = new_iface
             target["iface_code"] = _derive_iface_code(new_iface)
             iface_changed = True
+        # 接口必须能在代码里核到：证据真 ≠ 接口真（实测 `POST /notify/yeshang` 的证据类
+        # `AbstractNotifyHandler` 真实存在，但支付系统里没有该映射）。确认即「可以照此施工」，
+        # 因此这里必须拦——否则人工会把一个不存在的端点背书成既成事实，下游照着写客户端。
+        # 两种情形放行：接口无法判定（库未 clone / 识别不出形态）、或明写「新增待实现」。
+        _iface_now = target.get("iface") or ""
+        _iface_binds = await self.ledger_bindings(requirement_id)
+        if not iface_check_required_of(
+                target, {(b.get("id") or "") for b in _iface_binds}):
+            # 接口的实现方在绑定代码库之外（三方平台 / 未绑定系统）：本侧能核到的只有调用
+            # 代码（Feign 常量 / SDK / 泛化 invoke / 配置项），端点由对方提供——核不到不是
+            # 杜撰。存量条目可能带着旧口径算出的 False，这里一并清掉，否则界面与投影会永远
+            # 挂着「接口在代码中不存在」，逼人去改一个本来就正确的 URL。
+            # 注意这不等于放行：`external` 准入本身就是「无代码可核，只能人工确认」，
+            # 该条仍旧要人点这一下确认。
+            target.pop("iface_verified", None)
+        elif _iface_now and not NEW_IFACE_HINT_RE.search(final_detail):
+            _verdict = iface_verdict(_iface_now, _iface_binds)
+            if _verdict is not None:
+                target["iface_verified"] = _verdict
+            if _verdict is False:
+                raise ValueError(
+                    f"条目 {eid} 的接口「{_iface_now}」在绑定代码库中找不到（疑似杜撰）："
+                    "请改成代码里真实存在的映射——类级 `@RequestMapping` 前缀要与方法级路径"
+                    "**拼接**（`@RequestMapping(\"/pos\")` + `@RequestMapping(\"/pay\")` "
+                    "的真路径是 `/pos/pay`，不是 `/pay/pos`），topic 名取自 `@KafkaListener` "
+                    "或配置项，或给真实的方法签名；若该接口是本次需求要新增的，"
+                    "请在契约要点写明「新增（代码中尚无，待实现）」后再确认")
         if resolution and normalize_decision_text(resolution) != normalize_decision_text(
                 target.get("detail")):
             # 人工裁决：以裁决值作为共同基线（`*`），避免两侧下一轮入账又把它判成冲突
@@ -178,8 +213,8 @@ class LedgerConfirmMixin:
         except Exception:
             req = None
         doc = render_ledger_doc(entries, requirement_name=(req or {}).get("name") or "",
-                                revision=revision)
-        all_confirmed = all((e.get("status") or "") == STATUS_CONFIRMED for e in entries)
+                                revision=revision, chains=state.get("chains") or [])
+        all_confirmed = all_in_scope_confirmed(entries)
         state.update({
             "requirement_id": requirement_id,
             "stage_id": LEDGER_STAGE_ID,

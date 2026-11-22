@@ -1,9 +1,8 @@
 # 外部 CLI 执行器的机器级覆盖配置（可选）
 #
-# forge 内置 5 种执行器，默认按可执行名在 PATH 里探测：
+# forge 内置 4 种执行器，默认按可执行名在 PATH 里探测：
 #   claude     → claude
-#   workbuddy  → workbuddy / codebuddy（WorkBuddy 桌面版内置的 CLI 就是 codebuddy 二进制）
-#   qoder      → qoder / qodercn / qoderclicn（国际版 / 国内版）
+#   codebuddy  → codebuddy / cbc（CodeBuddy Code，WorkBuddy 桌面版内置的 CLI）
 #   trae       → traecli / trae
 #   dsh        → dsh（DeepSeek Harness）
 #
@@ -15,21 +14,44 @@
 #   extra_args   追加到命令行的参数（插在提示词之前，版本差异兜底，不必改代码）
 #   model        该 CLI 使用的模型 ID（仅 native 执行器生效）。留空 = 用 CLI 自身默认模型。
 #                ⚠️ 不要填 forge 里的 LiteLLM 别名（chat / qwen3:14b）——那会被 CLI 当未知模型拒绝。
+#   use_gateway  是否让该 CLI 走 forge 的 LiteLLM 代理（true / false）
+#
+# use_gateway 说明（「兼容 forge LLM 配置」的总开关）：
+#   默认 true  = 走本地 LiteLLM 代理（统一出口、模型取 providers.yaml 那套局域网/云端模型）。
+#                **不写这个字段就是走网关**，不必逐台机器重复声明。
+#   false     = 仅当该 CLI 已登录、且明确要用它自己的账号与模型时才设（逃生口）；
+#               此时模型下拉展示 CLI 内建模型清单。
+#   三个 CLI 的注入通道不同（进程级隔离，均不改各自全局配置）：
+#     codebuddy  环境变量 CODEBUDDY_BASE_URL / MODEL / API_KEY（CLI 官方支持）
+#     trae       -c model_providers.forge={base_url=...,env_key=...} + -c model=<别名>
+#     dsh        动态生成 profile patch 覆盖 provider + agent-default-model，--patch 注入
+#   claude 恒走代理，不受本开关影响。改完需重启后端生效（run_forge.py reload=False）。
 #
 # 也可用环境变量临时指定（优先级最高，适合 CI / 测试替身）：
-#   FORGE_CLI_CLAUDE_BIN、FORGE_CLI_WORKBUDDY_BIN、FORGE_CLI_QODER_BIN、
+#   FORGE_CLI_CLAUDE_BIN、FORGE_CLI_CODEBUDDY_BIN、
 #   FORGE_CLI_TRAE_BIN、FORGE_CLI_DSH_BIN
 #
 # 注意：除 claude 外，其余 CLI 自带账号体系与模型配置，forge 不注入 ANTHROPIC_* 代理变量；
 # 它们需要先在各自终端完成登录（headless 模式无法弹出登录界面）。
-overrides: {}
+overrides:
+  # codebuddy 装在 nvm 的 node v14 下，forge 进程 PATH 指向 node v22（v14 bin 不在 PATH），
+  # 裸名 `codebuddy` 探测不到 → 显式给绝对路径。shebang 用 env node，实测 v2.184.0 在 v22 下可运行。
+  codebuddy:
+    bin: /Users/me/.nvm/versions/node/v14.21.3/bin/codebuddy
+    # 默认已走网关（模型取 providers.yaml），无需再写 use_gateway: true。
+  trae:
+    # Codex 系走 -c 注入，默认已走网关，无需显式声明。
+  dsh:
+    bin: /Users/me/.nvm/versions/node/v24.22.3/bin/dsh
+    # 默认已走网关（动态 profile patch → 4000），无需显式声明。
 
 # 示例：
 # overrides:
-#   workbuddy:
+#   codebuddy:
 #     bin: /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy
-#   qoder:
-#     bin: /opt/homebrew/bin/qodercn
+#     # 默认已走 LiteLLM（模型 / 供应商 / 上下文预算取 providers.yaml）。
+#     # 仅当要用 CLI 自己的账号时才写 use_gateway: false。
 #   trae:
 #     bin: /Users/me/.local/bin/traecli
-#     extra_args: ["--skip-git-repo-check"]
+#     # --skip-git-repo-check 已内置在 trae 执行器描述符里，不必在这里重复加：
+#     # forge 的临时工作目录不是 git 仓库，Codex 系会硬拦，这是通用行为而非机器差异。

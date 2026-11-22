@@ -1,5 +1,5 @@
 import { Sparkles } from "lucide-react";
-import { cn } from "../lib/utils";
+import { cn, fmtDate } from "../lib/utils";
 
 // 反思闭环收敛进度条（F6）：展示本轮是第几次产出（iteration），并用历史每轮 unmet 条数
 // 画一条收敛曲线（SVG sparkline）。unmet 单调下降 = 收敛中；两轮不降 = 触发「多轮未收敛」。
@@ -61,7 +61,7 @@ export function ConvergenceBar({
         <span className={cn("font-semibold", stalled ? "text-rose-600" : trendDown ? "text-emerald-600" : "text-amber-600")}>
           {stalled ? "多轮未收敛" : trendDown ? `已收敛（未达标 ${firstUnmet}→${lastUnmet}）` : `未达标 ${lastUnmet} 项`}
         </span>
-        {lastAt && <span className="text-muted-foreground">末轮 {new Date(lastAt).toLocaleString("zh-CN")}</span>}
+        {lastAt && <span className="text-muted-foreground">末轮 {fmtDate(lastAt)}</span>}
       </div>
     </div>
   );

@@ -29,6 +29,22 @@ __all__ = [
     "STATUS_CONFIRMED",
     "STATUS_CONFLICT",
     "LEDGER_ENTRY_STATUSES",
+    "PHASE_PROVISIONAL",
+    "PHASE_FROZEN",
+    "_PHASE_LABEL",
+    "ADMISSION_BILATERAL",
+    "ADMISSION_DESIGNED",
+    "ADMISSION_EXTERNAL",
+    "ADMISSION_UNVERIFIABLE",
+    "ADMISSION_ACCEPTED",
+    "ADMISSION_SINGLE",
+    "ADMISSION_UNREADABLE",
+    "ADMISSION_ABSENT",
+    "ADMISSION_SDK_GAP",
+    "ADMISSION_SDK_UNUSED",
+    "FORMAL_ADMISSIONS",
+    "CANDIDATE_ADMISSIONS",
+    "_ADMISSION_LABEL",
     "_STATUS_LABEL",
     "_LABEL_STATUS",
     "_TABLE_ID_RE",
@@ -43,6 +59,7 @@ __all__ = [
     "_IFACE_TOPIC_RE",
     "_IFACE_RPC_METHOD_RE",
     "_IFACE_RPC_CLASS_RE",
+    "_NON_HOST_CLS_RE",
     "_CATEGORY_RE",
     "_COL_KINDS",
     "_FLOW_RE",
@@ -92,6 +109,9 @@ __all__ = [
     "strip_direction_clause",
     "entry_fingerprint",
     "_match_binding_name",
+    "binding_repo_name",
+    "binding_display_name",
+    "binding_aliases",
 ]
 
 LEDGER_TITLE = "跨系统交互契约台账"
@@ -109,6 +129,62 @@ STATUS_CONFIRMED = "confirmed"
 STATUS_CONFLICT = "conflict"
 
 LEDGER_ENTRY_STATUSES = (STATUS_DRAFT, STATUS_CONFLICT, STATUS_CONFIRMED)
+
+# 台账**定稿阶段**（与条目 status 是两回事，别混）：
+#   provisional —— 还有绑定系统没完成「来源阶段（默认 research）」的确认。此时台账里的条目
+#                  只代表**单侧视角**：报出方看过自己的代码，对端既没调研过、也没认过这条交互。
+#                  这一阶段禁止任何条目自动闭环（`ledger_entry_auto_closable` 恒 False），
+#                  门禁也会拦下游确认（`blocked_by: ledger_provisional`）。
+#   frozen      —— 全部绑定系统都确认过来源阶段，双侧信息齐备，可做终局判定 / 人工确认。
+# 为什么必须有时序闸门：实测 C-1 的 `POST /pay/pos`、C-3 的 `POST /notify/yeshang` 在支付系统
+# 里根本不存在——都是订单系统"替对端编"的，因为那一刻对端代码压根没被注入过上下文。
+PHASE_PROVISIONAL = "provisional"
+PHASE_FROZEN = "frozen"
+
+_PHASE_LABEL = {PHASE_PROVISIONAL: "待定稿", PHASE_FROZEN: "已定稿"}
+
+# 契约**准入**（admission）：这条条目凭什么算「契约」。与 status（待确认/争议/已确认）
+# 正交——准入说的是「有没有资格进契约表」，status 说的是「确认进度」。
+#   正式（进 entries，参与投影与门禁）：
+#     bilateral    —— 双侧代码角色一致命中（调用方 Client/producer + 被调方 Controller/consumer）
+#     designed     —— 正文声明「新增/待实现」，本轮才要建，代码里当然还没有
+#     external     —— 对端是外部系统，无代码可核，只能人工确认
+#     unverifiable —— 识别不出接口形态，核不了（沿用人工确认，不因此拒收）
+#     accepted     —— 曾进候选池，被人工转正（人已背书）
+#   候选（进 candidates，只留痕：不投影、不拦门禁、不能被确认）：
+#     single       —— 只有一侧命中，或两侧同为一种角色
+#     unreadable   —— 有绑定库不可查（未 clone / 索引失败），无法双侧核实
+#     absent       —— 所有可查库都查不到（疑似杜撰）
+# 为什么必须分开：单侧说法如果能当契约，它就会以 draft 身份卡住 plan/design 门禁，
+# 逼用户在一个不具备判断力的时点裁决——实测的 C-1 `/pay/pos`、C-3 `/notify/yeshang`
+# 就是这么产生的。候选池让这类线索「留痕但不冒充契约」。
+ADMISSION_BILATERAL = "bilateral"
+ADMISSION_DESIGNED = "designed"
+ADMISSION_EXTERNAL = "external"
+ADMISSION_UNVERIFIABLE = "unverifiable"
+ADMISSION_ACCEPTED = "accepted"
+ADMISSION_SINGLE = "single"
+ADMISSION_UNREADABLE = "unreadable"
+ADMISSION_ABSENT = "absent"
+
+FORMAL_ADMISSIONS = frozenset({
+    ADMISSION_BILATERAL, ADMISSION_DESIGNED, ADMISSION_EXTERNAL,
+    ADMISSION_UNVERIFIABLE, ADMISSION_ACCEPTED,
+})
+CANDIDATE_ADMISSIONS = frozenset({
+    ADMISSION_SINGLE, ADMISSION_UNREADABLE, ADMISSION_ABSENT,
+})
+
+_ADMISSION_LABEL = {
+    ADMISSION_BILATERAL: "双侧代码命中",
+    ADMISSION_DESIGNED: "新增（设计定义）",
+    ADMISSION_EXTERNAL: "外部系统（无代码可核）",
+    ADMISSION_UNVERIFIABLE: "接口形态不可识别",
+    ADMISSION_ACCEPTED: "人工转正",
+    ADMISSION_SINGLE: "单侧依据",
+    ADMISSION_UNREADABLE: "有库不可查",
+    ADMISSION_ABSENT: "代码中查不到",
+}
 
 _STATUS_LABEL = {STATUS_DRAFT: "待确认", STATUS_CONFLICT: "争议", STATUS_CONFIRMED: "已确认"}
 
@@ -138,7 +214,12 @@ _STRICT_INTERACTION_HEADING_RE = re.compile(
     , re.I)
 
 _IFACE_REST_VERB_PATH_RE = re.compile(
-    r"\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/[^\s]*)", re.I)
+    # 路径字符集必须限定：原先用 `[^\s]*` 贪婪到下一个空白，而中文正文里
+    # `POST /api/trade/sync（TradeSyncController.tradeInfoSync）` 括号紧贴路径、
+    # 中间没有空格 → 括号注被吃进路径键（`trade/sync（tradesynccontroller…）`），
+    # 拿去和代码里的 `@RequestMapping` 比对必然不相等，真实接口被整批判成「代码中查不到」。
+    r"\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+"
+    r"(/[^\s（）()，。、；;,：:？?！!】\"'`]*)", re.I)
 
 _IFACE_REST_PATH_RE = re.compile(
     r"(?<![\w.])/(?:[\w\-./{}:]|%[0-9A-Fa-f]{2}){3,}")
@@ -147,6 +228,17 @@ _IFACE_TOPIC_RE = re.compile(
     r"(?:topic|queue|exchange)\s*[:：=]\s*`?([\w\-.]{3,})`?", re.I)
 
 _IFACE_RPC_METHOD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]+\.[a-z][A-Za-z0-9_]+)\b")
+
+# 传输对象不是端点宿主：`TPosPayRequest.pay()` 说的是「用这个请求类发起调用」，
+# 不是「该类是一个 RPC 端点」。把它当接口身份，真实调用会被整批判成「代码中查不到」。
+_NON_HOST_CLS_RE = re.compile(
+    r"(?:Request|Req|Response|Resp|DTO|Dto|VO|Vo|BO|Entity|Param|Params|Payload|Body)$")
+
+# 括号注里把文件名当方法名（`OrderPosSubmitCompleteNoticeHandler.java`）不是接口身份
+_FILE_EXT_METH = frozenset({
+    "java", "kt", "kts", "scala", "groovy", "py", "ts", "tsx", "js", "jsx",
+    "go", "rs", "rb", "php", "cs", "xml", "yml", "yaml", "json", "sql", "md",
+})
 
 _IFACE_RPC_CLASS_RE = re.compile(
     r"\b([A-Z][A-Za-z0-9_]*(?:Service|Client|Api|API|Provider|Consumer|Listener|"
@@ -396,15 +488,102 @@ def entry_fingerprint(entry: Dict[str, Any]) -> str:
     return hashlib.sha1(f"{iface}|{body}".encode("utf-8")).hexdigest()[:16]
 
 
+def binding_repo_name(binding: Dict[str, Any]) -> str:
+    """绑定代码库的**仓库名**：`git_url` 末段（去 `.git`）→ `local_path` 末段 → 空串。
+
+    为什么需要：契约里的系统名必须来自「需求绑定代码库的信息」，不能采信 research 原文。
+    模型会随手写「支付平台」「支付中心」「Pay」，同一系统在台账里就有三个名字——归并认不出、
+    对端判成悬空、投影进各系统文档时名字还各写一套。绑定信息里唯一稳定且跨系统一致的
+    标识是仓库名（`t-payment` / `jy-base-oms`）。
+    """
+    url = (binding or {}).get("git_url") or ""
+    if url:
+        seg = re.split(r"[/\\:]", url.rstrip("/"))[-1].strip()
+        if seg:
+            return re.sub(r"\.git$", "", seg, flags=re.I)
+    lp = ((binding or {}).get("local_path") or "").rstrip("/")
+    if lp:
+        seg = re.split(r"[/\\]", lp)[-1].strip()
+        if seg and seg not in (".", ".."):
+            return seg
+    return ""
+
+
+def binding_display_name(binding: Dict[str, Any]) -> str:
+    """绑定的**展示名**：绑定 name 优先（人给的业务名最可读），为空才回退仓库名。
+
+    口径（用户定）：名称一律取自绑定信息——有 name 用 name，name 空才用仓库名；
+    **绝不用 research 原文**。仓库名始终作为别名参与匹配（见 `_match_binding_name`），
+    因此模型写 `t-payment` 或写 `支付系统` 都会落到同一条绑定上。
+    """
+    b = binding or {}
+    return (b.get("name") or "").strip() or binding_repo_name(b)
+
+
+def binding_aliases(binding: Dict[str, Any]) -> List[str]:
+    """一个绑定可被认出的全部名字（`name` / 仓库名 / 本地目录名），按可信度降序。"""
+    b = binding or {}
+    out: List[str] = []
+    for cand in (b.get("name") or "", binding_repo_name(b)):
+        c = (cand or "").strip()
+        if c and c not in out:
+            out.append(c)
+    lp = (b.get("local_path") or "").rstrip("/")
+    if lp:
+        seg = re.split(r"[/\\]", lp)[-1].strip()
+        if seg and seg not in out:
+            out.append(seg)
+    return out
+
+
+def _name_core(raw: str) -> str:
+    """系统名主干：去掉「系统 / 平台 / 中心 / 中台 / 服务 …」这类通用尾巴。
+
+    用途：模型爱把同一个系统写成「支付系统」「支付平台」「支付中心」，字面既不相等也不
+    互相包含，精确与包含两级都认不出——条目会被判成「未绑定系统」，进而造出 ext 伪节点、
+    整条契约变悬空（真实需求里就是这样把对端名字写花的）。剥掉通用尾巴后三者主干都是
+    「支付」，只要绑定里主干唯一就能落回同一系统。
+    """
+    s = normalize_decision_text(_strip_name_noise(raw))
+    if not s:
+        return ""
+    for suf in ("业务系统", "系统", "平台", "中心", "中台", "服务", "模块",
+                "组件", "应用", "子系统", "侧", "端"):
+        if len(s) > len(suf) + 1 and s.endswith(suf):
+            s = s[:-len(suf)]
+            break
+    return s
+
+
 def _match_binding_name(name: str, bindings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """系统名 → 绑定记录：归一化精确 → 唯一包含（容忍 `订单系统` / `订单系统服务` 这类前后缀差异）。"""
+    """系统名 → 绑定记录：归一化精确 → 唯一包含（容忍 `订单系统` / `订单系统服务` 这类前后缀差异）。
+
+    参与匹配的不只是 `name`：仓库名（`t-payment`）与本地目录名也算别名——模型有时直接写
+    仓库名，只认 name 会把它判成「未绑定系统」，进而造出一个 ext 伪节点、条目变悬空。
+    精确命中按「name → 仓库名 → 目录名」的顺序逐个后缀试；模糊匹配仍只在 name 上做，
+    避免 `pay` 这种仓库名把 `payment-service` 之类的绑定误配进来。
+    """
     n = normalize_decision_text(_strip_name_noise(name))
     if not n:
         return None
-    for b in bindings:
-        if normalize_decision_text(b.get("name") or "") == n:
-            return b
+    # 逐级别名精确匹配：先所有绑定的 name，再仓库名，再目录名（同一级内才算「谁先」
+    for pick in (lambda b: b.get("name") or "",
+                 binding_repo_name,
+                 lambda b: re.split(r"[/\\]", (b.get("local_path") or "").rstrip("/"))[-1]):
+        for b in bindings:
+            if normalize_decision_text(_strip_name_noise(pick(b) or "")) == n:
+                return b
     fuzzy = [b for b in bindings
              if n in normalize_decision_text(b.get("name") or "")
              or normalize_decision_text(b.get("name") or "") in n]
-    return fuzzy[0] if len(fuzzy) == 1 else None
+    if len(fuzzy) == 1:
+        return fuzzy[0]
+    if fuzzy:
+        return None
+    # 主干匹配（`支付中心` → `支付系统`）：只在「主干唯一」时命中，
+    # 两个绑定主干相同（如 `支付系统` / `支付平台`）时宁可判不出来，也不猜错。
+    core = _name_core(name)
+    if not core:
+        return None
+    same = [b for b in bindings if _name_core(b.get("name") or "") == core]
+    return same[0] if len(same) == 1 else None

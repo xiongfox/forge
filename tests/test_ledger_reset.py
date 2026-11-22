@@ -224,8 +224,10 @@ async def test_remove_draft_entry_does_not_stale(seeded):
     orch.state.put("research", CB_ORDER, RES_DEFICIENT, status="confirmed")
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
     _clear_stale(orch)
-    draft = _draft_of(await orch.get_ledger_entries(REQ))
-    assert draft["iface"] == "POST /api/pay/cancel"
+    # 只跑了订单系统一侧 → 全部条目都是单侧待确认；取其中一条（cancel）验证「删草稿不标脏」
+    draft = next(e for e in await orch.get_ledger_entries(REQ)
+                 if e["iface"] == "POST /api/pay/cancel")
+    assert draft["status"] == "draft"
 
     res = await orch.remove_interaction_entry(REQ, draft["id"])
     assert res["was_confirmed"] is False

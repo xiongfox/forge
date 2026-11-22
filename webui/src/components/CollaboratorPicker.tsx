@@ -57,7 +57,7 @@ export function CollaboratorPicker({
                 )}
               >
                 <span>{u.display_name}</span>
-                {isMe && <span className="opacity-70 text-[10px]">我</span>}
+                {isMe && <span className="opacity-70 text-[11px]">我</span>}
               </button>
             );
           })}

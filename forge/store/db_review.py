@@ -11,10 +11,10 @@ from typing import (
 )
 
 from .common import (
-    _sys_suffix,
     norm_mid,
+    review_findings_rid,
+    review_scope_rid,
     select_one,
-    strip_mid,
 )
 
 logger = logging.getLogger(__name__)
@@ -24,11 +24,8 @@ class ReviewRepoMixin:
 
     @staticmethod
     def _scope_rid(requirement_id: str, codebase_id: str = None) -> str:
-        # 与阶段状态同款：按 (需求, 系统) 拆分，各代码库各自确认自己的评审范围
-        # （分支 / 本地路径 / 时间范围 / 关键字本就因库而异）。
-        base = f"review_scope_states:{strip_mid(requirement_id)}"
-        suf = _sys_suffix(codebase_id)
-        return f"{base}_{suf}" if suf else base
+        # 唯一生成点在 common.review_scope_rid（快照构建侧也用它）
+        return review_scope_rid(requirement_id, codebase_id)
 
     async def get_review_scope_state(self, requirement_id: str,
                                      codebase_id: str = None) -> Optional[dict]:
@@ -69,7 +66,7 @@ class ReviewRepoMixin:
 
     @staticmethod
     def _findings_rid(requirement_id: str) -> str:
-        return f"review_findings:{strip_mid(requirement_id)}"
+        return review_findings_rid(requirement_id)
 
     async def get_review_findings(self, requirement_id: str) -> Optional[dict]:
         """读取某需求的评审发现（含抽取字段与逐条修复状态）。无则返回 None。"""

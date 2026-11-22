@@ -42,13 +42,19 @@
 #                           acceptance_llm:
 #                             execution_mode: self
 #                             provider: vllm
-#                             model: qwen2.5-72b-instruct
+#                             model: chat-nothink
 #   required_sections    章节契约门禁（确定性结构校验，仅声明阶段生效）
 #   reflection_policy     验收反思闭环策略（可选，覆盖全局默认）
-#   require_ledger_confirmed  是否受跨系统契约台账门禁约束（可选）
+#   require_ledger_confirmed  旧字段：是否受跨系统契约台账门禁约束（等价 ledger_mode: require / 否 = consume）
+#   ledger_mode           契约台账参与模式（可选，推荐）：
+#                           off     不涉及——不注入台账投影、不做门禁、不被契约修订标脏；
+#                           consume 只读对齐——注入已确认契约，但未闭环不拦（默认）；
+#                           require 强制对齐——注入 + 未闭环 / 未定稿拦截确认。
+#                         需求级「流程编排」面板可按阶段覆盖（存 requirement_stage_overrides），
+#                         不必改本文件；解析优先级见 StageConfigMixin.ledger_mode。
 #   confirm_without_run  是否允许「未运行直接确认」（如 build 经外部工具改码）
 #   shell_cli            仅 shell 模式：借用的外部 CLI
-#                        （claude / workbuddy / qoder / trae / dsh，见 config/executors.yaml）
+#                        （claude / codebuddy / trae / dsh，见 config/executors.yaml）
 # =============================================================================
 
 sdlc:
@@ -70,7 +76,7 @@ sdlc:
       provider: ''          # 空 = 沿用执行方案 / 更外层配置
       model: ''             # 空 = 同上
       execution_mode: ''    # self(自研) / shell(执行器)；空 = 跟随执行方案
-      shell_cli: ''         # 验收用的 CLI：claude / workbuddy / qoder / trae / dsh；空 = 跟随
+      shell_cli: ''         # 验收用的 CLI：claude / codebuddy / trae / dsh；空 = 跟随
       require_independent: false   # true = 裁判与生成同模型时在运行流显式告警
       strict_evidence: true        # true = met=true 必须给出可定位依据
     interaction_ledger:
@@ -94,8 +100,11 @@ sdlc:
     label: 需求调研
     kind: doc
     execution_mode: self
-    provider: ollama
+    provider: vllm
     model: chat
+    # 断言级自查（最小 loop 的 R2）：R1 起草后，用代码库事实断言表对结论逐条核对
+    # （支持/推断/无依据）。只核对不改写，核对表追加到草稿末尾。默认关，灰度量。
+    assertion_loop: false
     roles:
     - requirement_researcher
     skills:
@@ -104,7 +113,7 @@ sdlc:
     doc_type: research
     accept_role: 需求分析师 / 技术负责人
     acceptance:
-    - 已给出明确的可行性结论（已实现 / 可实现 / 有条件实现 / 不可实现及原因）； 若代码已实现需求主体功能，必须判定为「已实现」，不得写成「需新建」
+    - 已给出明确的可行性结论（已实现 / 可实现 / 有条件实现 / 不可实现及原因）；判档须遵循提示词正文《「已实现」判定强制规则》的**业务语义等价性前置门禁**（动作 / 对象 / 目的三者一致），渠道同名或存在任意完整链路本身不构成已实现依据；同名异业务的历史实现须单列且不计入覆盖度，未通过门禁的如实写「可实现 / 需新建」
     - 已收敛给出「需求功能点 ↔ 参考借鉴实现 对照 / 对比分析」，逐条标注直接复用 / 需改造 / 缺口及来源路径；未把无关已有实现混杂进来
     - 已定位与需求相关的现有代码（模块 / 关键文件 / 关键类或方法）
     - 已评估业务影响范围（受影响的模块、数据流、上下游依赖）
@@ -116,7 +125,7 @@ sdlc:
     - id: conclusion
       match: 可行性结论
       must_contain: 已实现|可实现|有条件实现|不可实现
-      guidance: 缺可行性结论章节：按四选一判定（已实现/可实现/有条件实现/不可实现）并说明原因； 若代码已实现需求主体功能，必须判定为「已实现」，不得写成「需新建」
+      guidance: 缺可行性结论章节：按四选一判定（已实现/可实现/有条件实现/不可实现）并说明原因，判档须先过提示词正文《「已实现」判定强制规则》的语义等价门禁，不得仅凭渠道同名或链路齐全判「已实现」
     - id: capability_gap
       match: 能力缺口|对照|对比
       table_required: true
@@ -133,7 +142,7 @@ sdlc:
     label: 规划
     kind: doc
     execution_mode: self
-    provider: ollama
+    provider: vllm
     model: chat-nothink
     roles:
     - product_designer
@@ -163,8 +172,8 @@ sdlc:
     label: 设计
     kind: multi_doc
     execution_mode: self
-    provider: ollama
-    model: qwen2.5-72b-instruct
+    provider: vllm
+    model: chat
     roles:
     - code_analyst
     - system_architect
@@ -236,13 +245,17 @@ sdlc:
     - 当绑定多个代码库时，跨系统交互的代码实现须与台账「已确认」契约条目一致；构建中新发现的契约冲突须以「- [ ] 契约修订：[C-xx] <冲突说明>」列入待确认事项，不得静默偏离已确认契约
     confirm_without_run: true
     shell_cli: claude
+    # 本阶段产出会改动代码 → 确认前跑「契约回归核验」：把台账确认时的接口快照与当前代码
+    # 事实重算，承诺失效（确认时核到、构建后核不到）即拦（见 ledger/regression.py）。
+    # 仅在台账启用时生效；纯文档阶段不要打开，否则等于每阶段都做一次全库核验。
+    writes_code: true
   - id: review
     name: Review · 评审
     label: 评审
     kind: multi_doc
     execution_mode: self
-    provider: ollama
-    model: qwen2.5-72b-instruct
+    provider: vllm
+    model: chat
     roles:
     - static_reviewer
     - business_reviewer
@@ -292,8 +305,8 @@ sdlc:
     label: 测试
     kind: multi_doc
     execution_mode: self
-    provider: ollama
-    model: qwen2.5-72b-instruct
+    provider: vllm
+    model: chat
     roles:
     - test_architect
     - test_executor_webview

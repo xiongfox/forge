@@ -99,7 +99,10 @@ describe("Sidebar 需求卡片：流程编排入口", () => {
     expect(screen.getByText("5 阶段")).toBeInTheDocument();
     expect(screen.getByText("自定义1")).toBeInTheDocument();
     expect(screen.getByText("停用2")).toBeInTheDocument();
-    expect(screen.getByText("规划 → 设计 → 合规审查 → 评审 → 测试")).toBeInTheDocument();
+    // 阶段链以 chip 逐项呈现，顺序仍与后端 labels 一致
+    for (const label of ["规划", "设计", "合规审查", "评审", "测试"]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
   });
 
   it("未接入回调时不渲染编排小图标（卡片本就无进度条，组件可独立复用）", () => {

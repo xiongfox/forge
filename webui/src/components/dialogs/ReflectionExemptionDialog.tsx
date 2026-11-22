@@ -38,7 +38,9 @@ export function ReflectionExemptionDialog({
       title={stale ? "反思已过期，无法直接确认" : "反思质量未达标，确认受阻"}
       description={
         stale
-          ? "产出已被编辑或重跑，既有反思结论不再代表当前产出。建议先点「重新反思」再确认；若需直接放行请说明原因。"
+          // 到这里说明「确认时自动重判」没有走通（重判失败 / 重判后仍未更新），
+          // 所以文案要给的是「重试」与「带责放行」两条路，而不是再教一遍怎么点确定。
+          ? "既有反思结论不适用于当前产出或验收标准，自动重新反思未完成。可先重试「重新反思」，或填写理由带责放行。"
           : "仍有验收标准未满足。勾选改进建议重跑，或填写理由带责确认放行。"
       }
       width="max-w-lg"
@@ -99,7 +101,7 @@ export function ReflectionExemptionDialog({
           </div>
           {stale && (
             <Button size="sm" variant="primary" onClick={() => onReReflect(exemption.stageId)}>
-              <RotateCcw className="h-3.5 w-3.5" /> 改为「重新反思」后再确认
+              <RotateCcw className="h-3.5 w-3.5" /> 重试「重新反思」后再确认
             </Button>
           )}
         </div>
