@@ -36,7 +36,9 @@ webui/dist2/
 webui/vite.config.ts.timestamp-*
 
 # 研究运行产生的临时产物（8 字符随机目录 / 草稿 JSON）
-????????/
+# 注意：只限仓库根目录下的随机目录，否则会误伤 config/skills/ast-grep/、.../.factory/ 这类
+# 恰好 8 字符的合法目录（曾导致技能配置文件漏同步）。
+/????????/
 draft*.json
 
 # 一次性复现 / 临时脚本目录
