@@ -50,10 +50,18 @@ NODE_BIN="$(dirname "${NPM}")"
 # 0) 启动前先停掉同机已有的 forge 全套进程（与文末 stop 命令一致）。
 #    关键：kill(SIGTERM) 是异步的，旧代理可能还没释放 4000 端口就立刻 start.sh，
 #    新代理绑定失败、旧代理继续答 403 的竞态。杀完等待所有端口真正释放再启动。
+# 存储引擎：默认 file://（兼容既有 rocksdb 数据）。新部署建议 surrealkv://——
+#   SurrealDB 已把 file:// 标记 deprecated，且 rocksdb 每次启动要轮转 LOG 文件
+#   （LOG → LOG.old.<ts>）。在 macOS 上，若数据目录里的文件带 com.apple.provenance
+#   扩展属性，该轮转会返回 EPERM，表现为「首次能起、之后每次启动都 Operation not permitted」。
+#   surrealkv 没有 LOG 轮转，可反复重启。
+SURREAL_STORE="${SURREAL_STORE:-file://surreal}"
+
 stop_all() {
   echo "==> 停止已有 forge 进程（若运行中）"
   # pgrep 无匹配时 kill 收空参会报错，故统一 ||true；多模式依次 kill。
-  for _pat in 'surreal start file://surreal' 'run_litellm.py' 'run_forge.py' 'vite'; do
+  # 'surreal start' 不绑定引擎：file:// / surrealkv:// 起的实例都要能停掉。
+  for _pat in 'surreal start' 'run_litellm.py' 'run_forge.py' 'vite'; do
     _pids="$(pgrep -f "${_pat}" 2>/dev/null || true)"
     [ -n "${_pids}" ] && kill ${_pids} 2>/dev/null || true
   done
@@ -75,7 +83,7 @@ export SURREAL_USER SURREAL_PASS
 echo "==> 启动 SurrealDB（127.0.0.1:8001，数据目录 ${DATA_DIR}/surreal）"
 (
   cd "${DATA_DIR}"
-  surreal start file://surreal -A --user "${SURREAL_USER}" --pass "${SURREAL_PASS}" --bind 127.0.0.1:8001 \
+  surreal start "${SURREAL_STORE}" -A --user "${SURREAL_USER}" --pass "${SURREAL_PASS}" --bind 127.0.0.1:8001 \
     > "${DATA_DIR}/surreal.log" 2>&1 &
 )
 
@@ -154,4 +162,4 @@ echo "    forge 后端日志  ：${ROOT}/forge.log"
 echo "    前端工程日志    ：${ROOT}/webui.log"
 echo "    前端访问地址    ：http://127.0.0.1:5173/"
 echo "    LiteLLM 网关    ：http://127.0.0.1:${LITELLM_PORT}/"
-echo "    停止：kill \$(pgrep -f 'surreal start file://surreal') \$(pgrep -f run_litellm.py) \$(pgrep -f run_forge.py) \$(pgrep -f 'vite')"
+echo "    停止：kill \$(pgrep -f 'surreal start') \$(pgrep -f run_litellm.py) \$(pgrep -f run_forge.py) \$(pgrep -f 'vite')"
