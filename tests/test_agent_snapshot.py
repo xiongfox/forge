@@ -57,6 +57,14 @@ class FakeDB:
         self.scope_reads.append(codebase_id)
         return {"confirmed": True} if codebase_id is None else None
 
+    async def list_roles(self):
+        return [
+            {"role_id": "general_doc_writer", "label": "通用文档",
+             "system_prompt": "你是通用文档撰写者", "allowed_tools": [], "version": 2},
+            {"role_id": "dev_engineer", "label": "开发工程师",
+             "system_prompt": "", "allowed_tools": ["Bash"], "version": 1},
+        ]
+
 
 async def test_snapshot_shape_and_path_stripping():
     db = FakeDB()
@@ -124,6 +132,46 @@ def test_config_version_counts_overrides_and_custom_stages():
     assert compute_config_version(root, {}, [], {"s": {"p": "1"}}) != base
 
 
+def test_config_version_counts_roles_not_agents_yaml():
+    """角色正文进指纹；agents.yaml 出指纹。
+
+    角色是运行时事实源（`roles` 表），所以「人格改了什么」必须能从版本号看出来。
+    反过来，agents.yaml 只是首启种子 + 导出产物：把文件算进指纹会让一次无关的导出
+    改变版本号，而真正的人格改动反而漏算。
+    """
+    from forge.agent_snapshot import _CONFIG_FILES
+
+    assert "agents.yaml" not in _CONFIG_FILES, "agents.yaml 已降级为种子，不应再进指纹"
+    root = Path(__file__).resolve().parents[1] / "config"
+    base = compute_config_version(root, {}, [], {}, {})
+    changed = compute_config_version(
+        root, {}, [], {}, {"general_doc_writer": {"system_prompt": "新人格", "version": 2}})
+    assert changed != base
+
+
+async def test_snapshot_carries_roles():
+    """角色随快照下发：节点侧因此不读 agents.yaml，也就没有「服务端改了、节点照旧」。"""
+    db = FakeDB()
+    task = {"task_id": "t1", "requirement_id": REQ, "stage": "product_design",
+            "attempt_no": "a1"}
+    snap = await build_snapshot(db, task)
+    assert snap["roles"]["general_doc_writer"]["system_prompt"] == "你是通用文档撰写者"
+    assert snap["roles"]["dev_engineer"]["allowed_tools"] == ["Bash"]
+
+
+async def test_snapshot_survives_role_read_failure():
+    """读角色失败不该让整次运行起不来：退化为空、节点回落本地种子（并告警）。"""
+    class NoRolesDB(FakeDB):
+        async def list_roles(self):
+            raise RuntimeError("db down")
+
+    task = {"task_id": "t1", "requirement_id": REQ, "stage": "product_design",
+            "attempt_no": "a1"}
+    snap = await build_snapshot(NoRolesDB(), task)
+    assert snap["roles"] == {}
+    assert snap["config_version"]  # 版本号仍算出来了（sdlc.yaml 读得到）
+
+
 async def test_snapshot_is_json_serializable_with_record_ids():
     """真实故障回归：SurrealDB 返回的 `id` 是 RecordID 对象，直接进快照会让
     快照接口 500 —— 而快照是开跑的前置，等于整次运行起不来。"""
@@ -146,3 +194,85 @@ async def test_snapshot_is_json_serializable_with_record_ids():
     json.dumps(snap, ensure_ascii=False)
     assert snap["overrides"]["product_design"]["id"] == "requirement_stage_overrides:x"
     assert snap["custom_stages"][0]["id"] == "requirement_custom_stages:y"
+
+
+# ---------------------------------------------------------------------------
+# 配置快照留档：只留「决定提示词正文」的那几样
+# ---------------------------------------------------------------------------
+def test_config_snapshot_record_keeps_only_prompt_inputs():
+    from forge.agent_snapshot import config_snapshot_record
+
+    snap = {
+        "roles": {"general_doc_writer": {"system_prompt": "人格", "version": 3}},
+        "providers": {"default_provider": "p1", "providers": {
+            "p1": {"label": "网关", "model_aliases": {"chat": "qwen3:14b"}}}},
+        "templates": {"product_design": {"prompt": "x"}},
+        "custom_stages": [{"id": "diag_probe"}],
+        "overrides": {"product_design": {"provider": "p1"}},
+        # 这些随每次运行变化，属于「运行态」不是「配置」，不该进留档
+        "states": [{"stage_id": "s", "state": {"draft_content": "正文"}}],
+        "requirement": {"content": "需求正文"},
+    }
+    catalog = {"product_design": {"kind": "doc", "order": 2,
+                                 "roles": ["product_designer"], "prompt": "很长"}}
+    rec = config_snapshot_record(snap, catalog, "abc123")
+
+    assert rec["version"] == "abc123"
+    assert rec["roles"]["general_doc_writer"]["system_prompt"] == "人格"
+    # 供应商元数据也留档：要能回答「那次用的是哪家的哪个模型」
+    assert rec["providers"]["providers"]["p1"]["model_aliases"] == {"chat": "qwen3:14b"}
+    assert rec["stage_templates"] == {"product_design": {"prompt": "x"}}
+    assert rec["custom_stages"] == [{"id": "diag_probe"}]
+    assert rec["overrides"] == {"product_design": {"provider": "p1"}}
+    # 结构只留摘要：kind / order / roles，阶段正文不进（那是模板的事）
+    assert rec["stage_catalog"] == {
+        "product_design": {"kind": "doc", "order": 2, "roles": ["product_designer"]}}
+    assert "states" not in rec and "requirement" not in rec
+
+
+# ---------------------------------------------------------------------------
+# 供应商元数据：随快照下发，但**不带密钥**
+# ---------------------------------------------------------------------------
+PROVIDER_META = {
+    "default_provider": "p1",
+    "providers": {
+        "p1": {"label": "内网网关", "type": "openai", "litellm_provider": "openai",
+               "provider_url": "http://10.0.0.9:8000", "default_model": "qwen3:14b",
+               "model_aliases": {"chat": "qwen3:14b"}, "models": ["qwen3:14b"]},
+    },
+}
+
+
+async def test_snapshot_carries_provider_metadata():
+    db = FakeDB()
+    task = {"task_id": "t1", "requirement_id": REQ, "stage": "product_design",
+            "attempt_no": "a1"}
+    snap = await build_snapshot(db, task, providers=PROVIDER_META)
+    assert snap["providers"]["default_provider"] == "p1"
+    assert snap["providers"]["providers"]["p1"]["model_aliases"]["chat"] == "qwen3:14b"
+    # 没传按「未下发」处理：空字典，节点侧据此回落本地并告警
+    assert (await build_snapshot(db, task))["providers"] == {}
+
+
+def test_config_version_counts_provider_aliases():
+    """别名映射决定「chat 落到哪个模型」——换一次映射就是换了一次大脑。
+
+    否则「模型换了、版本号没变」，产出差异事后无法归属。
+    """
+    root = Path(__file__).resolve().parents[1] / "config"
+    base = compute_config_version(root, {}, [], {}, {}, PROVIDER_META)
+    moved = {"default_provider": "p1", "providers": {"p1": {
+        **PROVIDER_META["providers"]["p1"],
+        "model_aliases": {"chat": "qwen3:32b"}}}}
+    assert compute_config_version(root, {}, [], {}, {}, moved) != base
+
+
+def test_config_version_ignores_provider_secrets():
+    """指纹只看下发的元数据，所以本机密钥轮换不该让版本号漂移。"""
+    import json as _json
+    # provider_metadata() 的产物里根本没有 api_key 这个字段：语义上密钥不可能进指纹
+    from forge.llm_client import PROVIDER_METADATA_FIELDS
+    assert "api_key" not in PROVIDER_METADATA_FIELDS
+    assert "base_url" not in PROVIDER_METADATA_FIELDS
+    assert "proxy_url" not in PROVIDER_METADATA_FIELDS
+    assert _json.dumps(PROVIDER_META).find("sk-") == -1

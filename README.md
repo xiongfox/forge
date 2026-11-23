@@ -166,7 +166,7 @@ python run_forge.py --role=control
 | `/api/requirements/{id}/build-sandbox*` | worktree 落在本机磁盘 |
 | `/api/requirements/{id}/references/{ref}/refresh` | 本机出网抓取 |
 | `POST /api/requirements/{id}/interaction-ledger/{rebuild,rejudge}` | 核验本机源码中的接口 |
-| `/api/executors*`、`/api/providers*`、`/api/litellm-*` | 本机路径、本机 `providers.yaml` 与密钥、本机投影文件 |
+| `/api/executors*`、`/api/providers*`、`/api/litellm-*` | 本机 CLI 路径、代理进程与投影文件（供应商配置事实源已是 `providers` 表，但管理端点仍归执行面） |
 
 判断「是不是执行面」的唯一实现是 `forge/plane.py` 的规则表；新增执行面端点必须在那里登记，
 `tests/test_plane_role.py` 会同时拦住「规则写错」与「新增端点忘了登记」。
@@ -443,7 +443,11 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 
 ## 8. 安全与密钥
 
-- **密钥只走环境变量**：`providers.yaml` 的 `api_key` 只允许空串或 `${VAR}`；字面量由
+- **供应商配置事实源是 `providers` 表**（`providers:<name>`）；`config/providers.yaml` 已降为
+  **首启种子 + 导出产物**（`POST /api/providers/export`）。`api_key` 在库里只存 `${VAR}` 引用
+  或空串，通过 API 传明文一律 **400**；`tests/test_config_security.py` 继续守卫 yaml 与
+  `.env.example` 的一致性。
+- **密钥只走环境变量**：配置里的 `api_key` 只允许空串或 `${VAR}`；字面量由
   `tests/test_config_security.py` 守卫（含 `sk-` 模式扫描、`.env.example` 声明一致性）。
 - **插值单一实现**：`forge/env_expand.py` 是唯一实现，代理侧（`litellm_config_builder`）与
   后端（`llm_client`）共用。变量未注入时打一条去重告警——否则「密钥为空」只会表现为上游 401。
@@ -451,7 +455,38 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
   （`llm_client.audit_provider_credentials()`），本机免鉴权后端（如 Ollama）不误报。
 - **默认凭据必须改**：首次启动种子 `admin / admin123`，SurrealDB 默认 `root / root`；未改时
   每次启动都会告警。暴露到不可信网络前必须通过 `FORGE_ADMIN_PASSWORD` / `SURREAL_PASS` 改强口令。
-- **代理边界**：LiteLLM 代理默认开放模式（无 `master_key`），**仅限本机 / 内网**；切勿直接暴露公网。
+
+### 8.1 服务端统一网关（密钥集中，可选）
+
+§5.3 的目标态：**默认行为不破坏单机部署**，严格模式由显式环境变量开关启用。
+
+| 模式 | 开启条件 | 节点侧 | 代理行为 |
+|---|---|---|---|
+| 开放（默认） | `FORGE_PROXY_MASTER_KEY` 为空 | 各节点 `.env` 配 `FORGE_LLM_KEY` / `VLLM_API_KEY` 等，与历史一致 | 无 `master_key`，请求免鉴权；`allow_client_side_credentials` 保持原值 |
+| 严格 | 服务端 `FORGE_PROXY_MASTER_KEY` 非空 | 节点改配 `FORGE_PROXY_API_KEY`（服务端签发的虚拟密钥），**不再配上游 key** | 代理要求 master_key / 虚拟密钥；同时关闭请求级动态路由与 `allow_requests_on_base_url`，堵住绕过 `/v1` 的口子 |
+
+master_key 只经进程环境变量 `LITELLM_MASTER_KEY` 传给代理，**不写进**生成的
+`.tmp/litellm_config.generated.yaml`（权限 600），更不写死在代码 / 配置里。
+该投影文件由后端 lifespan 从服务层无密钥视图生成；独立启动的 `run_litellm.py`
+只在文件不存在时才从种子 yaml 兜底生成一次，**不会覆盖后端已生成的文件**。
+
+**开放 → 严格迁移步骤**
+
+1. 服务端 `.env` 设置 `FORGE_PROXY_MASTER_KEY=<强随机值>`，重启 LiteLLM 代理
+   （`run_litellm.py` 自动注入 `LITELLM_MASTER_KEY`）。
+2. 签发一把节点虚拟密钥：
+   ```bash
+   export FORGE_PROXY_MASTER_KEY='<上一步的值>'
+   python scripts/manage_proxy_keys.py issue --alias node-01 \
+     --models ollama/chat,vllm/chat --out-file ~/.forge/node-key   # 文件权限 600
+   ```
+3. 每个执行节点把生成的值配置为 `FORGE_PROXY_API_KEY`；可移除节点上的上游 key。
+4. 轮换：`python scripts/manage_proxy_keys.py rotate --old-key <旧值> --alias node-01 \
+   --models ollama/chat,vllm/chat`，再更新各节点变量。
+5. 回退：清空 `FORGE_PROXY_MASTER_KEY` / `FORGE_PROXY_API_KEY` 并重启代理，即回到开放模式。
+
+`python scripts/manage_proxy_keys.py list` 可列出已签发密钥（仅别名与模型，不回显明文）。
+虚拟密钥的允许模型由 `--models` 限定，别用通配；不要把签出的 key 贴到聊天 / issue / 日志。
 
 完整安全模型与加固清单见 [SECURITY.md](./SECURITY.md)。
 
@@ -461,10 +496,10 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 
 ```bash
 # 后端（须项目 venv）
-./.venv/bin/python -m pytest -q                      # 1164 passed / 1 skipped
+./.venv/bin/python -m pytest -q                      # 1695 passed / 1 skipped（本轮实测，0 failed）
 
-# 前端
-cd webui && npx tsc -b && npx vitest run             # 440 passed / 63 files
+# 前端（本轮未改动前端，沿用历史记录）
+cd webui && npx tsc -b && npx vitest run             # 历史基线 499 passed / 70 files
 ```
 
 测试用内存桩替代 SurrealDB（`tests/conftest.py`），无需起库即可跑全量。除功能用例外，还有四类

@@ -36,6 +36,7 @@ from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 from ..proxy_runtime_service import sync_runtime_config, probe_provider
+from .. import provider_service
 
 logger = logging.getLogger(__name__)
 
@@ -122,27 +123,34 @@ class ProviderUpdateReq(BaseModel):
 
 @router.put("/api/providers/{name}")
 async def api_provider_update(name: str, req: ProviderUpdateReq, request: Request = None):
-    """更新供应商密钥 / 默认模型 / 供应商地址 / 展示名 / 类型 / 模型清单，写回 providers.yaml 并热生效。
+    """更新供应商：写 `providers` 表（事实源）→ 整体热替换内存 → 重新投影代理。
 
-    代理地址不在供应商页配置（全局网关，默认 http://127.0.0.1:4000/v1，由 litellm_config.yaml
-    维护）；实际请求统一发到该代理，由代理按 litellm_config.yaml 路由。
+    api_key 只接受空串 / `${VAR}` 引用字面量（明文一律 400），真实值由服务端 `.env`
+    注入；默认开放模式下节点仍各配各的 key，严格模式走服务端网关虚拟密钥。
     """
     _require_admin(request)
     try:
-        p = orchestrator.llm.update_provider(
-            name, api_key=req.api_key, default_model=req.default_model,
+        await provider_service.update_provider(
+            db, name,
+            api_key=req.api_key, default_model=req.default_model,
             provider_url=req.provider_url, label=req.label, category=req.category,
             models=req.models, context_limit=req.context_limit, max_tokens=req.max_tokens,
             max_output_tokens=req.max_output_tokens,
+        )
+        orchestrator.llm.apply_providers(
+            await provider_service.load_registry(db),
+            await provider_service.default_provider(db),
         )
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    # 重新投影代理运行时配置：代理以 --reload 监听生成的 YAML，自动加载新 key/路由，
-    # 无需手动重启代理。投影失败不吞——否则用户界面会误以为「已生效」。
+    p = orchestrator.llm.get_provider(name)
+    # 重新投影代理运行时配置：源是服务层的无密钥视图，不是 providers.yaml。
+    # 代理以 --reload 监听生成的 YAML，自动加载新 key/路由。投影失败不吞——
+    # 否则用户界面会误以为「已生效」。
     try:
-        sync = await sync_runtime_config()
+        sync = await sync_runtime_config(providers_view=await provider_service.config_view(db))
     except Exception as e:  # noqa: BLE001
         logger.exception("重新投影 LiteLLM 运行时配置失败")
         raise HTTPException(status_code=500, detail=f"配置已保存，但同步到 LLM 代理失败: {e}")
@@ -175,24 +183,28 @@ class ProviderAddReq(BaseModel):
 
 @router.post("/api/providers")
 async def api_provider_add(req: ProviderAddReq, request: Request = None):
-    """新增供应商，写回 providers.yaml 并热生效。
+    """新增供应商：写 `providers` 表 → 整体热替换 → 重新投影代理。
 
-    执行器后端（claude_cli）不属于供应商，不走本接口；代理路由仍由 litellm_config.yaml 维护。
+    执行器后端（claude_cli）不属于新增入口的范畴；api_key 只接受 `${VAR}` 引用。
     """
     _require_admin(request)
     try:
-        orchestrator.llm.add_provider(req.name, {
+        await provider_service.add_provider(db, req.name, {
             "label": req.label, "category": req.category, "type": req.type,
             "provider_url": req.provider_url, "api_key": req.api_key,
             "default_model": req.default_model, "models": req.models,
             "context_limit": req.context_limit, "max_tokens": req.max_tokens,
         })
+        orchestrator.llm.apply_providers(
+            await provider_service.load_registry(db),
+            await provider_service.default_provider(db),
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=409, detail=str(e))
     try:
-        sync = await sync_runtime_config()
+        sync = await sync_runtime_config(providers_view=await provider_service.config_view(db))
     except Exception as e:  # noqa: BLE001
         logger.exception("新增供应商后重新投影 LiteLLM 运行时配置失败")
         raise HTTPException(status_code=500, detail=f"供应商已保存，但同步到 LLM 代理失败: {e}")
@@ -203,20 +215,41 @@ async def api_provider_add(req: ProviderAddReq, request: Request = None):
 
 @router.delete("/api/providers/{name}")
 async def api_provider_delete(name: str, request: Request = None):
-    """删除供应商（不允许删当前默认供应商，至少保留一个），写回 providers.yaml 并热生效。"""
+    """删除供应商：从 `providers` 表删除 → 整体热替换 → 重新投影代理。
+
+    默认供应商、被 sdlc.yaml / 阶段模板 / 自定义阶段引用的供应商一律拒绝删除。
+    """
     _require_admin(request)
     try:
-        res = orchestrator.llm.delete_provider(name)
+        res = await provider_service.delete_provider(db, name)
+        orchestrator.llm.apply_providers(
+            await provider_service.load_registry(db),
+            await provider_service.default_provider(db),
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     try:
-        sync = await sync_runtime_config()
+        sync = await sync_runtime_config(providers_view=await provider_service.config_view(db))
     except Exception as e:  # noqa: BLE001
         logger.exception("删除供应商后重新投影 LiteLLM 运行时配置失败")
         raise HTTPException(status_code=500, detail=f"供应商已删除，但同步到 LLM 代理失败: {e}")
     return {"ok": True, **res, "proxy_routes": sync["routes"]}
+
+
+@router.post("/api/providers/export")
+async def api_providers_export(request: Request = None):
+    """把注册表写回 `config/providers.yaml`（显式运维动作）。
+
+    该文件现在是**首启种子 + 导出产物**，不再是事实源；导出内容里 api_key 只有
+    `${VAR}` 引用或空串，绝无明文。写盘幂等（内容相同不刷新 mtime）。
+    """
+    _require_admin(request)
+    try:
+        return await provider_service.write_seed_file(db)
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"导出种子文件失败: {e}")
 
 
 # ============ LiteLLM 代理配置（litellm_config.yaml）============

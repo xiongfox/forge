@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 # 结果提交里允许出现的写分区（闭集）。多写一类必须在服务端应用器里同步实现，
 # 否则会被静默丢弃——这正是「点了没反应」类故障的来源，故用闭集显式拒绝。
-WRITE_SECTIONS = ("stage_states", "review_findings", "review_scope", "runs")
+WRITE_SECTIONS = ("stage_states", "review_findings", "review_scope", "runs", "task_results")
 
 
 class SnapshotMiss(KeyError):
@@ -86,6 +86,9 @@ class RemoteForgeDB:
             "review_findings": {},
             "review_scope": {},
             "runs": {},
+            # 三类本地操作（review_collect / ledger_recheck / reference_refresh）的返回值。
+            # 它们不改写产出正文，只是把「本机算出来的事实」带回控制面供人查看。
+            "task_results": {},
         }
         logger.info(
             "RemoteForgeDB 就绪：requirement=%s 状态 %d 条 绑定 %d 个 自定义阶段 %d 个 "
@@ -282,6 +285,16 @@ class RemoteForgeDB:
             raise ValueError("record_run 缺少 attempt_no")
         self._writes["runs"][attempt] = dict(run)
 
+    def save_task_result(self, key: str, value: Any) -> None:
+        """本地操作的返回值进缓冲，随结果提交上行。
+
+        key 用任务语义命名（如 `review_collect` / `reference_refresh:<ref_id>`），
+        同一 key 覆盖（同一次任务只跑一遍）。不接受空 key——那会让多类结果互相覆盖。
+        """
+        if not str(key or "").strip():
+            raise ValueError("save_task_result 需要非空 key")
+        self._writes["task_results"][str(key)] = value
+
     async def list_runs(self, requirement_id: str = None, stage: str = None,
                         limit: int = 0) -> List[Dict[str, Any]]:
         rows = list(self._writes["runs"].values())
@@ -302,6 +315,7 @@ class RemoteForgeDB:
             "review_findings": {rid: rec for rid, rec in self._writes["review_findings"].items()},
             "review_scope": [v for v in self._writes["review_scope"].values()],
             "runs": [r for r in self._writes["runs"].values()],
+            "task_results": dict(self._writes["task_results"]),
         }
 
     def has_writes(self) -> bool:

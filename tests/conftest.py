@@ -219,8 +219,92 @@ class MemoryForgeDB:
         return True
 
 
+class FakeRolesDB:
+    """`roles` / `config_snapshots` 的内存替身（外加引用统计要读的两张表）。
+
+    只实现 `role_service` 消费的方法，语义与 `store/db_roles.py` 对齐（save_role 整体
+    覆盖、同 version 快照只认第一次写入），但**不模拟 SurrealQL**——SQL 契约
+    （参数绑定 / 注入防护 / 幂等语句）由 `tests/test_db_roles.py` 用查询记录桩单独守护。
+    """
+
+    def __init__(self):
+        self.roles = {}          # role_id -> dict
+        self.snapshots = {}      # version -> dict
+        self.templates = []      # list_stage_templates()
+        self.custom_stages = []  # list_all_custom_stages()
+        self.calls = []          # 写调用留痕，供「端点真的改了库」断言
+
+    # ---- 角色 ----
+    async def list_roles(self):
+        return [copy.deepcopy(r) for _, r in sorted(self.roles.items())]
+
+    async def get_role(self, role_id):
+        r = self.roles.get(str(role_id or "").strip())
+        return copy.deepcopy(r) if r else None
+
+    async def save_role(self, role_id, data):
+        rid = str(role_id or "").strip()
+        rec = {**copy.deepcopy(data), "role_id": rid}
+        self.roles[rid] = rec
+        self.calls.append(("save_role", rid))
+        return copy.deepcopy(rec)
+
+    async def delete_role(self, role_id):
+        rid = str(role_id or "").strip()
+        if self.roles.pop(rid, None) is None:
+            return False
+        self.calls.append(("delete_role", rid))
+        return True
+
+    async def count_roles(self):
+        return len(self.roles)
+
+    # ---- 配置快照 ----
+    async def get_config_snapshot(self, version):
+        s = self.snapshots.get(str(version or ""))
+        return copy.deepcopy(s) if s else None
+
+    async def save_config_snapshot(self, version, data):
+        v = str(version or "")
+        if not v or v in self.snapshots:
+            return False
+        self.snapshots[v] = {**copy.deepcopy(data), "version": v}
+        return True
+
+    # ---- 引用统计依赖的两张表 ----
+    async def list_stage_templates(self):
+        return [copy.deepcopy(t) for t in self.templates]
+
+    async def list_all_custom_stages(self):
+        return [copy.deepcopy(s) for s in self.custom_stages]
+
+
+class RolesOnlyLLM:
+    """只有角色注册表的 LLM 替身：不发任何请求，但 `_system_prompt` 语义与真实实现一致。
+
+    为什么要给测试编排器装一个 `llm`：`role_ids()` 是「角色写入即合法」的唯一判据，
+    取的是 `llm.config` 的键。若测试实例没有 `llm`，任何走角色校验的端点都会
+    AttributeError —— 那不是「免 LLM」，而是「少了一个不变式」。
+    """
+
+    def __init__(self, config_path):
+        import yaml
+        self.config_path = str(config_path)
+        with open(self.config_path, "r", encoding="utf-8") as f:
+            self.config = yaml.safe_load(f) or {}
+
+    def apply_roles(self, roles):
+        self.config = dict(roles or {})
+        return len(self.config)
+
+    def _system_prompt(self, agent_type: str, override: str = None) -> str:
+        if override:
+            return override
+        return self.config.get(agent_type, {}).get("system_prompt", "")
+
+
 def make_orchestrator(bindings=None) -> StageOrchestrator:
-    """构造「无 LLM / 无 DB」的编排器（配置来自真实 sdlc.yaml）。"""
+    """构造「免 LLM 请求 / 免 DB」的编排器（配置来自真实 sdlc.yaml）。"""
     orch = StageOrchestrator.__new__(StageOrchestrator)
     root = Path(__file__).resolve().parents[1]
     orch.sdlc_config_path = root / "config" / "sdlc.yaml"
@@ -228,6 +312,9 @@ def make_orchestrator(bindings=None) -> StageOrchestrator:
     orch.state = MemoryStore()
     orch.forge_db = MemoryForgeDB(bindings)
     orch.state.forge_db = orch.forge_db
+    # 角色来自种子文件、且标记为「非库来源之外」——即不再尝试读库（测试无 DB）
+    orch.llm = RolesOnlyLLM(orch.agents_config)
+    orch._roles_from_snapshot = True
     orch._load_sdlc()
     return orch
 

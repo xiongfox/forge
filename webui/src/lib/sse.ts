@@ -1,8 +1,9 @@
-// 阶段运行流式消费（与后端「后台执行 + 可订阅/重连」模型对齐）。
+// 阶段运行流式消费（前端运行入口统一走 Agent 任务通道）。
 //
-// 后端模型：POST /api/stage/run/{stage} 启动一条独立后台任务（与连接解耦，页面刷新/关闭后
-// 仍继续跑完并落库），该接口仅订阅并转发事件流；GET /api/stage/run/{stage}/stream 用于
-// 断线/刷新后重新订阅同一后台任务（从 cursor 补发缓冲事件并实时续看）。
+// 后端模型：POST /api/agent/tasks 只**建任务**（控制面不执行），执行节点认领后跑，
+// 节点把事件成批上报、结果一次性提交。浏览器订阅 GET /api/agent/tasks/{id}/stream：
+// 从 run_events 按 seq 补发，断线/刷新后接着看。B1 的隔离因此真正生效——
+// 默认部署也在独立进程里执行，服务端进程只存状态与结论。
 //
 // 事件形态（每行 `data: {...}`）：
 //   {content} / {done:true} / {error} / {type:"thought"} /
@@ -60,8 +61,10 @@ export interface ConnectStageRunOptions {
   // 执行模式（self=自研 / shell=执行器）与执行器 CLI（claude）
   mode?: string | null;
   shellCli?: string | null;
-  /** true=仅订阅（GET /stream，用于重连/刷新续看）；false=启动运行（POST /run）。 */
+  /** true=仅订阅（续看/刷新）；false=建任务启动运行。 */
   subscribeOnly?: boolean;
+  /** 已知任务 id（订阅续看时传入可跳过 active 探测；启动后由本模块回填）。 */
+  taskId?: string;
   /** 订阅时从哪个事件序号开始补发（用于断线后续看，避免重复接收）。 */
   cursor?: number;
   /** 每消费一个事件回传最新序号：上层按 (阶段,系统) 缓存，下次订阅续看从该序号开始。
@@ -211,38 +214,75 @@ async function consumeStageStream(
   return { terminal: false, cursor };
 }
 
-/** 构造流的 URL：订阅补发 cursor、系统、客户端标识都参与查询串。 */
-function buildStreamUrl(opts: ConnectStageRunOptions, subscribeOnly: boolean, cursor: number): string {
-  const { stage, requirementId } = opts;
-  const p = new URLSearchParams({ requirement_id: requirementId });
-  if (subscribeOnly) {
-    p.set("cursor", String(cursor));
-    if (opts.codebaseId) p.set("codebase_id", opts.codebaseId);
-    if (opts.clientId) p.set("client_id", opts.clientId);
-    return `/api/stage/run/${encodeURIComponent(stage)}/stream?${p.toString()}`;
+/** 需求被别的执行占着：与「本机已在跑」是两种动作，不能合并成一句错误。 */
+class LockedError extends Error {
+  constructor(public detail: RequirementLockDetail) {
+    super(detail.message || "需求已被占用");
   }
-  if (opts.provider) p.set("provider", opts.provider);
-  if (opts.model) p.set("model", opts.model);
-  if (opts.mode) p.set("mode", opts.mode);
-  if (opts.mode === "shell" && opts.shellCli) p.set("shell_cli", opts.shellCli);
-  if (opts.codebaseId) p.set("codebase_id", opts.codebaseId);
-  if (opts.fixMode && opts.fixMode !== "run") p.set("fix_mode", opts.fixMode);
-  if (opts.clientId) p.set("client_id", opts.clientId);
-  return `/api/stage/run/${encodeURIComponent(stage)}?${p.toString()}`;
 }
 
-/** 断线后探测后台任务是否仍在运行（只有仍在跑才值得续订）。 */
-async function probeRunning(opts: ConnectStageRunOptions): Promise<boolean> {
+/** 建任务：控制面只登记意图，不执行。重复点击返回既有任务（deduplicated）。 */
+async function createTaskRun(opts: ConnectStageRunOptions): Promise<{ taskId: string; deduplicated: boolean }> {
+  const params: Record<string, string> = {};
+  if (opts.provider) params.provider = opts.provider;
+  if (opts.model) params.model = opts.model;
+  if (opts.mode) params.mode = opts.mode;
+  if (opts.mode === "shell" && opts.shellCli) params.shell_cli = opts.shellCli;
+  if (opts.fixMode && opts.fixMode !== "run") params.fix_mode = opts.fixMode;
+  const res = await fetch("/api/agent/tasks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "stage_run",
+      requirement_id: opts.requirementId,
+      stage: opts.stage,
+      codebase_id: opts.codebaseId || "",
+      params,
+    }),
+    signal: opts.signal,
+  } as ForgeRequestInit);
+  if (!res.ok) {
+    const detail = await readErrorDetail(res);
+    if (res.status === 409 && detail?.code === "requirement_locked") throw new LockedError(detail);
+    // 其它 409 视为「已有在跑」：交给 active 探测继续订阅，不打断用户
+    if (res.status === 409) return { taskId: "", deduplicated: true };
+    throw new Error(`建任务失败 HTTP ${res.status}${detail?.message ? "：" + detail.message : ""}`);
+  }
+  const data = await res.json();
+  return { taskId: String(data?.task_id || ""), deduplicated: !!data?.deduplicated };
+}
+
+/** 刷新 / 断线后续看：找该 (需求, 阶段, 系统) 当前在跑的任务。 */
+async function probeActiveTask(opts: ConnectStageRunOptions): Promise<string> {
   try {
-    const init: ForgeRequestInit = { signal: opts.signal };
-    const stRes = await fetch(
-      `/api/stage/run/${encodeURIComponent(opts.stage)}/status?requirement_id=${encodeURIComponent(opts.requirementId)}` +
-        (opts.codebaseId ? `&codebase_id=${encodeURIComponent(opts.codebaseId)}` : ""),
-      init
-    );
-    if (!stRes.ok) return false;
-    const st = await stRes.json();
-    return !!(st && st.running);
+    const p = new URLSearchParams({
+      requirement_id: opts.requirementId,
+      stage: opts.stage,
+    });
+    if (opts.codebaseId) p.set("codebase_id", opts.codebaseId);
+    const res = await fetch(`/api/agent/tasks/active?${p.toString()}`, { signal: opts.signal });
+    if (!res.ok) return "";
+    const data = await res.json();
+    return String(data?.task_id || "");
+  } catch {
+    return "";
+  }
+}
+
+/** 构造订阅 URL：从上次消费的 seq 补发。 */
+function buildTaskStreamUrl(taskId: string, afterSeq: number, clientId?: string): string {
+  const p = new URLSearchParams({ after_seq: String(afterSeq) });
+  if (clientId) p.set("client_id", clientId);
+  return `/api/agent/tasks/${encodeURIComponent(taskId)}/stream?${p.toString()}`;
+}
+
+/** 断线后探测任务是否仍在运行（只有仍在跑才值得续订）。 */
+async function probeRunning(taskId: string, signal?: AbortSignal): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/agent/tasks/${encodeURIComponent(taskId)}`, { signal });
+    if (!res.ok) return false;
+    const task = await res.json();
+    return ["pending", "claimed", "running"].includes(String(task?.status || ""));
   } catch {
     return false;   // 探测失败不向上抛，也不无限续订
   }
@@ -290,43 +330,39 @@ export async function connectStageRun(opts: ConnectStageRunOptions): Promise<voi
   let cursor = opts.cursor ?? 0;
   let stale = 0;
 
+  let taskId = String(opts.taskId || "");
   while (!signal?.aborted) {
-    const init: ForgeRequestInit = {
-      method: subscribeOnly ? "GET" : "POST",
-      signal,
-      forgeTimeoutMs: 0,   // SSE 是长流，绝不套用普通请求超时
-    };
+    // ① 启动：建任务（控制面不执行）。需求被别人占着 → 如实上报，不能当「已在跑」去订阅。
+    if (!subscribeOnly && !taskId) {
+      try {
+        taskId = (await createTaskRun(opts)).taskId;
+      } catch (e) {
+        if (signal?.aborted) return;
+        if (e instanceof LockedError) handlers.onLocked?.(e.detail);
+        else handlers.onError?.(e instanceof Error ? e.message : String(e));
+        return;
+      }
+      subscribeOnly = true;   // 建完任务后本连接只订阅，不再重复建
+    }
+    // ② 续看：无任务 id 时按 (需求, 阶段, 系统) 找活跃任务；找不到就直接结束。
+    if (!taskId) {
+      taskId = await probeActiveTask(opts);
+      if (!taskId || signal?.aborted) return;
+    }
     let res: Response;
     try {
-      res = await fetch(buildStreamUrl(opts, subscribeOnly, cursor), init);
+      res = await fetch(buildTaskStreamUrl(taskId, cursor, opts.clientId), {
+        signal,
+        forgeTimeoutMs: 0,   // SSE 是长流，绝不套用普通请求超时
+      } as ForgeRequestInit);
     } catch (e) {
       if (signal?.aborted) return;
       handlers.onError?.(e instanceof Error ? e.message : String(e));
       return;
     }
     if (!res.ok || !res.body) {
-      // 409 有两种语义，**处置完全不同**，不能一律当「已在跑」：
-      //   requirement_locked → 需求被别的执行占着（跨用户 / 跨节点），本机根本没有可订阅的
-      //     会话，去订阅只会 404 静默 → 表现为「点了运行什么也没发生」。必须如实上报占用。
-      //   stage_running      → 本机同一 (需求,阶段,系统) 已在跑 → 改走订阅续看。
-      // 旧后端把两种都编码成 409 纯字符串 detail，故无 code 时按 stage_running 兼容。
-      if (res.status === 409 && !subscribeOnly) {
-        const detail = await readErrorDetail(res);
-        if (detail?.code === "requirement_locked") {
-          handlers.onLocked?.(detail);
-          return;
-        }
-        subscribeOnly = true;
-        // 不强制归零：调用方若已按 (阶段,系统) 缓存了续看进度（opts.cursor），
-        // 从 0 重放缓冲会把已显示的正文再 append 一遍（正文翻倍）。
-        // 未传 cursor 时仍为 0，保持「启动撞上已在跑 → 完整补发」的既有行为。
-        cursor = opts.cursor ?? 0;
-        continue;
-      }
-      if (res.status === 404 && subscribeOnly) {
-        return; // 无进行中的会话（如刷新发生在运行已结束后）
-      }
-      handlers.onError?.(`请求失败 HTTP ${res.status}`);
+      if (res.status === 404) return;   // 任务已清理 / 无进行中的会话
+      handlers.onError?.(`订阅任务失败 HTTP ${res.status}`);
       return;
     }
 
@@ -335,8 +371,8 @@ export async function connectStageRun(opts: ConnectStageRunOptions): Promise<voi
     cursor = outcome.cursor;
     if (outcome.terminal || signal?.aborted) return;
 
-    // 非终态断开：仅当后端仍在运行才续订，且从已消费 cursor 接着看
-    if (!(await probeRunning(opts)) || signal?.aborted) return;
+    // 非终态断开：仅当任务仍在跑才续订，且从已消费 cursor 接着看
+    if (!(await probeRunning(taskId, signal)) || signal?.aborted) return;
     // 本轮收到过新事件就清零；只有「反复断开 + 零进展」才累计为空转
     const progressed = cursor > prevCursor;
     stale = progressed ? 0 : stale + 1;

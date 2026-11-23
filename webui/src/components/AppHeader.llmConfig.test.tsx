@@ -3,6 +3,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { AppHeader } from "./AppHeader";
 import { ProviderDialog } from "./ProviderDialog";
 import { api, type User } from "../lib/api";
+import { PlaneContext } from "../lib/plane";
 
 /**
  * 顶栏入口契约：
@@ -49,6 +50,27 @@ describe("顶栏不再提供全局默认模型入口", () => {
   });
 });
 
+describe("控制面实例的能力收敛", () => {
+  it("control 角色下不渲染本机 LLM 配置入口", () => {
+    const onOpen = vi.fn();
+    const noop = vi.fn();
+    render(
+      <PlaneContext.Provider value={{ role: "control", executionAvailable: false }}>
+        <AppHeader
+          onOpenProviderConfig={onOpen}
+          dark={false}
+          onToggleDark={noop}
+          authUser={user}
+          onOpenUserManagement={noop}
+          onLogout={noop}
+        />
+      </PlaneContext.Provider>,
+    );
+    expect(screen.queryByRole("button", { name: "LLM 配置" })).toBeNull();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+});
+
 describe("LLM 配置弹窗的空清单兜底", () => {
   it("无供应商时落到新增表单，不请求详情接口", async () => {
     const getProvider = vi.spyOn(api, "getProvider").mockRejectedValue(new Error("不应调用"));
@@ -72,7 +94,7 @@ describe("LLM 配置弹窗的窗口预算字段", () => {
   const detail = {
     ...info,
     base_url: "http://127.0.0.1:4000", proxy_url: "http://127.0.0.1:4000",
-    provider_url: "http://192.0.2.10:4000/v1", route: "proxy",
+    provider_url: "http://gateway.internal.example:4000/v1", route: "proxy",
     api_key_masked: "sk-****",
   };
 
@@ -198,7 +220,7 @@ describe("LLM 配置弹窗的上游网关探测", () => {
   ];
   const detail = {
     ...providers[0], base_url: "http://127.0.0.1:4000", proxy_url: "http://127.0.0.1:4000",
-    provider_url: "http://192.0.2.10:4000/v1", route: "proxy", api_key_masked: "sk-****",
+    provider_url: "http://gateway.internal.example:4000/v1", route: "proxy", api_key_masked: "sk-****",
   };
 
   function renderDialog() {
@@ -210,20 +232,20 @@ describe("LLM 配置弹窗的上游网关探测", () => {
   it("探测成功 → 展示就绪 / 延迟 / 目标地址", async () => {
     const probe = vi.spyOn(api, "probeProvider").mockResolvedValue({
       ok: true, reason: "ok", hint: "上游网关就绪（地址、鉴权、模型推理均正常）。",
-      status: 200, latency_ms: 81, target: "http://192.0.2.10:4000/v1", label: "vllm",
+      status: 200, latency_ms: 81, target: "http://gateway.internal.example:4000/v1", label: "vllm",
     });
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));
     expect(await screen.findByText("上游网关就绪")).toBeInTheDocument();
     expect(screen.getByText(/81ms/)).toBeInTheDocument();
-    expect(screen.getByText(/192\.168\.110\.210/)).toBeInTheDocument();
+    expect(screen.getByText(/gateway\.internal\.example/)).toBeInTheDocument();
     expect(probe).toHaveBeenCalledWith("vllm");
   });
 
   it("探测失败 → 展示不可用与可操作原因，不回显密钥", async () => {
     vi.spyOn(api, "probeProvider").mockResolvedValue({
       ok: false, reason: "no_db_connection", hint: "上游网关返回 no_db_connection：通常是密钥无效或未生效。",
-      status: 400, latency_ms: 42, target: "http://192.0.2.10:4000/v1", label: "vllm",
+      status: 400, latency_ms: 42, target: "http://gateway.internal.example:4000/v1", label: "vllm",
     });
     renderDialog();
     fireEvent.click(screen.getByRole("button", { name: "探测上游网关" }));

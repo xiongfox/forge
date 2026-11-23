@@ -61,7 +61,8 @@ stop_all() {
   echo "==> 停止已有 forge 进程（若运行中）"
   # pgrep 无匹配时 kill 收空参会报错，故统一 ||true；多模式依次 kill。
   # 'surreal start' 不绑定引擎：file:// / surrealkv:// 起的实例都要能停掉。
-  for _pat in 'surreal start' 'run_litellm.py' 'run_forge.py' 'vite'; do
+  # forge-agent 必须在后端之前停：否则它会在后端已关时继续长轮询、刷错误日志
+  for _pat in 'forge_agent.__main__' 'surreal start' 'run_litellm.py' 'run_forge.py' 'vite'; do
     _pids="$(pgrep -f "${_pat}" 2>/dev/null || true)"
     [ -n "${_pids}" ] && kill ${_pids} 2>/dev/null || true
   done
@@ -155,11 +156,27 @@ echo "==> 启动前端工程（Vite 开发服务器，默认 :5173，Node $("${N
 cd "${ROOT}/webui"
 "${NPM}" run dev > "${ROOT}/webui.log" 2>&1 &
 
+# 5) 本地执行节点自举 + 常驻（前端已全量走任务通道，必须有节点在拉任务，
+#    否则点「运行」只会把任务留在 pending、界面毫无动静）。
+# bootstrap_local 幂等：已有有效 node.yaml 就复用，不重复登记（重登会让旧令牌失效）。
+# 自举失败不能让 start.sh 在 set -e 下静默退出——必须显眼告警，否则又是「点了没反应」。
+echo "==> 自举并拉起本地执行节点（forge-agent）"
+cd "${ROOT}"
+if "${ROOT}/.venv/bin/python" -m forge_agent.bootstrap_local >> "${ROOT}/agent.log" 2>&1; then
+  # 节点连本地 8011 同样不能走 HTTP 代理（同后端直连口径）。
+  no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost" \
+    "${ROOT}/.venv/bin/python" -m forge_agent.__main__ >> "${ROOT}/agent.log" 2>&1 &
+  echo "    ✅ 本地执行节点已拉起，日志：${ROOT}/agent.log"
+else
+  echo "    ⚠ 本地执行节点自举失败 —— 点「运行」的任务会停在 pending，详见 ${ROOT}/agent.log" >&2
+fi
+
 echo "==> 启动完成。"
 echo "    SurrealDB 日志  ：${DATA_DIR}/surreal.log"
 echo "    LiteLLM 日志   ：${ROOT}/litellm.log"
 echo "    forge 后端日志  ：${ROOT}/forge.log"
 echo "    前端工程日志    ：${ROOT}/webui.log"
+echo "    执行节点日志    ：${ROOT}/agent.log"
 echo "    前端访问地址    ：http://127.0.0.1:5173/"
 echo "    LiteLLM 网关    ：http://127.0.0.1:${LITELLM_PORT}/"
-echo "    停止：kill \$(pgrep -f 'surreal start') \$(pgrep -f run_litellm.py) \$(pgrep -f run_forge.py) \$(pgrep -f 'vite')"
+echo "    停止：kill \$(pgrep -f 'surreal start') \$(pgrep -f run_litellm.py) \$(pgrep -f run_forge.py) \$(pgrep -f 'forge_agent.__main__') \$(pgrep -f 'vite')"

@@ -296,8 +296,9 @@ async def save_stage_template(stage: str, body: StageTemplateReq, request: Reque
         patch[f] = _normalize_exec_value(f, getattr(body, f))
 
     # 写入即合法：角色在注册表、执行模式枚举、CLI 白名单、供应商已注册。
-    from ..role_service import load_roles
-    valid_roles = set((load_roles() or {}).keys())
+    # 角色清单取自编排器内存里的那一份（与运行时同源）：读 agents.yaml 会漏掉
+    # 管理员在界面上新增的角色，出现「界面里能选、保存时报未知角色」。
+    valid_roles = orchestrator.role_ids()
     if isinstance(patch.get("roles"), list):
         unknown = [r for r in patch["roles"] if r not in valid_roles]
         if unknown:

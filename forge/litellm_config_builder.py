@@ -20,7 +20,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import yaml
 
@@ -279,29 +279,49 @@ def _first_lan_chat(reg: Dict[str, dict]) -> Optional[dict]:
 
 
 def build_config(providers_path: Path = None,
-                 allow_client_side: bool = True) -> dict:
+                 allow_client_side: bool = True,
+                 providers_view: Dict[str, Any] = None) -> dict:
     """生成完整 LiteLLM 代理配置 dict（model_list + general_settings）。
 
-    本地代理不做自身授权（无 master_key）：general_settings 仅含代理通用设置，
-    不生成 master_key，代理以开放模式（open）运行，与上游网关密钥解耦（F3）。
-    allow_client_side：是否保留请求级动态路由（allow_client_side_credentials）。
-    默认 True 以保持「直连/override 供应商」兼容；部署到不可信网络时置 False。
+    `providers_view`：第九轮起正常的投影源——服务层 `provider_service.config_view()`
+    提供的**无密钥配置视图**（api_key 仍是 `${VAR}` 引用字面量，由本模块在服务端
+    内存里插值后写入 model_list）。不传时回退读 `providers.yaml`，仅为首启前 /
+    独立启动 `run_litellm.py` 的兜底，不再是运行时事实源。
+
+    网关鉴权由显式开关 `FORGE_PROXY_MASTER_KEY` 决定（默认不设 = 开放模式，行为与
+    历史完全一致；非空 = 严格模式，master_key 由 run_litellm.py 注入
+    LITELLM_MASTER_KEY，同时关闭请求级动态路由与 base_url 直达，防止绕过鉴权）。
+    master_key 明文**不写进本配置**（只经进程环境变量传给代理）。
     """
-    providers_path = Path(providers_path or DEFAULT_PROVIDERS_PATH)
-    providers, default_provider = _load_providers(providers_path)
+    if providers_view is not None:
+        raw = providers_view or {}
+        providers = {name: _normalize(name, p)
+                     for name, p in (raw.get("providers") or {}).items()}
+        if not providers:
+            raise FileNotFoundError("服务层提供的无密钥配置视图为空（providers 为空）")
+        default_provider = raw.get("default_provider") or None
+    else:
+        providers_path = Path(providers_path or DEFAULT_PROVIDERS_PATH)
+        providers, default_provider = _load_providers(providers_path)
     warnings: List[str] = []
     model_list = build_model_list(providers, warnings, default_provider)
     validate_api_bases(model_list, warnings)
 
-    general_settings = {
-        # 设计决策：本地代理不做自身授权（无 master_key），代理以开放模式运行。
-        # dangerously_permit_weak_or_unset_master_key 作为保险，允许 LiteLLM 在「无 master_key」
-        # 时正常启动（本机 / 内网可信部署）。真实后端密钥另走 model_list（F3）。
-        "dangerously_permit_weak_or_unset_master_key": True,
-        "allow_requests_on_base_url": True,
-        # 请求级动态路由：保留以兼容直连/override 供应商；不可信网络请置 False。
-        "allow_client_side_credentials": allow_client_side,
-    }
+    strict = bool(os.environ.get("FORGE_PROXY_MASTER_KEY", "").strip())
+    if strict:
+        # 严格模式：代理要求 master_key / 虚拟密钥；请求级动态路由与 base_url 直达
+        # 都是「绕过 /v1 别名表」的口子，必须一起关掉，否则鉴权形同虚设。
+        general_settings = {
+            "allow_requests_on_base_url": False,
+            "allow_client_side_credentials": False,
+        }
+    else:
+        # 开放模式（默认）：与历史完全一致。本机 / 内网可信边界内免鉴权直连。
+        general_settings = {
+            "dangerously_permit_weak_or_unset_master_key": True,
+            "allow_requests_on_base_url": True,
+            "allow_client_side_credentials": allow_client_side,
+        }
     return {
         "model_list": model_list,
         "general_settings": general_settings,
@@ -310,19 +330,23 @@ def build_config(providers_path: Path = None,
 
 
 def write_runtime_config(out_path: Path, providers_path: Path = None,
-                        allow_client_side: bool = True) -> dict:
+                        allow_client_side: bool = True,
+                        providers_view: Dict[str, Any] = None) -> dict:
     """生成运行时配置并落盘（.tmp 下，已被 .gitignore 排除）。返回生成结果（含 warnings）。
 
-    本地代理不做自身授权（无 master_key）；general_settings 由本模块统一构造，调用方无需传入密钥。
+    投影源优先取服务层的无密钥视图；未传时才读种子 yaml（首启 / 独立启动兜底）。
+    网关 master_key 明文不写入文件，只经进程环境变量传给代理。
     """
     # 调用方（run_litellm.py）可能传入 str 路径；统一收敛为 Path，
     # 否则下方 out_path.parent.mkdir() 会抛 'str' object has no attribute 'parent'。
     out_path = Path(out_path)
-    cfg = build_config(providers_path, allow_client_side=allow_client_side)
+    cfg = build_config(providers_path, allow_client_side=allow_client_side,
+                       providers_view=providers_view)
     header = (
-        "# 本文件由 litellm_config_builder 自动生成（源：config/providers.yaml）。\n"
-        "# 不要手工编辑 —— 改供应商/模型请改 providers.yaml（代理监听本文件自动重载）。\n"
-        "# 路由事实单一来源：providers.yaml。\n"
+        "# 本文件由 litellm_config_builder 自动生成（源：服务端 providers 表；"
+        "config/providers.yaml 仅作首启种子）。\n"
+        "# 不要手工编辑 —— 改供应商/模型请到「LLM 配置」页（代理监听本文件自动重载）。\n"
+        "# 路由事实单一来源：providers 表。网关 master_key 只经环境变量注入，不落本文件。\n"
     )
     body = {k: v for k, v in cfg.items() if not k.startswith("_")}
     text = header + yaml.safe_dump(body, sort_keys=False, allow_unicode=True, default_flow_style=False)

@@ -45,7 +45,7 @@ class _FakeAsyncClient:
 
 def _provider(**over):
     base = {
-        "name": "vllm", "label": "vllm", "provider_url": "http://192.0.2.10:4000/v1",
+        "name": "vllm", "label": "vllm", "provider_url": "http://gateway.internal.example:4000/v1",
         "api_key": "sk-SECRET-SHOULD-NEVER-APPEAR", "default_model": "chat",
     }
     base.update(over)
@@ -84,7 +84,7 @@ def test_probe_url_with_v1_suffix(monkeypatch):
     monkeypatch.setattr(svc.httpx, "AsyncClient", fake)
     r = asyncio.run(svc.probe_provider(_provider()))
     assert r["ok"] is True
-    assert fake.last["url"] == "http://192.0.2.10:4000/v1/chat/completions", fake.last
+    assert fake.last["url"] == "http://gateway.internal.example:4000/v1/chat/completions", fake.last
     # 端口不能被误切（曾因 [:-4] 把 ":4000" 切成 ":400"）
     assert ":4000/v1/chat/completions" in fake.last["url"]
 
@@ -92,9 +92,9 @@ def test_probe_url_with_v1_suffix(monkeypatch):
 def test_probe_url_without_v1_suffix(monkeypatch):
     fake = type("C", (_FakeAsyncClient,), {"_resp": _FakeResp(200, "{}")})
     monkeypatch.setattr(svc.httpx, "AsyncClient", fake)
-    r = asyncio.run(svc.probe_provider(_provider(provider_url="http://192.0.2.10:4000")))
+    r = asyncio.run(svc.probe_provider(_provider(provider_url="http://gateway.internal.example:4000")))
     assert r["ok"] is True
-    assert fake.last["url"] == "http://192.0.2.10:4000/v1/chat/completions"
+    assert fake.last["url"] == "http://gateway.internal.example:4000/v1/chat/completions"
 
 
 def test_probe_sends_bearer_and_minimal_payload(monkeypatch):
@@ -114,7 +114,7 @@ def test_probe_result_never_leaks_key(monkeypatch):
     r = asyncio.run(svc.probe_provider(_provider()))
     assert r["reason"] == "no_db_connection"
     assert "sk-SECRET" not in str(r)
-    assert r["target"] == "http://192.0.2.10:4000/v1"
+    assert r["target"] == "http://gateway.internal.example:4000/v1"
 
 
 def test_probe_no_target():

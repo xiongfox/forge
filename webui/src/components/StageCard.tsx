@@ -21,6 +21,7 @@ import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
 import { PLAN_SELECT_CLASS, type PlanWriteResult } from "./modelPlan/modelPlanSelect";
 import { modelPlanKey, useModelPlanDisclosure } from "./modelPlan/useModelPlanDisclosure";
 import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo, type ExecutorModels } from "../lib/api";
+import { usePlane } from "../lib/plane";
 
 // token 数格式化：>=10000 用 k 缩写，否则加千分位
 function fmtTokens(n?: number): string {
@@ -170,6 +171,8 @@ export function StageCard({
   /** 采用了某个历史版本之后（阶段回到 draft）：由 App 重新拉取阶段数据 */
   onDocAdopted?: () => void;
 }) {
+  // 控制面实例：本机执行入口统一停用（顶部有唯一一条能力提示，这里只做按钮态）。
+  const { executionAvailable } = usePlane();
   // 作用域匹配后的实际展示内容：选中具体系统但本阶段产出不归属该系统时，强制视为无内容（清空看板）
   const shownContent = scopeMismatch ? null : content;
   const [val, setVal] = useState(shownContent || "");
@@ -1424,6 +1427,7 @@ export function StageCard({
                   size="sm"
                   variant="ghost"
                   onClick={onCancelAll}
+                  disabled={!executionAvailable}
                   title="停止所有系统正在运行的执行器子进程（自研路径需等本轮结束）"
                 >
                   停止全部
@@ -1439,7 +1443,7 @@ export function StageCard({
                 size="sm"
                 variant="primary"
                 onClick={onRun}
-                disabled={!stage.runnable || running || opBlocked}
+                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
                 title={opBlocked
                   ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再运行`
                   : !stage.runnable
@@ -1454,7 +1458,7 @@ export function StageCard({
                 size="sm"
                 variant="primary"
                 onClick={onRun}
-                disabled={!stage.runnable || running || opBlocked}
+                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
                 title={opBlocked
                   ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再重新运行`
                   : !stage.runnable
@@ -1474,7 +1478,7 @@ export function StageCard({
                 size="sm"
                 variant="outline"
                 onClick={onRunAll}
-                disabled={!stage.runnable || running || opBlocked}
+                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
                 title={opBlocked
                   ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再并行运行`
                   : !stage.runnable

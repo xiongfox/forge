@@ -17,7 +17,9 @@ forge · 多供应商 LLM 调用器（OpenAI 兼容，httpx，免装 openai 库�
   FORGE_LLM_PROVIDER 环境变量切换默认预设。
 
 角色注册表：
-  config/agents.yaml 为 forge 自有的角色 system_prompt 注册表（按角色名索引），
+  `config/agents.yaml` 是角色 system_prompt 的**首启种子**（不是运行时事实源）；
+  运行时事实源是 SurrealDB 的 `roles` 表，由 `role_service.load_registry()` 读出后
+  经 `apply_roles()` 整体替换 `self.config`（执行节点则用快照里的那份）。
   与 providers.yaml 完全解耦：连接信息只管连接，角色信息只管提示词。
 
 base_url 约定：
@@ -30,7 +32,7 @@ import re
 import json
 import logging
 from pathlib import Path
-from typing import Optional, AsyncIterator, Dict, List
+from typing import Any, Optional, AsyncIterator, Dict, List
 
 import yaml
 
@@ -49,6 +51,17 @@ DEFAULT_PROXY_URL = os.environ.get("FORGE_PROXY_URL", "http://127.0.0.1:4000/v1"
 # 真实后端 vLLM / Ollama / 云厂商；general_settings 为代理通用设置，本地代理不做自身授权（无 master_key））。看板「LLM 配置页」
 # 的「LiteLLM 代理」Tab 动态读写本文件。
 LITELLM_CONFIG_PATH = Path(__file__).parent.parent / "config" / "litellm_config.yaml"
+
+
+# 随执行快照下发给节点的供应商**元数据**字段（方案 §5.3 起步策略：只下发元数据）。
+# 白名单是刻意的，不是 `dict - {"api_key"}`：模型清单 / 别名映射决定「跑哪个模型」，
+# 属于配置；密钥与网关寻址属于部署，一旦混进白名单就会顺着快照漏出去或被误覆盖。
+PROVIDER_METADATA_FIELDS = (
+    "label", "category", "type", "litellm_provider",
+    "provider_url", "default_model", "small_fast_model",
+    "model_aliases", "models",
+    "max_tokens", "timeout", "context_limit", "max_output_tokens",
+)
 
 
 def _expand_env(val):
@@ -84,6 +97,51 @@ def audit_provider_credentials(providers: Dict[str, dict]) -> List[str]:
             "这些供应商的请求会因上游 401 失败。", ", ".join(problems)
         )
     return problems
+
+
+def normalize_provider(name, p: dict, default_proxy_url: str = None) -> dict:
+    """把「一条供应商记录」整形成运行时结构（模块级共用实现）。
+
+    `LLMClient.__init__` 从种子 yaml 读记录、`provider_service.load_registry()` 从库读
+    记录，两条装载路径必须得到**完全一样**的结构，否则「首启种子」与「落库之后」
+    的路由行为会在重启时静默漂移。故把归一化收口到这里，两边都调它。
+
+    `p` 里的 `api_key` / `provider_url` 可以是 `${VAR}` 引用，由 `expand_env` 在
+    服务端内存里插值。返回结构含插值后的真实 key 与派生的 base_url / proxy_url /
+    route——**只活在服务端内存**，不进快照、不进日志（白名单见 `PROVIDER_METADATA_FIELDS`）。
+    """
+    proxy_base = default_proxy_url or DEFAULT_PROXY_URL
+    has_proxy_key = "proxy_url" in p
+    explicit_proxy = p.get("proxy_url")
+    legacy_base = p.get("base_url")
+    if has_proxy_key and explicit_proxy:
+        proxy_url = _expand_env(explicit_proxy)
+    elif legacy_base:
+        proxy_url = _expand_env(legacy_base)
+    else:
+        proxy_url = proxy_base
+    provider_url = _expand_env(p.get("provider_url", ""))
+    base_url = proxy_url
+    route = "proxy"
+    return {
+        "label": p.get("label", name),
+        "category": p.get("category", "lan"),
+        "type": p.get("type", "openai"),
+        "litellm_provider": p.get("litellm_provider", "openai"),
+        "base_url": base_url,
+        "proxy_url": proxy_url,
+        "provider_url": provider_url,
+        "route": route,
+        "api_key": _expand_env(p.get("api_key", "")),
+        "default_model": p.get("default_model", ""),
+        "small_fast_model": p.get("small_fast_model", ""),
+        "model_aliases": p.get("model_aliases", {}) or {},
+        "models": p.get("models", []) or [],
+        "max_tokens": p.get("max_tokens"),
+        "timeout": p.get("timeout"),
+        "context_limit": p.get("context_limit"),
+        "max_output_tokens": p.get("max_output_tokens"),
+    }
 
 
 def _normalize_openai_usage(u: dict) -> dict:
@@ -123,7 +181,9 @@ class LLMClient:
     def __init__(self, config_path: str = None, providers_path: str = None,
                  provider: str = None, model: str = None,
                  base_url: str = None, api_key: str = None):
-        # ---- 读角色注册表（forge 自有 config/agents.yaml，仅 system_prompt / allowed_tools）----
+        # ---- 角色注册表：构造时先用种子文件起步（DB 就绪后由 apply_roles 整体替换）----
+        # 保留文件起步是刻意的：DB 不可达 / 尚未播种时，doc 阶段仍有真人格可用，
+        # 不会因为「一次初始化失败」退化成全系统空人格裸跑。
         self.config_path = config_path or str(
             Path(__file__).parent.parent / "config" / "agents.yaml"
         )
@@ -178,53 +238,8 @@ class LLMClient:
         return providers, default_provider
 
     def _normalize_provider(self, name, p: dict) -> dict:
-        # 代理地址（proxy_url）：所有大模型访问统一经 LiteLLM 代理这一「全局网关」。
-        # 代理地址是全局概念，由 litellm_config.yaml 维护，不在供应商页逐条配置；
-        # 供应商页只配置 provider_url（真实后端地址，仅作元数据 / 供代理路由参考）、
-        # api_key 与 default_model。forge 一律把请求发到全局代理 DEFAULT_PROXY_URL，
-        # 由代理按 litellm_config.yaml 把模型别名路由到真实后端。
-        # 向后兼容：旧 providers.yaml 显式写了 proxy_url（非空）仍按该地址走；
-        #   为空 / 缺省（含遗留 base_url）→ 回落全局默认代理 DEFAULT_PROXY_URL。
-        has_proxy_key = "proxy_url" in p
-        explicit_proxy = p.get("proxy_url")
-        legacy_base = p.get("base_url")
-        if has_proxy_key and explicit_proxy:
-            proxy_url = _expand_env(explicit_proxy)          # 显式指定代理（如 override 直连场景）
-        elif legacy_base:
-            proxy_url = _expand_env(legacy_base)             # 兼容旧配置（内部迁移，不再新增）
-        else:
-            proxy_url = DEFAULT_PROXY_URL                    # 全局默认代理（统一网关）
-        provider_url = _expand_env(p.get("provider_url", ""))
-        # 生效地址：统一走全局 LiteLLM 代理；provider_url 为真实后端地址，
-        # 随请求以 api_base 形式交给代理做「请求级动态路由」（见 run_agent_stream）。
-        base_url = proxy_url
-        route = "proxy"
-        return {
-            "label": p.get("label", name),
-            "category": p.get("category", "lan"),   # lan / cloud / executor，仅用于前端分组展示
-            "type": p.get("type", "openai"),
-            # litellm_provider：请求级动态路由时模型名的协议前缀（openai / ollama_chat / ...）。
-            # 决定代理用哪种提供商协议把请求转发到 api_base；缺省 openai（OpenAI 兼容后端）。
-            "litellm_provider": p.get("litellm_provider", "openai"),
-            "base_url": base_url,
-            "proxy_url": proxy_url,
-            "provider_url": provider_url,
-            "route": route,
-            "api_key": _expand_env(p.get("api_key", "")),
-            "default_model": p.get("default_model", ""),
-            "small_fast_model": p.get("small_fast_model", ""),
-            "model_aliases": p.get("model_aliases", {}) or {},
-            "models": p.get("models", []) or [],
-            # 可选调优字段（providers.yaml 按供应商配置；None 时走 run_agent_stream 内默认）：
-            #   max_tokens     单次生成上限（默认 16384）
-            #   timeout        读超时秒数（默认 180；本地大模型建议 600）
-            #   context_limit  模型上下文窗口（配置后启用提示词体量预检，超限直接报错）
-            #   max_output_tokens  执行器（Claude Code）请求的输出上限；自研路径用 max_tokens
-            "max_tokens": p.get("max_tokens"),
-            "timeout": p.get("timeout"),
-            "context_limit": p.get("context_limit"),
-            "max_output_tokens": p.get("max_output_tokens"),
-        }
+        """兼容入口：归一化逻辑已收口到模块级 `normalize_provider`（两条装载路径共用）。"""
+        return normalize_provider(name, p)
 
     # ============ 供应商查询（供前端/API）============
     def get_provider(self, name: Optional[str]) -> dict:
@@ -270,9 +285,10 @@ class LLMClient:
         # 动态发现：仅「经代理」模式有意义（LiteLLM /v1/models 返回 {"data":[...]} 别名）；
         # 直连供应商时不打 /models，直接返回静态清单。
         base = (p.get("base_url") or "").rstrip("/")
-        # 本地代理开放模式运行（无自身授权，无 master_key）；proxy_auth 恒为空，
-        # 请求体不发送 Authorization 头即可被代理免鉴权接受。直连供应商用自身密钥。
-        proxy_auth = ""
+        # 网关鉴权：开放模式（默认）下 FORGE_PROXY_API_KEY 未设置 → 空串 → 不发 Authorization，
+        # 与历史行为完全一致；严格模式下节点从服务端网关签发虚拟密钥注入该变量，
+        # 每次现读（轮换无需重启节点）。直连供应商仍用其自身上游密钥。
+        proxy_auth = os.environ.get("FORGE_PROXY_API_KEY", "").strip()
         key = proxy_auth if p.get("route") == "proxy" else (p.get("api_key") or "")
         if p.get("route") == "proxy" and base:
             try:
@@ -301,257 +317,93 @@ class LLMClient:
                 )
         return {"provider": name, "models": models}
 
-    # ============ 供应商配置维护（看板在线编辑 provider_url / api_key / default_model）============
-    _PROVIDER_KEY_RE = re.compile(r"^  ([A-Za-z0-9_]+):\s*(?:#.*)?$")
+    def provider_metadata(self) -> Dict[str, Any]:
+        """本进程当前生效的供应商**元数据**（随执行快照下发，不含密钥）。
 
-    def reload_providers(self):
-        """重新读取 providers.yaml（在线编辑后热生效，无需重启服务）。"""
-        self.providers, dp = self._load_providers()
-        self.default_provider = os.environ.get("FORGE_LLM_PROVIDER") or dp
-        logger.info(f"providers.yaml 已重载: 默认供应商={self.default_provider} 可用={list(self.providers)}")
-
-    def reload_agents(self):
-        """重新读取 agents.yaml（管理员编辑角色人格后热生效，无需重启服务）。
-
-        与配置写入解耦：本方法只负责重载内存；写盘由 role_service 完成（保留注释）。
+        只给「决定请求打到哪个模型」的那几样：别名映射、模型清单、真实后端地址、
+        协议前缀、预算参数。刻意不含 `api_key`（密钥不上行也不下发，各节点用自己的
+        `.env`），也不含 `base_url` / `proxy_url` / `route`——那三个是「本机怎么找到
+        网关」的部署级寻址，下发过去只会让远端节点把自己的 localhost 当网关
+        （与 `executors.yaml` 的 CLI 路径同类，留在节点本地）。
         """
-        import yaml as _yaml
-        with open(self.config_path, "r", encoding="utf-8") as f:
-            self.config = _yaml.safe_load(f) or {}
-        logger.info(f"agents.yaml 已重载: 角色数={len(self.config)}")
+        return {
+            "default_provider": self.default_provider,
+            "providers": {
+                name: {f: p.get(f) for f in PROVIDER_METADATA_FIELDS}
+                for name, p in self.providers.items()
+            },
+        }
+
+    def apply_provider_metadata(self, meta: Dict[str, Any]) -> int:
+        """用服务端下发的元数据覆盖「别名 / 模型清单 / 路由」，密钥留本机。
+
+        为什么执行节点必须服从这一份：`model_aliases` 决定 `chat` 到底落到哪个模型。
+        两边各读各的 `providers.yaml` 时，界面上写「chat」、节点实际跑另一个模型，
+        没有任何报错——这是方案 §2.2-② 那条静默分叉的另一半（角色已在 M4 关掉）。
+        """
+        incoming = (meta or {}).get("providers") or {}
+        if not incoming:
+            return 0
+        for name, m in incoming.items():
+            local = self.providers.get(name)
+            if local is None:
+                # 本机注册表里没有这家：按元数据建条目、密钥留空（audit 会告警缺 key）。
+                # 不静默跳过——跳过等于「服务端说用 A，节点找不到就悄悄换成别的」。
+                local = self.providers[name] = self._normalize_provider(name, {})
+                logger.warning(
+                    "服务端下发了本机未配置的供应商 %s（密钥需在本机 .env 补齐）", name)
+            for field in PROVIDER_METADATA_FIELDS:
+                if field in (m or {}):
+                    local[field] = m[field]
+        default = (meta or {}).get("default_provider")
+        if default and default in self.providers and default != self.default_provider:
+            logger.info("默认供应商以服务端下发为准: %s → %s",
+                        self.default_provider, default)
+            self.default_provider = default
+        # 密钥是本机的，覆盖后可能缺——探测一次让缺失变成可见告警，而不是等 401
+        audit_provider_credentials(self.providers)
+        logger.info("供应商元数据已装载: %d 家（密钥仍用本机配置）", len(incoming))
+        return len(incoming)
+
+    def apply_roles(self, roles: Dict[str, dict]) -> int:
+        """用一份角色注册表**整体替换**内存里的人。
+
+        M4 之后角色的事实源是 `roles` 表（执行节点则来自快照），`agents.yaml` 只是
+        首启种子。因此这里不再「重新读文件」——否则把库里的改动覆盖回文件里的旧值，
+        编辑器里刚保存的人格会被一次运行悄悄回退。
+
+        结构仍是 agents.yaml 的顶层形状（role → {label, system_prompt, allowed_tools}），
+        所以 `_system_prompt()` 与 `allowed_tools` 取用点一行都不用改。
+        """
+        self.config = dict(roles or {})
+        logger.info("角色注册表已装载: 角色数=%d", len(self.config))
         return len(self.config)
 
-    def update_provider(self, name: str,
-                        api_key: str = None, default_model: str = None,
-                        provider_url: str = None,
-                        label: str = None, category: str = None,
-                        models: list = None,
-                        context_limit: int = None, max_tokens: int = None,
-                        max_output_tokens: int = None) -> dict:
-        """更新供应商配置并写回 providers.yaml。
+    def apply_providers(self, providers: Dict[str, dict],
+                        default_provider: str = None) -> int:
+        """用服务端装载的注册表**整体替换**内存里的供应商（与 `apply_roles` 同款）。
 
-        - provider_url / default_model：非空即替换。provider_url 为供应商真实后端地址，
-          仅作元数据 / 供 litellm_config.yaml 路由参考；实际请求统一经全局 LiteLLM 代理发出。
-        - api_key：传 None / 空串表示「保持不变」，非空则把明文写入 yaml
-          （覆盖 ${ENV} 插值；如需改回环境变量方式，手工编辑 yaml 即可）。
-        - label / category / models：非 None 即更新（与新增表单保持同一套字段语义）。
-        - context_limit / max_tokens / max_output_tokens：None = 保持不变；0 = **删除该字段**
-          （回到未配置状态，即不启用预检 / 用默认值）；正整数 = 写入。LLM 配置页据此让
-          用户自己校准窗口，不必再手工改 yaml——窗口填错会让提示词预检误拦或放行后被截断。
-          其中 max_output_tokens 是执行器后端（claude_cli）专用输出上限，供执行器路径预算预检。
-        - 代理地址不在供应商页配置（全局网关，由 litellm_config.yaml 维护）；故本方法不再接收 proxy_url。
-        - 采用「块内逐行替换」而非整体 yaml.dump，保留文件中原有注释。
+        第九轮起 `providers` 表是服务端事实源，`providers.yaml` 只是首启种子。
+        构造函数仍同步读种子文件起步（DB 不可达时整机仍有供应商可用）；DB 就绪后
+        由 `server.py` lifespan 调本方法整体替换。不再保留「重载文件」的入口——
+        那会把库里的改动覆盖回种子文件里的旧值。
+
+        `providers` 里的值应当是 `provider_service.load_registry()` 的产物（已插值的
+        运行时结构）。空字典按「未下发」处理：沿用当前注册表并告警，避免整机无供应商。
         """
-        if name not in self.providers:
-            raise KeyError(f"未知供应商: {name}（可选: {list(self.providers)}）")
-
-        lines = self.providers_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        start = next((i for i, ln in enumerate(lines)
-                      if self._PROVIDER_KEY_RE.match(ln) and self._PROVIDER_KEY_RE.match(ln).group(1) == name), None)
-        if start is None:
-            raise KeyError(f"providers.yaml 中未找到供应商块: {name}")
-        end = next((j for j in range(start + 1, len(lines)) if self._PROVIDER_KEY_RE.match(lines[j])), len(lines))
-
-        # label / provider_url 含中文 / 特殊字符，写入时用双引号包裹，与 add_provider 一致
-        quote_keys = {"label", "provider_url"}
-
-        def replace_field(key: str, value: str) -> bool:
-            field = re.compile(r"^(\s+)" + key + r":\s.*$")
-            for k in range(start, end):
-                if field.match(lines[k]):
-                    indent = field.match(lines[k]).group(1)
-                    raw = f"{indent}{key}: {self._yaml_scalar(value)}\n" if key in quote_keys else f"{indent}{key}: {value}\n"
-                    lines[k] = raw
-                    return True
-            return False
-
-        def insert_field(key: str, value: str) -> None:
-            indent = "    "
-            raw = f"{indent}{key}: {self._yaml_scalar(value)}\n" if key in quote_keys else f"{indent}{key}: {value}\n"
-            lines.insert(start + 1, raw)
-            nonlocal end
-            end += 1
-
-        def remove_field(key: str) -> None:
-            """整行删除字段（含其紧邻的续行）——用于把窗口改回「未配置」。"""
-            field = re.compile(r"^(\s+)" + key + r":\s.*$")
-            nonlocal end
-            for k in range(start, end):
-                if field.match(lines[k]):
-                    del lines[k]
-                    end -= 1
-                    return
-
-        # 注意：provider_url 传空串表示「显式清空」。按「非 None 即写入」处理，空串也会写回
-        # （与 default_model / api_key 的「留空=保持不变」语义不同）。前端仅在字段确有改动
-        # 时才传值，未改动传 undefined（None）。
-        updates = [v for v in (
-            ("api_key", api_key), ("default_model", default_model),
-            ("provider_url", provider_url), ("label", label), ("category", category),
-        ) if v[1] is not None]
-        for key, val in updates:
-            v = val.strip()
-            if not v:
-                continue
-            if not replace_field(key, v):
-                insert_field(key, v)
-
-        # 上下文预算：数值直接写裸整数（不能被 _yaml_scalar 加引号，否则 yaml 读成字符串）。
-        # 0 表示显式清除；校验在 API 层做（这里再兜一层，防止绕过 API 直接调用）。
-        # max_output_tokens 是执行器后端专用字段，与自研路径的 max_tokens 并列处理。
-        for key, val in (("context_limit", context_limit), ("max_tokens", max_tokens),
-                         ("max_output_tokens", max_output_tokens)):
-            if val is None:
-                continue
-            n = int(val)
-            if n < 0:
-                raise ValueError(f"{key} 不能为负数: {n}")
-            if n == 0:
-                remove_field(key)
-            elif not replace_field(key, str(n)):
-                insert_field(key, str(n))
-
-        # models 列表：非 None 即整体重写（定位 models: 块并替换其下列表项）
-        if models is not None:
-            new_models = [str(m).strip() for m in models if str(m).strip()]
-            if not new_models:
-                new_models = [(default_model or "").strip()] or [""]
-            block = ["    models:\n"] + [f"      - {self._yaml_scalar(m)}\n" for m in new_models] + ["\n"]
-            m_idx = next((i for i in range(start, end) if re.match(r"^\s*models\s*:\s*$", lines[i])), None)
-            if m_idx is not None:
-                j = m_idx + 1
-                while j < end and re.match(r"^\s*-\s", lines[j]):
-                    j += 1
-                del lines[m_idx:j]
-                lines[m_idx:m_idx] = block
-            else:
-                lines[end:end] = block
-
-        self.providers_path.write_text("".join(lines), encoding="utf-8")
-        self.reload_providers()
-        return self.providers[name]
-
-    # ============ 供应商新增 / 删除（看板「LLM 配置页 · 供应商」Tab）============
-    @staticmethod
-    def _yaml_scalar(v: str) -> str:
-        """统一用双引号包裹 YAML 标量（转义 \\ 与 "），避免值里的特殊字符破坏结构。"""
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-    def add_provider(self, name: str, spec: dict) -> dict:
-        """新增供应商并写回 providers.yaml（块追加在 default_provider 行之前，保留注释）。
-
-        spec 字段：label / category(lan|cloud) / type(默认 openai) / provider_url /
-        api_key / default_model(必填) / models(list[str]，缺省取 [default_model]) /
-        context_limit / max_tokens（正整数，窗口与输出上限；缺省不写入=不启用预检）。
-        注意：执行器后端（claude_cli）不走本页新增；代理路由仍由 litellm_config.yaml 维护。
-        """
-        if not re.match(r"^[A-Za-z0-9_]+$", name):
-            raise ValueError(f"供应商内部名仅支持字母/数字/下划线: {name!r}")
-        if name in self.providers:
-            raise ValueError(f"供应商已存在: {name}")
-        label = (spec.get("label") or name).strip() or name
-        category = (spec.get("category") or "lan").strip()
-        if category not in ("lan", "cloud"):
-            raise ValueError(f"category 仅支持 lan / cloud: {category}")
-        ptype = (spec.get("type") or "openai").strip() or "openai"
-        default_model = (spec.get("default_model") or "").strip()
-        if not default_model:
-            raise ValueError("default_model 不能为空（该供应商的默认模型名）")
-        provider_url = (spec.get("provider_url") or "").strip()
-        api_key = (spec.get("api_key") or "").strip()
-        models = [str(m).strip() for m in (spec.get("models") or []) if str(m).strip()]
-        if not models:
-            models = [default_model]
-        budget: Dict[str, int] = {}
-        for key in ("context_limit", "max_tokens"):
-            raw = spec.get(key)
-            if raw in (None, ""):
-                continue
-            n = int(raw)
-            if n <= 0:
-                raise ValueError(f"{key} 必须为正整数: {raw}")
-            budget[key] = n
-
-        cat_cn = {"lan": "局域网", "cloud": "云端"}[category]
-        block = [f"  # ---------------------------------------------------- {label}（{cat_cn}）\n"]
-        block.append(f"  {name}:\n")
-        block.append(f"    label: {self._yaml_scalar(label)}\n")
-        block.append(f"    category: {category}\n")
-        block.append(f"    type: {ptype}\n")
-        if provider_url:
-            block.append(f"    provider_url: {self._yaml_scalar(provider_url)}\n")
-        if api_key:
-            block.append(f"    api_key: {self._yaml_scalar(api_key)}\n")
-        block.append(f"    default_model: {self._yaml_scalar(default_model)}\n")
-        # 裸整数写入（不能加引号，否则 yaml.safe_load 读成字符串，预检的 int() 比较会失准）
-        for key, n in budget.items():
-            block.append(f"    {key}: {n}\n")
-        block.append("    models:\n")
-        for m in models:
-            block.append(f"      - {self._yaml_scalar(m)}\n")
-        block.append("\n")
-
-        lines = self.providers_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        # 锚点：providers: 顶层键之内、最后一个供应商块之后
-        # （注意：文件中 default_provider 可能在 providers: 之前，不能拿它当锚点）
-        prov_idx = next((i for i, ln in enumerate(lines)
-                         if re.match(r"^providers\s*:", ln)), None)
-        if prov_idx is not None:
-            key_idxs = [i for i in range(prov_idx + 1, len(lines))
-                        if self._PROVIDER_KEY_RE.match(lines[i])]
-            if key_idxs:
-                end = next((j for j in range(key_idxs[-1] + 1, len(lines))
-                            if re.match(r"^(?:  [A-Za-z0-9_]+:|[A-Za-z0-9_]+\s*:)", lines[j])),
-                           len(lines))
-                insert_at = end
-            else:
-                insert_at = prov_idx + 1
-            # 插入点前若不是空行，先补一个空行分隔，保持文件可读
-            if insert_at > 0 and lines[insert_at - 1].strip() != "":
-                block = ["\n"] + block
-            lines[insert_at:insert_at] = block
-        else:
-            # 极端：没有 providers: 键 → 追加到文件末尾
-            if lines and lines[-1].strip() != "":
-                lines.append("\n")
-            lines.extend(block)
-        self.providers_path.write_text("".join(lines), encoding="utf-8")
-        self.reload_providers()
-        return self.providers[name]
-
-    def delete_provider(self, name: str) -> dict:
-        """从 providers.yaml 删除供应商（整块移除，含块上方注释行）。
-
-        约束：不允许删除当前默认供应商（default_provider，含 FORGE_LLM_PROVIDER 覆盖）；
-        且至少保留一个供应商。删除后热生效。
-        """
-        if name not in self.providers:
-            raise KeyError(f"未知供应商: {name}")
-        env_override = os.environ.get("FORGE_LLM_PROVIDER")
-        if name == self.default_provider or (env_override and name == env_override):
-            raise ValueError("不能删除当前默认供应商（请先切换默认供应商后再删）")
-        if len(self.providers) <= 1:
-            raise ValueError("至少需要保留一个供应商，无法删除")
-
-        lines = self.providers_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        start = next((i for i, ln in enumerate(lines)
-                      if self._PROVIDER_KEY_RE.match(ln) and self._PROVIDER_KEY_RE.match(ln).group(1) == name), None)
-        if start is None:
-            raise KeyError(f"providers.yaml 中未找到供应商块: {name}")
-        # 块尾边界：下一个同级供应商键（两空格缩进）或下一个顶层键（如 default_provider）
-        end = next((j for j in range(start + 1, len(lines))
-                    if re.match(r"^(?:  [A-Za-z0-9_]+:|[A-Za-z0-9_]+\s*:)", lines[j])), len(lines))
-        # 一并移除块上方的连续注释行（如 "# ---- xxx"）与块后一个空行，保持文件干净
-        head = start
-        while head > 0 and lines[head - 1].lstrip().startswith("#"):
-            head -= 1
-        tail = end
-        if tail < len(lines) and lines[tail].strip() == "":
-            tail += 1
-        del lines[head:tail]
-        self.providers_path.write_text("".join(lines), encoding="utf-8")
-        self.reload_providers()
-        return {"deleted": name, "remaining": list(self.providers)}
+        if not providers:
+            logger.warning("供应商注册表为空，apply_providers 跳过（沿用当前内存注册表）")
+            return 0
+        incoming = dict(providers)
+        # 整体替换：先校验默认供应商存在，避免出现「default 指向不存在条目」的幽灵配置
+        dp = default_provider or self.default_provider
+        if dp not in incoming:
+            dp = next(iter(incoming))
+        self.providers = incoming
+        self.default_provider = os.environ.get("FORGE_LLM_PROVIDER") or dp
+        audit_provider_credentials(self.providers)
+        logger.info("供应商注册表已装载: %d 家（默认=%s）", len(self.providers), self.default_provider)
+        return len(self.providers)
 
     # ============ LiteLLM 代理配置维护（看板「LLM 配置页 · LiteLLM 代理」Tab）============
     @staticmethod
@@ -688,8 +540,9 @@ class LLMClient:
         if not base_url:
             yield "\n❌ 供应商未配置地址（代理地址 / 供应商地址均缺失），无法发起请求。\n"
             return
-        # 本地代理开放模式运行（无自身授权，无 master_key）。
-        proxy_auth = ""
+        # 网关鉴权：严格模式由 FORGE_PROXY_API_KEY 提供服务端签发的虚拟密钥；
+        # 默认开放模式下该变量为空 → 不发 Authorization 头，行为不变。
+        proxy_auth = os.environ.get("FORGE_PROXY_API_KEY", "").strip()
         # 上游供应商密钥：仅直连 / 动态路由场景使用；代理路由场景密钥在代理侧 model_list，不下发（F5）。
         upstream_api_key = p.get("api_key") or ""
 
@@ -720,8 +573,8 @@ class LLMClient:
         # 故仅在密钥非空时发送；免鉴权本地服务（如 Ollama）不发送该头即可正常请求。
         headers = {"Content-Type": "application/json"}
         if is_proxy_routed:
-            # 本地代理开放模式运行（无自身授权，无 master_key），请求免本地鉴权即可被接受，
-            # 不发送 Authorization 头。proxy_auth 恒为空。
+            # 代理路由统一走服务端网关：开放模式下 proxy_auth 为空（免鉴权，历史行为）；
+            # 严格模式下用 FORGE_PROXY_API_KEY（服务端签发的虚拟密钥），本机不再配上游 key。
             if proxy_auth:
                 headers["Authorization"] = f"Bearer {proxy_auth}"
             else:

@@ -14,6 +14,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 import time
@@ -23,10 +24,13 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 
 from .deps import _require_admin, _require_requirement_access
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from .state import db, orchestrator, state
-from ..agent_result import ResultConflict, ResultScopeError, apply_result
-from ..agent_snapshot import build_snapshot, compute_config_version, execution_id_for
+from ..agent_event_view import to_browser_event
+from ..agent_result import (_TERMINAL_TASK_STATUS, ResultConflict, ResultScopeError,
+                            apply_result)
+from ..agent_snapshot import (build_snapshot, config_snapshot_record,
+                             execution_id_for)
 from ..doc_meta import doc_meta_from_revision, render_export
 from ..stage_run_manager import lock_message
 from ..store.common import norm_mid
@@ -205,8 +209,16 @@ async def api_task_snapshot(task_id: str, request: Request):
     """取本次执行的全部输入（一次拿全，之后执行期不再读服务端）。"""
     node = await _require_node(request)
     task = await _load_owned_task(task_id, _node_id(node))
+    # 供应商元数据取「当前生效的那一份」（管理页保存后 `update_provider` 已热重载内存）。
+    # 取不到不阻断：快照不带元数据时节点回落本地 providers.yaml 并告警，
+    # 总比「读一次内存属性失败就让整次运行起不来」合理。
+    providers_meta = None
     try:
-        snapshot = await build_snapshot(db, task)
+        providers_meta = orchestrator.llm.provider_metadata()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取供应商元数据失败（快照不携带模型清单，节点用本地那份）: %s", e)
+    try:
+        snapshot = await build_snapshot(db, task, providers=providers_meta)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
     # 配置版本在快照上冻结一次：重取快照（断线重试）必须拿到同一版本，
@@ -215,6 +227,15 @@ async def api_task_snapshot(task_id: str, request: Request):
     if version and task.get("config_version") != version:
         await db.update_agent_task(_split_task_id(task_id), {"config_version": version})
     snapshot["config_version"] = version
+    # 配置快照留档（按 version 去重，首次写入即固定）：`config_version` 只回答
+    # 「是不是同一版」，回答不了「那一版长什么样」。要能重放某次产出，就必须留下
+    # 当时的角色人格与模板正文。失败不阻断——留档只影响事后审计，不该让开跑卡住。
+    if version:
+        try:
+            await db.save_config_snapshot(
+                version, config_snapshot_record(snapshot, orchestrator.stages, version))
+        except Exception as e:
+            logger.warning("配置快照留档失败（不影响本次执行）: %s", e)
     if str(task.get("status") or "") in ("claimed",):
         await db.update_agent_task(_split_task_id(task_id),
                                    {"status": "running", "started_at": datetime.now().isoformat()})
@@ -294,6 +315,13 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
     codebase_id = str(body.get("codebase_id") or "")
     if task_type == "stage_run" and not stage:
         raise HTTPException(status_code=400, detail="stage_run 需要 stage")
+    if task_type == "reference_refresh":
+        rp = body.get("params") or {}
+        if not rp.get("ref_id") or not rp.get("url"):
+            raise HTTPException(status_code=400,
+                                detail="reference_refresh 需要 params.ref_id 与 params.url")
+        # 不在这里判 URL 是否可抓取：SSRF 白名单的唯一实现在 url_snapshot.is_fetchable_url，
+        # 服务端再写一套会随规则漂移（节点侧 fetch_snapshot 已按同一实现拦截）。
 
     # ① 去重：已有同 (类型, 阶段, 系统) 的在跑任务就返回它，不新建
     dup = await _find_active_task(requirement_id, task_type, stage, codebase_id)
@@ -301,11 +329,6 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
         logger.info("任务去重：%s/%s/%s 已在进行中（%s）",
                     requirement_id, stage, codebase_id, dup.get("task_id"))
         return {**dup, "deduplicated": True}
-
-    overrides = await db.list_stage_overrides(requirement_id) or {}
-    custom = await db.list_custom_stages(requirement_id) or []
-    templates_raw = await db.list_stage_templates() or []
-    templates = {str(t.get("stage_id") or t.get("id") or ""): t for t in templates_raw}
 
     # ② 抢需求锁。默认整需求串行；多系统确需并行时由调用方显式声明 lock_scope=codebase
     # （不让 UI 猜——猜错的代价是一次静默覆盖）。
@@ -332,8 +355,10 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
             "codebase_id": codebase_id,
             "attempt_no": task_id,
             "params": body.get("params") or {},
-            "config_version": compute_config_version(
-                None, overrides, custom, templates),
+            # config_version 在**取快照时**才算并回写到任务上（见 api_task_snapshot）：
+            # 它要把角色注册表算进去，而任务创建时角色可能正被改；且同一件事只该有
+            # 一处计算。此处留空 = 「还没有快照，所以还谈不上版本」，不作假值。
+            "config_version": None,
             "created_by": user.get("id"),
             "lock_scope_key": scope_key,
         })
@@ -376,6 +401,22 @@ async def _find_active_task(requirement_id: str, task_type: str, stage: str,
     return None
 
 
+@router.get("/api/agent/tasks/active")
+async def api_active_task(request: Request, requirement_id: str = Query(...),
+                          stage: str = Query(...),
+                          codebase_id: Optional[str] = Query(None)):
+    """查 (需求, 阶段, 系统) 当前进行中的任务——浏览器刷新后续看用。
+
+    与建任务的去重判据同源（`_find_active_task`）：若在别处另写一套「怎么算在跑」，
+    会出现「建任务说重复、订阅却找不到」的死结。路由必须注册在 `/tasks/{id}` 之前。
+    """
+    await _require_requirement_access(request, requirement_id)
+    task = await _find_active_task(requirement_id, "stage_run", stage, codebase_id or "")
+    if task is None:
+        raise HTTPException(status_code=404, detail="当前没有进行中的阶段运行任务")
+    return task
+
+
 @router.get("/api/agent/tasks")
 async def api_list_tasks(request: Request, requirement_id: Optional[str] = Query(None),
                          status: Optional[str] = Query(None),
@@ -410,6 +451,68 @@ async def api_task_events_read(task_id: str, request: Request,
     events = await db.list_run_events(execution_id, after_seq)
     return {"execution_id": execution_id, "events": events,
             "status": task.get("status"), "outcome": task.get("outcome")}
+
+
+@router.get("/api/agent/tasks/{task_id}/stream")
+async def api_task_stream(task_id: str, request: Request,
+                          after_seq: int = Query(0, ge=0),
+                          client_id: Optional[str] = Query(None)):
+    """用户侧订阅某任务的执行事件流（SSE，断线续看）。
+
+    与 `/api/stage/run/*/stream` 的差别只在**事件从哪来**：这里读节点上报并落库的
+    `run_events`，不改任何写路径。任务终态时补一条合成 `done`，防止终态事件因为
+    事件缓冲截断而永远不到达、前端收不了尾（同 A6 的既有纪律）。
+
+    `client_id` 预留给同类去重：当前单任务只支持一条订阅视图，重复订阅由前端的
+    AbortController 负责替换；留参是为了与既有 stream 端点契约一致。
+    """
+    tid = _split_task_id(task_id)
+    task = await db.get_agent_task(tid)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
+    await _require_requirement_access(request, task.get("requirement_id"))
+    # execution_id 在进入时定死：任务提交后 body 会写回 execution_id，
+    # 若轮询中跟着变，就会突然读不到先前那批事件（表现为流到一半内容全空）。
+    execution_id = task.get("execution_id") or execution_id_for(task)
+
+    async def gen():
+        cursor = int(after_seq)
+        idle = 0
+        terminal_payload_sent = False
+        while True:
+            if await request.is_disconnected():
+                return
+            cur = await db.get_agent_task(tid) or task
+            events = await db.list_run_events(execution_id, cursor)
+            for ev in events:
+                try:
+                    seq = int(ev.get("seq") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if seq <= cursor:
+                    continue
+                cursor = seq
+                payload = to_browser_event(ev)
+                if payload.get("done") or payload.get("error") or str(payload.get("type") or "") in (
+                        "blocked_pending", "interaction_ledger_blocked", "own_pending_blocked",
+                        "review_config_required", "review_collect_failed",
+                        "review_scope_unconfirmed", "binding_untrusted"):
+                    terminal_payload_sent = True
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                idle = 0
+            status = str(cur.get("status") or "")
+            if status in _TERMINAL_TASK_STATUS:
+                # 正常结束 / 门禁拦截 / 失败都要让前端收尾刷新；缺终态事件时补一条
+                if not terminal_payload_sent:
+                    yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+                return
+            idle += 1
+            # 事件密集时紧跟，空闲时退避到 1s，别把控制面轮成热点
+            await asyncio.sleep(0.3 if idle < 8 else 1.0)
+
+    return StreamingResponse(
+        gen(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.get("/api/agent/gate-results")

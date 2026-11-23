@@ -2,6 +2,7 @@ import { useState } from "react";
 import { FileText, Link as LinkIcon, RefreshCw, Trash2 } from "lucide-react";
 import { api, type RequirementReference } from "../lib/api";
 import { stripCitation } from "../lib/citations";
+import { usePlane } from "../lib/plane";
 
 // 引用管理列表：展示当前需求已建立的引用（本地文件 / 外部链接），
 // 删除时同步把正文中的 [文字](ref:<id>) 标记还原为纯文字，保持引用关系与正文一致。
@@ -17,6 +18,7 @@ export function CitationList({
   content: string;
   onChange: (refs: RequirementReference[], content: string) => void;
 }) {
+  const { executionAvailable } = usePlane();
   const [refreshing, setRefreshing] = useState<string>("");
 
   if (references.length === 0) {
@@ -35,7 +37,7 @@ export function CitationList({
 
   // 手动刷新快照：调服务端重新抓取，成功后把快照合并回本条引用（正文不变）
   const refresh = async (id: string) => {
-    if (refreshing) return;
+    if (refreshing || !executionAvailable) return;
     setRefreshing(id);
     try {
       const snap = await api.refreshReferenceSnapshot(requirementId, id);
@@ -108,7 +110,7 @@ export function CitationList({
             {r.kind === "url" && (
               <button
                 onClick={() => refresh(r.id)}
-                disabled={!!refreshing}
+                disabled={!!refreshing || !executionAvailable}
                 className="text-muted-foreground hover:text-brand shrink-0 disabled:opacity-40"
                 title={snap?.status === "ok" ? "重新抓取快照（页面内容已变化时用）" : "抓取快照"}
               >

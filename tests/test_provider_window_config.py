@@ -1,151 +1,207 @@
 """LLM 配置页的「窗口大小 / 输出上限」可配置性。
 
-此前 context_limit / max_tokens 只能手改 providers.yaml，页面上看不到也改不了——
-排查「窗口有限」时才发现生效值还是旧模型回落期留下的 32768，而真实后端能收 135k tokens。
-这里守住整条读写链路：列表可见、保存写裸整数、清零删字段、新增可带预算。
+第九轮事实源搬家：原来本文件测的是 `LLMClient.update_provider()` 写 providers.yaml
+的块内替换；现在写路径已收口到 `provider_service`（写 `providers` 表），yaml 降级为
+导出产物。每条用例逐一保留原断言语义：
+
+- 「保存写裸整数」→ 库字段是 int（不是 str），且导出 yaml 仍是裸整数；
+- 「清零删字段」→ 0 写 None（未配置），重新装载读不到预算；
+- 「只改其它字段不抹掉预算」→ 同旧语义；
+- 「新增可带预算 / 非正数拒绝」→ 同旧语义，只是改走服务层；
+- 「执行器 max_output_tokens 与自研 max_tokens 互不干扰」→ 同旧语义。
+
+这里用内存 DB 替身（不连 SurrealDB），SQL 契约由 test_db_providers.py 单独守。
 """
+import re
+
 import pytest
 
-from forge.llm_client import LLMClient
+from forge import provider_service
+from forge.store.db_providers import PROVIDER_FIELDS
 
-MINIMAL = """\
-default_provider: demo
-providers:
-  demo:
-    label: "Demo"
-    category: lan
-    type: openai
-    provider_url: "http://127.0.0.1:9000/v1"
-    api_key: ""
-    default_model: chat
-    context_limit: 32768
-    max_tokens: 9000
-    models:
-      - chat
-"""
+MINIMAL = {
+    "demo": {
+        "name": "demo", "label": "Demo", "category": "lan", "type": "openai",
+        "provider_url": "http://127.0.0.1:9000/v1", "api_key": "",
+        "default_model": "chat", "context_limit": 32768, "max_tokens": 9000,
+        "model_aliases": {}, "models": ["chat"],
+    },
+}
 
-
-def _client(tmp_path):
-    p = tmp_path / "providers.yaml"
-    p.write_text(MINIMAL, encoding="utf-8")
-    return LLMClient(providers_path=str(p)), p
+CLI_MINIMAL = {
+    "claude_litellm": {
+        "name": "claude_litellm", "label": "Claude CLI（执行器后端）",
+        "category": "executor", "type": "claude_cli",
+        "api_key": "${FORGE_LLM_KEY}", "default_model": "chat",
+        "context_limit": 262144, "max_output_tokens": 16000,
+        "model_aliases": {}, "models": ["chat"],
+    },
+}
 
 
-def test_list_providers_exposes_window(tmp_path):
-    c, _ = _client(tmp_path)
-    p = c.list_providers()["providers"][0]
+class MemDB:
+    """最小仓储替身：只实现 provider_service 用到的接口。"""
+
+    def __init__(self, seed=None):
+        self.rows = {k: {kk: vv for kk, vv in v.items() if kk in PROVIDER_FIELDS}
+                     for k, v in (seed or {}).items()}
+        self.settings = {"default_provider": next(iter(seed or {}), "")}
+        self.templates = []
+        self.customs = []
+
+    async def count_providers(self):
+        return len(self.rows)
+
+    async def list_providers(self):
+        return [dict(v) for v in self.rows.values()]
+
+    async def get_provider(self, name):
+        v = self.rows.get(str(name))
+        return dict(v) if v else None
+
+    async def save_provider(self, name, data):
+        patch = {k: v for k, v in data.items() if k in PROVIDER_FIELDS}
+        key = patch.get("api_key", "")
+        if key and not re.match(r"^\$\{[^{}]+\}$", str(key)):
+            raise ValueError("api_key 只能为空串或 ${VAR} 引用字面量")
+        patch["name"] = str(name)
+        self.rows[str(name)] = patch
+        return dict(patch)
+
+    async def delete_provider(self, name):
+        return self.rows.pop(str(name), None) is not None
+
+    async def get_provider_setting(self, key):
+        return self.settings.get(key)
+
+    async def set_provider_setting(self, key, value):
+        self.settings[key] = value
+
+    async def list_stage_templates(self):
+        return self.templates
+
+    async def list_all_custom_stages(self):
+        return self.customs
+
+
+def _db(seed=None):
+    return MemDB(seed or MINIMAL)
+
+
+async def test_list_providers_exposes_window():
+    db = _db()
+    p = (await provider_service.list_providers(db))["providers"][0]
     assert p["context_limit"] == 32768
     assert p["max_tokens"] == 9000
+    # 管理端只暴露「有没有 key」，不返回值（值是引用也不回显）
+    assert "api_key" not in p
 
 
-def test_update_window_writes_plain_int(tmp_path):
-    c, p = _client(tmp_path)
-    out = c.update_provider("demo", context_limit=262144, max_tokens=32000)
-    assert out["context_limit"] == 262144
-    assert out["max_tokens"] == 32000
-    text = p.read_text(encoding="utf-8")
+async def test_update_window_writes_plain_int():
+    db = _db()
+    await provider_service.update_provider(
+        db, "demo", context_limit=262144, max_tokens=32000)
+    row = await db.get_provider("demo")
+    # 库里必须是 int。写成 "262144" 会让 yaml.safe_load 返回字符串，预检的 int 比较会失准。
+    assert row["context_limit"] == 262144 and isinstance(row["context_limit"], int)
+    assert row["max_tokens"] == 32000 and isinstance(row["max_tokens"], int)
+    # 导出产物（providers.yaml 现在的身份）仍是裸整数，语义等价于旧用例读文件文本
+    text = provider_service.dump_yaml(await provider_service.config_view(db))
     assert "context_limit: 262144\n" in text
     assert "max_tokens: 32000\n" in text
-    # 必须是裸整数。写成 "262144" 会让 yaml.safe_load 返回字符串，预检里的 int 比较会失准。
     assert 'context_limit: "' not in text
-    # 重新构造（模拟服务重启）仍读得到
-    assert LLMClient(providers_path=str(p)).get_provider("demo")["context_limit"] == 262144
+    # 重新装载（模拟服务重启）仍读得到
+    reg = await provider_service.load_registry(db)
+    assert reg["demo"]["context_limit"] == 262144
 
 
-def test_update_window_zero_clears_field(tmp_path):
-    """清空输入框 → 传 0 → 整行删除，回到「未配置 / 不启用预检」。"""
-    c, p = _client(tmp_path)
-    c.update_provider("demo", context_limit=0, max_tokens=0)
-    text = p.read_text(encoding="utf-8")
-    assert "context_limit" not in text
-    assert "max_tokens" not in text
-    got = LLMClient(providers_path=str(p)).get_provider("demo")
-    assert got.get("context_limit") is None
-    assert got.get("max_tokens") is None
+async def test_update_window_zero_clears_field():
+    """清空输入框 → 传 0 → 字段写 None（回到未配置 / 不启用预检）。"""
+    db = _db()
+    await provider_service.update_provider(db, "demo", context_limit=0, max_tokens=0)
+    row = await db.get_provider("demo")
+    assert row.get("context_limit") is None
+    assert row.get("max_tokens") is None
+    reg = await provider_service.load_registry(db)
+    assert reg["demo"].get("context_limit") is None
+    assert reg["demo"].get("max_tokens") is None
 
 
-def test_update_window_none_keeps_existing(tmp_path):
+async def test_update_window_none_keeps_existing():
     """只改其它字段时不得顺手抹掉窗口配置。"""
-    c, p = _client(tmp_path)
-    c.update_provider("demo", label="改名")
-    assert "context_limit: 32768" in p.read_text(encoding="utf-8")
+    db = _db()
+    await provider_service.update_provider(db, "demo", label="改名")
+    row = await db.get_provider("demo")
+    assert row["label"] == "改名"
+    assert row["context_limit"] == 32768
 
 
-def test_add_provider_with_window(tmp_path):
-    c, p = _client(tmp_path)
-    c.add_provider("other", {
+async def test_add_provider_with_window():
+    db = _db()
+    await provider_service.add_provider(db, "other", {
         "label": "Other", "category": "lan", "type": "openai",
         "provider_url": "http://127.0.0.1:9001/v1", "api_key": "",
         "default_model": "chat", "models": ["chat"],
         "context_limit": 131072, "max_tokens": 8000,
     })
-    other = LLMClient(providers_path=str(p)).get_provider("other")
-    assert other["context_limit"] == 131072
-    assert other["max_tokens"] == 8000
+    reg = await provider_service.load_registry(db)
+    assert reg["other"]["context_limit"] == 131072
+    assert reg["other"]["max_tokens"] == 8000
 
 
-def test_add_provider_rejects_nonpositive_window(tmp_path):
-    c, _ = _client(tmp_path)
+async def test_add_provider_rejects_nonpositive_window():
+    db = _db()
     with pytest.raises(ValueError):
-        c.add_provider("bad", {"default_model": "chat", "context_limit": 0})
+        await provider_service.add_provider(
+            db, "bad", {"default_model": "chat", "context_limit": 0})
 
 
 # ---- 执行器后端（claude_cli）的 max_output_tokens 写回 ----
-# claude_litellm 的输出上限字段是 max_output_tokens（不是自研路径的 max_tokens）。
-# 此前 update_provider 只认 max_tokens，页面改执行器预算会静默不落盘，只能手改 yaml。
-CLI_MINIMAL = """\
-default_provider: claude_litellm
-providers:
-  claude_litellm:
-    label: "Claude CLI（执行器后端）"
-    category: executor
-    type: claude_cli
-    proxy_url: "http://127.0.0.1:4000"
-    api_key: "local"
-    default_model: chat
-    context_limit: 262144
-    max_output_tokens: 16000
-    models:
-      - chat
-"""
-
-
-def _cli_client(tmp_path):
-    p = tmp_path / "providers.yaml"
-    p.write_text(CLI_MINIMAL, encoding="utf-8")
-    return LLMClient(providers_path=str(p)), p
-
-
-def test_update_max_output_tokens_writes_plain_int(tmp_path):
-    c, p = _cli_client(tmp_path)
-    out = c.update_provider("claude_litellm", context_limit=131072, max_output_tokens=8000)
-    assert out["context_limit"] == 131072
-    assert out["max_output_tokens"] == 8000
-    text = p.read_text(encoding="utf-8")
+async def test_update_max_output_tokens_writes_plain_int():
+    db = _db(CLI_MINIMAL)
+    await provider_service.update_provider(
+        db, "claude_litellm", context_limit=131072, max_output_tokens=8000)
+    row = await db.get_provider("claude_litellm")
+    assert row["context_limit"] == 131072
+    assert row["max_output_tokens"] == 8000
+    text = provider_service.dump_yaml(await provider_service.config_view(db))
     assert "context_limit: 131072\n" in text
     assert "max_output_tokens: 8000\n" in text
-    assert 'max_output_tokens: "' not in text  # 必须是裸整数
-    # 模拟重启仍能读到
-    got = LLMClient(providers_path=str(p)).get_provider("claude_litellm")
-    assert got["context_limit"] == 131072
-    assert got["max_output_tokens"] == 8000
+    assert 'max_output_tokens: "' not in text
+    reg = await provider_service.load_registry(db)
+    assert reg["claude_litellm"]["max_output_tokens"] == 8000
 
 
-def test_update_max_output_tokens_zero_clears_field(tmp_path):
-    c, p = _cli_client(tmp_path)
-    c.update_provider("claude_litellm", max_output_tokens=0)
-    text = p.read_text(encoding="utf-8")
-    assert "max_output_tokens" not in text
-    got = LLMClient(providers_path=str(p)).get_provider("claude_litellm")
-    assert got.get("max_output_tokens") is None
+async def test_update_max_output_tokens_zero_clears_field():
+    db = _db(CLI_MINIMAL)
+    await provider_service.update_provider(db, "claude_litellm", max_output_tokens=0)
+    row = await db.get_provider("claude_litellm")
+    assert row.get("max_output_tokens") is None
     # 清输出上限不得误伤窗口
-    assert got.get("context_limit") == 262144
+    assert row["context_limit"] == 262144
 
 
-def test_update_self_budget_leaves_exec_output_intact(tmp_path):
+async def test_update_self_budget_leaves_exec_output_intact():
     """只改自研路径的 max_tokens 时，不得动执行器的 max_output_tokens。"""
-    c, p = _cli_client(tmp_path)
-    c.update_provider("claude_litellm", max_tokens=32000)
-    text = p.read_text(encoding="utf-8")
-    assert "max_tokens: 32000\n" in text
-    assert "max_output_tokens: 16000\n" in text
+    db = _db(CLI_MINIMAL)
+    await provider_service.update_provider(db, "claude_litellm", max_tokens=32000)
+    row = await db.get_provider("claude_litellm")
+    assert row["max_tokens"] == 32000
+    assert row["max_output_tokens"] == 16000
+
+
+# ---- 新增：密钥不外泄（事实源入库后最重要的边界）----
+async def test_api_key_ref_only_no_plaintext_in_db_or_export():
+    db = _db()
+    # 明文被拒
+    with pytest.raises(ValueError):
+        await provider_service.update_provider(db, "demo", api_key="sk-plaintext-not-allowed")
+    with pytest.raises(ValueError):
+        await provider_service.add_provider(
+            db, "bad", {"default_model": "chat", "api_key": "sk-plaintext-not-allowed"})
+    # 引用可写，且导出只有引用
+    await provider_service.update_provider(db, "demo", api_key="${VLLM_API_KEY}")
+    assert (await db.get_provider("demo"))["api_key"] == "${VLLM_API_KEY}"
+    exported = provider_service.dump_yaml(await provider_service.config_view(db))
+    assert "sk-plaintext" not in exported
+    assert "${VLLM_API_KEY}" in exported

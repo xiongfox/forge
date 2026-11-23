@@ -17,6 +17,8 @@ import os
 import sys
 import tempfile
 
+import yaml
+
 # 确保项目根目录（含 forge 包）在 sys.path 上，使下方 `from forge.litellm_config_builder
 # import ...` 在任何调用方式下都能解析（start.sh 以 ${ROOT}/run_litellm.py 启动，
 # 但防御性地显式插入项目根，避免从子目录运行时导入失败）。
@@ -122,23 +124,45 @@ if __name__ == "__main__":
     # 解析 --port / -p（缺省 4000）；忽略历史遗留的 --config（model_list 不再手工维护）。
     extra = sys.argv[1:]
     runtime_cfg = os.path.join(TMP, "litellm_config.generated.yaml")
-    try:
+    if os.path.exists(runtime_cfg) and os.path.getsize(runtime_cfg) > 0:
+        # 后端 lifespan 已从 providers 表投影过：本独立进程直接加载该文件，**不再**
+        # 从种子 providers.yaml 重新生成覆盖——否则启动一次代理就把库里的改动冲掉，
+        # 正是「配置分叉且不报错」的老问题。代理以 --reload 监听同一文件，写端点
+        # 改库后会重新投影，这里拿到的永远是该进程启动时最新的那一份。
+        try:
+            with open(runtime_cfg, "r", encoding="utf-8") as f:
+                existing = yaml.safe_load(f) or {}
+            res = {"model_list": existing.get("model_list") or [], "_warnings": []}
+            source = "服务端投影文件"
+        except Exception as e:
+            sys.stderr.write(f"[run_litellm] 读取已有投影文件失败: {e}\n")
+            sys.exit(1)
+    else:
+        # 首启兜底：后端尚未投影（独立启动代理 / 尚未落库）时，才从种子 yaml 生成一次。
         # allow_client_side_credentials=False（F2 整改）：关闭请求级动态路由，从根本消除
-        # 「代理被当开放转发器」的 SSRF / 密钥转发面。所有路由已全量生成到 model_list，
-        # 关闭不影响任何既有路由；如需临时恢复直连 / override 供应商再置 True。
-        res = write_runtime_config(runtime_cfg, allow_client_side=False)
-    except Exception as e:
-        sys.stderr.write(f"[run_litellm] 生成代理配置失败: {e}\n")
-        sys.exit(1)
-    # 本地代理不做自身授权（无 master_key），故不注入 LITELLM_MASTER_KEY；
-    # 代理以开放模式启动，所有本地请求免鉴权。上游网关密钥仍由 providers.yaml 的
-    # ${FORGE_LLM_KEY} 解析，仅落在 model_list（服务端），与本地代理鉴权解耦。
+        # 「代理被当开放转发器」的 SSRF / 密钥转发面。
+        try:
+            res = write_runtime_config(runtime_cfg, allow_client_side=False)
+            source = "种子 yaml（首启兜底）"
+        except Exception as e:
+            sys.stderr.write(f"[run_litellm] 生成代理配置失败: {e}\n")
+            sys.exit(1)
+
+    # 网关鉴权开关：FORGE_PROXY_MASTER_KEY 非空才进入严格模式。master_key 明文只经
+    # 进程环境变量传给 LiteLLM（LITELLM_MASTER_KEY），不写进生成的 YAML、不写死在代码里。
+    # 默认开放模式完全沿用历史行为（不设该变量，代理免鉴权）。
+    master_key = os.environ.get("FORGE_PROXY_MASTER_KEY", "").strip()
+    if master_key:
+        os.environ["LITELLM_MASTER_KEY"] = master_key
+        mode = "严格模式（master_key + 虚拟密钥，节点须配 FORGE_PROXY_API_KEY）"
+    else:
+        mode = "开放模式（无 master_key）"
     os.environ["LAN_GATEWAY_API_KEY"] = os.environ.get("FORGE_LLM_KEY", "")
     for w in res.get("_warnings", []):
         sys.stderr.write(f"[run_litellm][warn] {w}\n")
     sys.stderr.write(
-        f"[run_litellm] 已从 providers.yaml 生成 {len(res['model_list'])} 条路由，"
-        f"本地代理开放模式运行（无 master_key），上游密钥已解耦。\n"
+        f"[run_litellm] 已从{source} 加载 {len(res['model_list'])} 条路由，"
+        f"{mode}，上游密钥已解耦。\n"
     )
 
     # --reload：代理监听 runtime_cfg（本脚本刚生成的 model_list 投影）变化，文件一变

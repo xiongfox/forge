@@ -5,6 +5,7 @@ import {
   TriangleAlert, Waypoints,
 } from "lucide-react";
 import { cn } from "../lib/utils";
+import { usePlane } from "../lib/plane";
 import { Badge, Button } from "./ui";
 import { PendingItemCard } from "./PendingItemCard";
 import { SystemCombobox } from "./SystemCombobox";
@@ -149,6 +150,8 @@ export function InteractionLedgerPanel({
   /** 人工改判「是否属于本需求范围」：链路判定只是提示，人可以改回来（auto = 交回链路） */
   onSetScope?: (entryId: string, scope: "in" | "out" | "auto") => Promise<boolean> | boolean;
 }) {
+  // 校准/重建要读本机源码，控制面实例没有这个能力（服务端 501）。
+  const { executionAvailable } = usePlane();
   const [showConfirmed, setShowConfirmed] = useState(false);
   // 候选池默认收起：它是「这条为什么还不算契约」的解释入口，但默认铺开会把主表挤下去，
   // 让首屏看起来像一堆「问题」。标题上带条数，需要的人点开即可。
@@ -302,7 +305,7 @@ export function InteractionLedgerPanel({
               size="sm"
               variant="outline"
               onClick={onRejudge}
-              disabled={busy}
+              disabled={busy || !executionAvailable}
               className="text-amber-700 border-amber-300 hover:bg-amber-50"
               title="按「双方系统代码佐证」口径校准存量条目：先预览哪些已确认会回落待确认，确认后才落库（人工确认过的条目不会被推翻）"
             >
@@ -329,7 +332,7 @@ export function InteractionLedgerPanel({
             size="sm"
             variant="ghost"
             onClick={onRebuild}
-            disabled={busy}
+            disabled={busy || !executionAvailable}
             title="清空当前台账（含已确认），按各系统现有 research 重新生成（契约 ID 重新按自增序号 C-N 派生）。仅在 research 已按新要求（表头 + 方向 + 代码依据）重跑后使用"
           >
             重建台账

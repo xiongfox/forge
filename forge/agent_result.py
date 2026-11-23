@@ -328,6 +328,19 @@ async def apply_result(db, task: dict, payload: dict) -> Dict[str, Any]:
         )
         applied["gate"] = 1
 
+    # ---- ⑤b 本地操作返回值（review_collect / ledger_recheck / reference_refresh）----
+    # 这三类不改写产出正文，结果挂在执行任务上供调用方读取（GET /api/agent/tasks/{id}）。
+    # 引用快照是例外：它必须落回 requirements.references[].snapshot，否则界面上的
+    # 「已抓取 / 快照日期」永远停在旧值——结果留在任务里等于没生效。
+    task_results = writes.get("task_results") or {}
+    for key, value in task_results.items():
+        if str(key).startswith("reference_snapshot:"):
+            ref_id = str(key).split(":", 1)[1]
+            if not ref_id:
+                raise ValueError("reference_snapshot 结果缺少 ref_id")
+            await db.update_reference_snapshot(requirement_id, ref_id, dict(value or {}))
+    applied["task_results"] = len(task_results)
+
     # ---- ⑥ 任务收敛 ----
     patch = {
         "status": _OUTCOME_STATUS[outcome],
@@ -339,6 +352,8 @@ async def apply_result(db, task: dict, payload: dict) -> Dict[str, Any]:
         "execution_id": execution_id,
         "late_upload": late_upload,
         "result_conflicts": len(conflicts),
+        # 无结果时写 null：避免重跑失败后界面仍读到上一次的 task_results。
+        "result_payload": dict(task_results) if task_results else None,
     }
     await db.update_agent_task(task_id, patch)
 

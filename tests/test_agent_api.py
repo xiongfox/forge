@@ -268,8 +268,11 @@ async def test_create_task_ok_shape(wired):
                        "stage": "product_design", "params": {"mode": "self"}})
     assert rec["status"] == "pending"
     assert rec["attempt_no"] and rec["attempt_no"] == rec["task_id"]
-    # 任务创建即冻结配置版本（在执行期不跟随配置变更）
-    assert "config_version" in rec
+    # 建任务时**不**算配置版本：它要把角色注册表算进去，角色可能正在被改；
+    # 且同一件事只该有一处计算。版本在取快照时算并回写到任务上。
+    # 回归：曾经这里用 4 个参数算了一份（漏掉 roles），再被快照端点优先采用，
+    # 结果是「改了人格，config_version 一模一样」——事后完全无法区分两次产出。
+    assert rec.get("config_version") is None
 
 
 # ---------------------------------------------------------------------------

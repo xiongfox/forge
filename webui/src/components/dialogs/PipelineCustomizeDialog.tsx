@@ -17,6 +17,7 @@ import {
   type StageTemplateEntry,
   type User,
 } from "../../lib/api";
+import { usePlane } from "../../lib/plane";
 import { useIsDark } from "../../hooks/useIsDark";
 import {
   FLOW_STATUS_LABEL,
@@ -136,6 +137,8 @@ export function PipelineCustomizeDialog({
   canRun?: boolean;
 }) {
   const [cfg, setCfg] = useState<PipelineConfig | null>(null);
+  // 控制面实例不能起本机执行器进程：组运行入口停用。
+  const { executionAvailable } = usePlane();
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   /** 新建 / 编辑共用 CustomStageForm：null = 收起；formKey 每次打开递增，
@@ -445,7 +448,7 @@ export function PipelineCustomizeDialog({
    */
   const runGroup = async (members: PipelineStageConfig[]) => {
     const ids = members.filter((m) => m.enabled).map((m) => m.id);
-    if (ids.length < 2) return;
+    if (ids.length < 2 || !executionAvailable) return;
     const token = ++pollToken.current;
     setGroupBusy(true);
     setGroupRun(Object.fromEntries(ids.map((id) => [id, "starting"])));
@@ -1090,7 +1093,7 @@ export function PipelineCustomizeDialog({
                         </span>
                       </div>
                       {canRun && (
-                        <Button size="sm" variant="outline" disabled={busy || groupBusy}
+                        <Button size="sm" variant="outline" disabled={busy || groupBusy || !executionAvailable}
                           title={codebaseId
                             ? "在当前系统下同时启动本段全部阶段（各自沿用自身模型 / 执行器）"
                             : "在当前（未分系统）上下文下同时启动本段全部阶段"}

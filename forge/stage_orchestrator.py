@@ -80,13 +80,22 @@ class StageOrchestrator(
 
     def __init__(self, agents_config: str = None, sdlc_config: str = None,
                  state_store: StageStateStore = None, provider: str = None,
-                 forge_db=None):
+                 forge_db=None, roles: Dict[str, dict] = None,
+                 providers: Dict[str, Any] = None):
         """装配编排器。
 
         forge_db：数据访问入口，缺省 `ForgeDB()`（连 SurrealDB，单进程形态）。
         控制面/执行面分离后，本地 ForgeAgent 注入 `RemoteForgeDB`（读执行快照、
         写内存缓冲），执行链（runners / build_sandbox / ledger / repo_state）
         因此**一行都不用改**——所有存储访问本来就经 `self.forge_db` / `self.state`。
+
+        roles：角色注册表。**传了就冻结**——执行节点从快照拿到这一份，全程不再读库
+        （与 `RemoteForgeDB` 的「一次快照、断网可跑」同一条纪律）。传 None 表示本进程
+        是控制面，由 `sync_roles()` 从 `roles` 表装载。
+
+        providers：供应商元数据（别名 / 模型清单 / 真实后端地址，不含密钥）。
+        传了就覆盖本地 `providers.yaml` 的对应字段，**密钥与网关地址仍用本机**——
+        `chat` 落到哪个模型必须两边一致，否则界面写一个、实际跑另一个。
         """
         self.sdlc_config_path = Path(
             sdlc_config or (Path(__file__).parent.parent / "config" / "sdlc.yaml")
@@ -94,8 +103,25 @@ class StageOrchestrator(
         self.agents_config = agents_config or str(
             Path(__file__).parent.parent / "config" / "agents.yaml"
         )
-        # LLM 调用层：OpenAI 兼容多供应商（providers.yaml）+ 角色注册表（agents.yaml）
+        # LLM 调用层：OpenAI 兼容多供应商（providers.yaml）+ 角色注册表（roles 表 / 快照）
         self.llm = LLMClient(self.agents_config, provider=provider)
+        # 供应商元数据在角色之前装载：角色只决定「用哪家的人设」，元数据决定
+        # 「这家叫什么、模型清单有哪些」——顺序反了会让 provider 校验先撞上旧清单。
+        if providers:
+            self.llm.apply_provider_metadata(providers)
+            # 任务显式选了供应商时别被「服务端默认」冲掉；但该供应商必须真实存在，
+            # 否则就留一个指向不存在条目的 default，炸在第一次调用那里（离原因很远）。
+            if provider and provider in self.llm.providers:
+                self.llm.default_provider = provider
+            elif provider:
+                logger.warning("任务指定的供应商 %s 不在下发清单里，改用默认 %s",
+                               provider, self.llm.default_provider)
+        # 角色来源：True = 来自快照（执行节点），之后一切 sync 都是空操作；
+        # False = 控制面，由 sync_roles() 从 `roles` 表装载（启动一次 + 每次写库后）。
+        # 注意别把「已同步过」也塞进这个标志：那样管理员改完人格再同步就永远不生效。
+        self._roles_from_snapshot = roles is not None
+        if roles is not None:
+            self.llm.apply_roles(roles)
         self.default_provider = self.llm.default_provider
         forge_db = forge_db if forge_db is not None else ForgeDB()
         self.forge_db = forge_db
@@ -106,6 +132,37 @@ class StageOrchestrator(
         self.ctx.clear()
 
         self._load_sdlc()
+
+    # ============ 角色注册表 ============
+    async def sync_roles(self, *, seed: bool = False) -> int:
+        """把 `roles` 表装载进 `self.llm`（控制面唯一入口）。
+
+        seed=True 时先按需播种（表为空才从 agents.yaml 导入），供启动生命周期调用。
+        快照注入的实例（节点侧）直接返回，**永不读库**——节点没有 DB 凭据（B3）。
+
+        读库失败不抛：保持当前内存里的那一份（构造时来自种子文件），并告警。原因是
+        角色装载失败 ≠ 本次运行不该开始——所有环节都会因为 DB 不可用而降级，
+        在「角色」这一处单独炸掉只会让报错点离现场更远。
+        """
+        if self._roles_from_snapshot:
+            return len(self.llm.config)
+        from . import role_service
+        try:
+            if seed:
+                await role_service.seed_if_empty(self.forge_db)
+            registry = await role_service.load_registry(self.forge_db)
+        except Exception as e:
+            logger.warning("角色注册表装载失败（沿用当前内存副本）: %s", e)
+            return len(self.llm.config)
+        if not registry:
+            # 空注册表会把所有角色变空人格，比沿用种子文件更糟：宁可不换
+            logger.warning("roles 表为空（未播种？），沿用种子文件的角色定义")
+            return len(self.llm.config)
+        return self.llm.apply_roles(registry)
+
+    def role_ids(self) -> set:
+        """当前生效的角色 id 集合（写入即合法的校验口径，与运行时同源）。"""
+        return {str(k) for k in (self.llm.config or {})}
 
     # ============ 阶段执行主入口 ============
     async def _untrusted_bindings(self, requirement_id: str,

@@ -28,8 +28,9 @@ import { ProviderConfigDialog } from "./components/dialogs/ProviderConfigDialog"
 import { ReflectionExemptionDialog } from "./components/dialogs/ReflectionExemptionDialog";
 import { ResetRequirementDialog } from "./components/dialogs/ResetRequirementDialog";
 import { SectionFillDialog } from "./components/dialogs/SectionFillDialog";
-import { Button, Badge, Spinner, useToast, hasOpenModal } from "./components/ui";
+import { Button, Badge, Spinner, useToast, hasOpenModal, Callout } from "./components/ui";
 import { api } from "./lib/api";
+import { PlaneProvider, usePlane } from "./lib/plane";
 import { useAuth } from "./hooks/useAuth";
 import { useRequirements, readLastRequirementId } from "./hooks/useRequirements";
 import { useProviders } from "./hooks/useProviders";
@@ -53,7 +54,13 @@ import {
 /** 专注模式偏好（localStorage）：用户主动开启后记住，避免每次进来都是"信息荒漠" */
 const FOCUS_MODE_KEY = "forge:focus-mode:v1";
 
+/** 部署角色在 Provider 里拉一次；放在最外层，保证登录页 / 骨架屏也能收到同一份值。 */
 export default function App() {
+  return <PlaneProvider><AppInner /></PlaneProvider>;
+}
+
+function AppInner() {
+  const { executionAvailable } = usePlane();
   const { push, node: toast } = useToast();
   const {
     requirements, setRequirements,
@@ -252,7 +259,10 @@ export default function App() {
     // 先清上一需求的健康度：加载期间不残留旧横幅，失败路径也保持"无可判定结论"
     setPipelineHealth(null);
     // 辅助数据：与阶段总览并行，失败各自回落（评审范围失败 → 卡片按"未绑定代码库"引导）
-    const auxScope = api.getReviewScope(selectedId, currentCodebaseId).catch(() => null);
+    // 控制面实例读不了本机 git：评审范围为空，不发送注定 501 的请求。
+    const auxScope = executionAvailable
+      ? api.getReviewScope(selectedId, currentCodebaseId).catch(() => null)
+      : Promise.resolve(null);
     const auxLedger = api.getInteractionLedger(selectedId, currentCodebaseId).catch(() => null);
     (async () => {
       try {
@@ -406,7 +416,9 @@ export default function App() {
     if (!selectedId) return;
     try {
       await api.confirmReviewScope(selectedId, currentCodebaseId);
-      const scope = await api.getReviewScope(selectedId, currentCodebaseId).catch(() => null);
+      const scope = executionAvailable
+        ? await api.getReviewScope(selectedId, currentCodebaseId).catch(() => null)
+        : null;
       setReviewScope(scope);
       try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不否认已确认 */ }
       push("已按建议值采纳评审范围，现在可以运行评审了", "ok");
@@ -422,7 +434,9 @@ export default function App() {
     // 仅当编辑目标就是当前看板需求时回写，避免把别的需求的评审范围灌进当前看板。
     setCbBadgeKey((k) => k + 1);
     if (editDialogId && editDialogId === selectedId) {
-      api.getReviewScope(editDialogId, currentCodebaseId).then(setReviewScope).catch(() => setReviewScope(null));
+      if (executionAvailable) {
+        api.getReviewScope(editDialogId, currentCodebaseId).then(setReviewScope).catch(() => setReviewScope(null));
+      }
     }
   };
 
@@ -772,6 +786,15 @@ export default function App() {
         pendingCount={pendingTotal}
         onBackToOverview={selectedId ? handleBackToOverview : undefined}
       />
+
+      {/* 控制面实例的能力提示：顶部一条，所有执行入口由此统一禁用 / 隐藏。
+          服务端 501 是真正的边界，这里只让它更早可见（硬约束：同屏一条同类提示）。 */}
+      {!executionAvailable && (
+        <Callout tone="warn" className="mx-3 mt-2 shrink-0">
+          当前为控制面实例（FORGE_ROLE=control）：本机执行类操作由执行节点完成，
+          运行 / 评审采集 / 本机配置入口已停用。
+        </Callout>
+      )}
 
       {/* 主体：三栏（侧栏 | 主区：需求+单个环节 | 右侧 step 节点）
           专注模式下左侧收成细轨、右侧直接隐藏，主区让位给当前阶段产出 */}

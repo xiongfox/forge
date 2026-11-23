@@ -6,6 +6,7 @@ import {
   type ProviderInfo,
   type RequirementSummary,
 } from "../lib/api";
+import { usePlane } from "../lib/plane";
 
 /**
  * 过滤「可用模型名」：LLM 配置（providers.yaml）里各供应商的 models 清单本身就是裸模型名
@@ -35,6 +36,9 @@ export interface ProvidersDeps {
 
 export function useProviders(deps: ProvidersDeps) {
   const { push } = deps;
+  // 控制面实例没有 providers.yaml / 本机 CLI，这些元数据端点会返回 501。
+  // 不请求、不弹错：保留初值（空清单），运行入口在别处已停用。
+  const { executionAvailable } = usePlane();
 
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [defaultProvider, setDefaultProvider] = useState("");
@@ -70,14 +74,17 @@ export function useProviders(deps: ProvidersDeps) {
       push("加载需求摘要失败：" + (e as Error).message, "err");
     }
     // 执行器清单：失败不影响主流程（下拉会退化成只有「自研」+ 当前值）
-    try {
-      const ex = await api.listExecutors();
-      setExecutors(ex.executors);
-      setSelfLabel(ex.selfLabel);
-    } catch {
-      setExecutors([]);
+    if (executionAvailable) {
+      try {
+        const ex = await api.listExecutors();
+        setExecutors(ex.executors);
+        setSelfLabel(ex.selfLabel);
+      } catch {
+        setExecutors([]);
+      }
     }
     // 供应商 + 各供应商模型清单：listProviders 失败时模型清单无来源，一并提示
+    if (!executionAvailable) return {};
     try {
       const prov = await api.listProviders();
       setProviders(prov.providers);
@@ -102,7 +109,7 @@ export function useProviders(deps: ProvidersDeps) {
       push("加载供应商配置失败：" + (e as Error).message + "（模型切换暂不可用，页面数据不受影响）", "err");
       return {};
     }
-  }, [push]);
+  }, [push, executionAvailable]);
 
   /**
    * 加载某执行器的内建模型清单（结果按 执行器 id 缓存）。
@@ -115,7 +122,7 @@ export function useProviders(deps: ProvidersDeps) {
   const loadExecutorModels = useCallback(async (
     cli: string, refresh = false,
   ): Promise<ExecutorModels | null> => {
-    if (!cli) return null;
+    if (!cli || !executionAvailable) return null;
     if (!refresh) {
       const cached = executorModelsRef.current[cli];
       if (cached) return cached;

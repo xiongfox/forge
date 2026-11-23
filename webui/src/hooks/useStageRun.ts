@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type StageInfo, type ReviewScope, type SystemRunState, type RequirementLock } from "../lib/api";
 import { connectStageRun, type RunHandlers, type PendingItem } from "../lib/sse";
+import { usePlane } from "../lib/plane";
 
 /**
  * useStageRun：从 App 上帝组件中抽出的「阶段运行 + SSE 编排」hook（P1-4）。
@@ -67,6 +68,8 @@ export interface RunLockBlock {
 }
 
 export function useStageRun(deps: StageRunDeps) {
+  // 控制面实例没有执行器：UI 按钮已禁用，这里再兜一层，防止命令面板等程序化入口绕过。
+  const { executionAvailable } = usePlane();
   const {
     selectedId, currentCodebaseId, stages, provider, model,
     reviewScope, setReviewScope, openCodebaseSettings, setLedgerOpen,
@@ -143,7 +146,7 @@ export function useStageRun(deps: StageRunDeps) {
   useEffect(() => () => abortAllConnections(), [abortAllConnections]);
 
   const handleRun = async (stageId: string, fixMode?: "run" | "reflection_fix" | "section_fill" | null) => {
-    if (!selectedId) return;
+    if (!selectedId || !executionAvailable) return;
     // review 阶段：必须先在「编辑需求 · 关联代码库」绑定可用代码库（含本地路径），否则引导去绑定
     // （后端 run_stage 有同款校验 + review_config_required 事件兜底）
     if (stageId === "review") {
@@ -391,7 +394,7 @@ export function useStageRun(deps: StageRunDeps) {
    * 后端 `/fanout` 只负责把 N 个后台任务跑起来（与连接解耦），不吞事件流。
    */
   const handleRunAll = useCallback(async (stageId: string) => {
-    if (!selectedId) return;
+    if (!selectedId || !executionAvailable) return;
     const st = stages.find((s) => s.id === stageId);
     setRunningStage(stageId);
     setThoughtStage(stageId);
@@ -447,7 +450,7 @@ export function useStageRun(deps: StageRunDeps) {
       setRunningStage(null);
       push("并行运行失败：" + (e as Error).message, "err");
     }
-  }, [selectedId, stages, provider, model, currentCodebaseId, followStage, push]);
+  }, [selectedId, stages, provider, model, currentCodebaseId, followStage, push, executionAvailable]);
 
   /**
    * 停止该阶段所有系统正在运行的执行器子进程。
@@ -456,7 +459,7 @@ export function useStageRun(deps: StageRunDeps) {
    * 没有可独立终止的子进程，因此返回 0 时如实说明，不假装已停止。
    */
   const cancelRunAll = useCallback(async (stageId: string) => {
-    if (!selectedId) return;
+    if (!selectedId || !executionAvailable) return;
     try {
       const res = await api.cancelStageRunAll(stageId, selectedId);
       push(
@@ -476,7 +479,7 @@ export function useStageRun(deps: StageRunDeps) {
     } catch (e) {
       push("停止失败：" + (e as Error).message, "err");
     }
-  }, [selectedId, push, abortAllConnections]);
+  }, [selectedId, push, abortAllConnections, executionAvailable]);
 
   // 并行运行的聚合状态轮询：还有任一系统在跑就每 2.5s 拉一次；全部结束后停表并
   // 刷新一次阶段总览（非聚焦系统的产出状态由 refreshStages 带回来）。

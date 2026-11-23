@@ -801,12 +801,15 @@ export interface ProviderInfo {
 /** 内置角色（角色人格管理 + 自定义阶段关联下拉用）。人格由管理员维护。 */
 export interface RoleInfo {
   name: string;             // 角色 id（不可改：提示词文件名 / 覆盖键 / 依赖图键）
-  label?: string;           // 中文名（agents.yaml label；缺失时后端回落为 name）
+  label?: string;           // 中文名（label 字段；缺失时后端回落为 name）
   has_persona: boolean;     // 是否有非空人格
   system_prompt: string;    // 人格全文（仅管理员界面展示/编辑）
   allowed_tools?: string[]; // 工具白名单（dev_engineer 等 shell 角色）
-  used_by_stages: string[]; // 关联的内置阶段 id
-  builtin: boolean;
+  used_by_stages: string[]; // 关联的阶段（内置阶段 / 模板覆盖 / 自定义阶段）
+  builtin: boolean;         // 是否来自首启种子（agents.yaml）
+  version: number;          // 人格版本号（单调递增，进 config_version 指纹）
+  updated_at?: string | null;
+  updated_by?: string | null;
 }
 
 /**
@@ -1300,6 +1303,9 @@ export interface StageRunStatusAll {
 }
 
 export const api = {
+  /** 部署角色探针：/health 在鉴权白名单里，登录前也能读（见 lib/plane.tsx）。 */
+  getHealth: () => jget("/health").then((d) => d as { status: string; role?: string }),
+
   listRequirements: () => jget("/api/requirements").then((d) => d.requirements as Requirement[]),
   // P2-1：列表不含正文，按需按 id 取回（含 content）回填，供编辑器 / 全屏使用。
   getRequirement: (id: string) =>
@@ -1904,11 +1910,14 @@ export const api = {
   getRoles: (): Promise<{ roles: RoleInfo[] }> =>
     jget("/api/roles").then((d) => d as { roles: RoleInfo[] }),
 
-  /** 管理员改角色人格：写回 agents.yaml + 热重载，无需重启后端 */
+  /** 管理员改角色人格：写服务端角色库 + 递增版本 + 热生效，无需重启后端 */
   updateRolePrompt: (name: string, systemPrompt: string) =>
     jreq("PUT", `/api/admin/roles/${encodeURIComponent(name)}/prompt`, {
       system_prompt: systemPrompt,
-    }).then((d) => d as { ok: boolean; name: string; changed: boolean; roles_loaded: number }),
+    }).then((d) => d as {
+      ok: boolean; name: string; changed: boolean;
+      version: number; roles_loaded: number;
+    }),
 
   // ---- 管理员阶段模板（仅内置阶段内容字段；仅新需求模板；须管理员）----
   getStageTemplates: (): Promise<StageTemplateList> =>

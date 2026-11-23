@@ -50,6 +50,8 @@ from .stage_config import (
 from .ledger import ledger_auto_ingest_allowed
 from . import auth as auth_mod
 from .plane import PLANE_CONTROL, blocked_payload, execution_block_reason, resolve_role
+from . import provider_service
+from .proxy_runtime_service import sync_runtime_config
 
 # 部署角色：standalone（默认，控制面 + 执行面同进程）/ control（不碰本机文件）。
 # 模块级解析一次，让非法取值在启动期就炸，而不是等到第一次执行才 500。
@@ -132,6 +134,23 @@ async def lifespan(app: FastAPI):
             logger.info(f"角色注册表就绪：{loaded} 个角色")
         except Exception as e:
             logger.warning(f"角色注册表装载失败（沿用种子文件，不影响启动）: {e}")
+        # 供应商注册表：表为空时用 providers.yaml 播种 → 整体替换 LLMClient 内存注册表
+        # → 投影一次代理运行时配置（供 run_litellm 独立进程直接加载，不从 yaml 重新生成）。
+        # LLMClient 构造时已同步读种子文件起步，故这里失败也能正常启动（只是事实源未切换）。
+        try:
+            seeded = await provider_service.seed_if_empty(db)
+            registry = await provider_service.load_registry(db)
+            if registry:
+                orchestrator.llm.apply_providers(
+                    registry, await provider_service.default_provider(db))
+                view = await provider_service.config_view(db)
+                sync = await sync_runtime_config(providers_view=view)
+                logger.info(f"供应商注册表就绪：播种 {seeded} 家 / 生效 {len(registry)} 家，"
+                            f"代理投影 {sync['routes']} 条路由")
+            else:
+                logger.warning("供应商注册表为空（沿用种子文件，LLM 调用可能因无供应商失败）")
+        except Exception as e:
+            logger.warning(f"供应商注册表装载/投影失败（沿用种子文件，不影响启动）: {e}")
         # 幂等迁移：早期经「人工编辑草稿」首次落库的阶段状态缺 requirement_id / stage_id，
         # 按需求列举时查不到（stale 传导 / 系统进度会漏算），启动时按 record id 回填。
         # 需求级自定义阶段：先全量预热实例缓存，既让同步的 get_stage(自定义id)

@@ -42,11 +42,17 @@ RUNTIME_CONFIG_PATH = _PROJECT_ROOT / ".tmp" / "litellm_config.generated.yaml"
 PROBE_TIMEOUT_SECONDS = 8.0
 
 
-def _sync_runtime_config_sync(providers_path: Optional[Path] = None) -> Dict[str, Any]:
-    """同步版：重新投影生成配置。供 async 包装与测试直接调用。"""
+def _sync_runtime_config_sync(providers_path: Optional[Path] = None,
+                              providers_view: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """同步版：重新投影生成配置。供 async 包装与测试直接调用。
+
+    `providers_view` 是服务层 `provider_service.config_view()` 的无密钥视图，为正常
+    投影源；不传时读种子 yaml，仅为启动兜底（独立进程 / 尚未落库时）。
+    """
     res = write_runtime_config(
         RUNTIME_CONFIG_PATH,
         providers_path=providers_path,
+        providers_view=providers_view,
         allow_client_side=False,  # 与 run_litellm.py 启动参数一致（F2 关闭请求级动态路由）
     )
     return {
@@ -56,13 +62,15 @@ def _sync_runtime_config_sync(providers_path: Optional[Path] = None) -> Dict[str
     }
 
 
-async def sync_runtime_config(providers_path: Optional[Path] = None) -> Dict[str, Any]:
-    """写 providers.yaml 后调用：重新生成代理加载的运行时配置。
+async def sync_runtime_config(providers_path: Optional[Path] = None,
+                              providers_view: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """改库后调用：重新生成代理加载的运行时配置。
 
     代理以 --reload 监听该文件，写入后会自动加载新路由；此函数只保证文件
     已是最新投影，不主动重启代理（重启由代理自身 watchdog 完成）。
+    同步的写文件走 `asyncio.to_thread`，不阻塞事件循环（硬约束：异步链路禁直调同步 IO）。
     """
-    return await asyncio.to_thread(_sync_runtime_config_sync, providers_path)
+    return await asyncio.to_thread(_sync_runtime_config_sync, providers_path, providers_view)
 
 
 def _classify_probe(status: Optional[int], text: str, err: Optional[str]) -> Dict[str, str]:

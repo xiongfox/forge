@@ -156,7 +156,17 @@ class ForgeDBCore:
             await db.query(
                 "DEFINE INDEX IF NOT EXISTS idx_lock_req ON requirement_locks "
                 "FIELDS requirement_id;")
-            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks 表就绪")
+            # M4 配置服务端化：角色注册表从 config/agents.yaml 搬进库（那里降级为
+            # 「首启种子 + 导出产物」）。理由见 store/db_roles.py 模块头。
+            await db.query("DEFINE TABLE IF NOT EXISTS roles SCHEMALESS;")
+            # 配置快照按 version 去重（同版本只认第一次写入），供重放与审计
+            await db.query("DEFINE TABLE IF NOT EXISTS config_snapshots SCHEMALESS;")
+            # 第九轮：供应商注册表从 config/providers.yaml 搬进库（那里降级为
+            # 「首启种子 + 导出产物」）。provider_settings 存 default_provider 这类
+            # 不属于任何单个供应商的全局开关。理由见 store/db_providers.py 模块头。
+            await db.query("DEFINE TABLE IF NOT EXISTS providers SCHEMALESS;")
+            await db.query("DEFINE TABLE IF NOT EXISTS provider_settings SCHEMALESS;")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks / roles / config_snapshots / providers / provider_settings 表就绪")
             self._schema_ready = True
         except Exception as e:
             logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")

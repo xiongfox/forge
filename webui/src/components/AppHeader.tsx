@@ -5,6 +5,7 @@ import {
 import { Button } from "./ui";
 import { avatarColor } from "../lib/avatar";
 import type { User } from "../lib/api";
+import { usePlane } from "../lib/plane";
 
 // 顶栏：品牌标识 + 搜索 / LLM 配置 / 主题 / 用户菜单。
 //
@@ -75,6 +76,8 @@ export function AppHeader({
   // 选中需求时传入：点击左上角 F 回到工作台概览（首页看板）
   onBackToOverview?: () => void;
 }) {
+  // 控制面实例不提供本机 LLM 配置（providers.yaml 与密钥都在执行节点）。
+  const { executionAvailable } = usePlane();
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   return (
@@ -151,17 +154,20 @@ export function AppHeader({
             <span className="hidden md:inline">角色管理</span>
           </Button>
         )}
-        {/* LLM 配置直达：ico-only ghost 按钮，不依赖供应商数据，也不占用任何下拉层级 */}
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={onOpenProviderConfig}
-          aria-label="LLM 配置"
-          title="LLM 配置 · 服务地址与密钥 / 供应商清单"
-          className="px-2"
-        >
-          <Settings2 className="h-4 w-4" />
-        </Button>
+        {/* LLM 配置直达：ico-only ghost 按钮，不依赖供应商数据，也不占用任何下拉层级。
+            控制面实例里本机 providers.yaml / 密钥不在这一侧，入口直接不渲染。 */}
+        {executionAvailable && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={onOpenProviderConfig}
+            aria-label="LLM 配置"
+            title="LLM 配置 · 服务地址与密钥 / 供应商清单"
+            className="px-2"
+          >
+            <Settings2 className="h-4 w-4" />
+          </Button>
+        )}
         <Button size="sm" variant="ghost" onClick={onToggleDark} title="主题">
           {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </Button>

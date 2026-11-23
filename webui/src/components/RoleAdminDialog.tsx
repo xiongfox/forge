@@ -2,7 +2,8 @@
  * 角色人格管理（仅管理员入口，由父组件按 authUser.role 控制是否渲染/可达）。
  *
  * 内置角色的人格是**质量地板**：输出模板、防幻觉纪律、子阶段分工都在里面。
- * 本对话框让管理员在 UI 里维护它，写回 agents.yaml + 后端热重载，无需 ssh/重启。
+ * 本对话框让管理员在 UI 里维护它：写服务端角色库（`roles` 表）+ 递增版本 + 后端热重载，
+ * 无需 ssh/重启。agents.yaml 已降级为「首启种子 + 导出产物」，改它不会生效。
  *
  * 铁律：只能改人格文本，不能改角色 id——id 是提示词文件名 / 覆盖键 / 依赖图键。
  * 复用既有 UI 空态/提示骨架与 Button/Modal/Callout，不自造视觉语言。
@@ -64,7 +65,7 @@ export function RoleAdminDialog({ open, onClose }: { open: boolean; onClose: () 
     setErr("");
     try {
       await api.updateRolePrompt(selected, draft);
-      await load(selected);   // 重新拉取：以磁盘 + 内存一致后的值为准
+      await load(selected);   // 重新拉取：以库 + 内存一致后的值为准（版本号也随之更新）
       setSaved(true);
     } catch (e) {
       setErr((e as Error).message);
@@ -90,7 +91,7 @@ export function RoleAdminDialog({ open, onClose }: { open: boolean; onClose: () 
       open={open}
       onClose={onClose}
       title="角色人格管理"
-      description="内置角色的人格（system_prompt）决定各阶段的产出格式、质量底线与子阶段分工；保存后立即生效，无需重启。角色 id 不可改，只能编辑人格文本。"
+      description="内置角色的人格（system_prompt）决定各阶段的产出格式、质量底线与子阶段分工；保存后写入服务端角色库并立即生效，无需重启。角色 id 不可改，只能编辑人格文本。"
       width="max-w-5xl"
       footer={footer}
     >
@@ -106,7 +107,7 @@ export function RoleAdminDialog({ open, onClose }: { open: boolean; onClose: () 
           </div>
         ) : roles.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-card px-5 py-10 text-center text-[12px] text-muted-foreground">
-            暂无内置角色，请检查角色注册表配置。
+            角色注册表为空。首次启动会从 agents.yaml 播种；若仍为空，请检查该文件是否存在且格式正确。
           </div>
         ) : (
           <div className="grid gap-3 md:grid-cols-[220px_minmax(0,1fr)]">
@@ -153,9 +154,14 @@ export function RoleAdminDialog({ open, onClose }: { open: boolean; onClose: () 
                     <Badge tone={current.has_persona ? "ok" : "warn"}>
                       {current.has_persona ? "已配置人格" : "无 system_prompt"}
                     </Badge>
+                    {/* 版本号随每次人格变更递增，并进 config_version 指纹：据此能回答
+                        「这次产出用的是哪版人格」，所以要在编辑页直接可见 */}
+                    <span className="font-mono text-[11px] text-fg-3" title="人格版本号（每次修改递增）">
+                      v{current.version}
+                    </span>
                     {current.used_by_stages.length > 0 && (
                       <span className="text-[11px] text-fg-3">
-                        内置阶段引用：{current.used_by_stages.join("、")}
+                        引用：{current.used_by_stages.join("、")}
                       </span>
                     )}
                   </div>
