@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 
 from datetime import datetime
@@ -51,6 +53,64 @@ SELF_GATE_KEYS = {
 }
 # 兼容旧名（多个模块 import 了这个私有常量）
 _SELF_GATE_KEYS = SELF_GATE_KEYS
+
+
+def gate_input_fingerprint(states: Dict[tuple, Dict[str, Any]],
+                           config_version: str = None) -> str:
+    """门禁输入指纹（sha256 前 32 位）——判断「节点上报结论时的输入」是否仍是当前输入。
+
+    为什么需要：节点跑完上报的门禁结论是「那一刻」的判定。用户点确认前，产出可能被
+    人工编辑、反思被重做、台账条目被确认——这些都会让旧结论失效。confirm 双轨消费
+    结论时必须校验指纹，过期就回落服务端现算（不能拿旧结论放行）。
+
+    覆盖门禁依赖的全部输入（见 evaluate_confirm_gate）：
+    - 每条 state 的产出（draft/confirmed）、status、reflection、reflection_stale、
+      changed_files、pending 相关字段；
+    - config_version（阶段定义 / 提示词 / 角色 / 供应商元数据任一变化都会变）。
+    用 sort_keys 的 canonical JSON，保证节点与服务端对同一份数据算出同一指纹。
+
+    states 形如 `{(stage_id, codebase_id): state}`，与 StageStateStore.list_states 同形。
+    """
+    h = hashlib.sha256()
+    # 排序保证稳定；key 转字符串避免 (str,None) 与 (str,"") 的 json 序列化差异
+    keys = sorted(states.keys(), key=lambda k: (str(k[0]), str(k[1]) if len(k) > 1 else ""))
+    for key in keys:
+        state = states.get(key) or {}
+        sid, cb = (key[0], key[1]) if isinstance(key, tuple) and len(key) > 1 else (key, "")
+        # 只取门禁相关字段，避免无关元数据（时间戳/署名）导致指纹抖动
+        slice_ = {
+            "stage": str(sid), "codebase": str(cb or ""),
+            "status": state.get("status"),
+            "draft": state.get("draft_content"),
+            "confirmed": state.get("confirmed_content"),
+            "reflection": state.get("reflection"),
+            "stale": bool(state.get(REFLECTION_STALE_KEY)),
+            "changed_files": state.get("changed_files"),
+        }
+        h.update(json.dumps(slice_, sort_keys=True, ensure_ascii=False,
+                            default=str).encode("utf-8"))
+        h.update(b"\x1e")  # 记录分隔符，避免相邻记录拼接歧义
+    h.update(("cfg=" + str(config_version or "")).encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def gate_result_fresh(result: Optional[dict],
+                      states: Dict[tuple, Dict[str, Any]]) -> bool:
+    """节点上报的门禁结论是否仍对当前状态有效（唯一判据，confirm 与 UI 端点共用）。
+
+    有效条件三条：scope=confirm（排除运行前上游门禁）、带 input_fingerprint、
+    指纹与当前服务端状态一致。任何异常按「不新鲜」处理（fail-closed：宁可回落服务端现算，
+    也不拿可能过期的结论放行）。config_version 取结论里记录的那份，保证与节点同口径。
+    """
+    if not result or result.get("scope") != "confirm":
+        return False
+    fp = result.get("input_fingerprint")
+    if not fp:
+        return False
+    try:
+        return gate_input_fingerprint(states, result.get("config_version")) == fp
+    except Exception:
+        return False
 
 
 class UpstreamPendingError(ValueError):
@@ -327,7 +387,8 @@ class GateService:
                                     codebase_id: str = None, *,
                                     by: str = None, exempt_reason: str = None,
                                     accept_regression: bool = False,
-                                    accept_regression_reason: str = None) -> Dict[str, Any]:
+                                    accept_regression_reason: str = None,
+                                    pending_override: Optional[dict] = None) -> Dict[str, Any]:
         """计算确认门判据（纯判据 + 豁免，不含任何写操作）。
 
         这是 confirm_stage 的判据内核，也是执行节点上报门禁结论的唯一入口：
@@ -335,6 +396,10 @@ class GateService:
         抛出 UpstreamPendingError / ValueError 的语义与 confirm_stage 历史行为完全一致
         （顺序不变、短路不变），保证 15 个门禁测试零漂移。
         返回 {"stage", "state", "pending", "exemptions", "regression_ack"}。
+
+        `pending_override`：双轨判据——confirm 端点拿到节点上报的有效门禁结论时，
+        传入其 pending 还原，跳过服务端判据计算（只读结论）；为 None 时走原判据。
+        豁免处理与写操作仍在服务端，不受此参数影响。
         """
         # 有效管道预热：把该需求的自定义阶段注册进实例缓存，使后续同步的
         # get_stage(stage_id) / 章节契约 / 反思策略都能读到自定义定义；
@@ -346,99 +411,104 @@ class GateService:
         # 用有效定义：章节契约 / 反思策略等沿用原有字段，上游依赖取「按编排顺序」推导结果
         stage = eff["stages"][stage_id]
         # 确认门：上游 + 本阶段自身的待确认事项未全部确认 → 拦截（结构化清单由调用方转为 409）
-        pending = await self.get_upstream_pending(requirement_id, stage_id, codebase_id,
-                                                  pipeline=eff)
-        own_pending = (await self._get_own_pending(requirement_id, stage_id, codebase_id)
-                       if callable(self._get_own_pending) else [])
-        if own_pending:
-            pending[stage_id] = {"name": stage.get("label") or stage.get("name", stage_id), "items": own_pending}
-        # research 产出格式门禁（把验收标准变成可执行检查）：绑定多代码库时，research 必须
-        # 交付「跨代码库数据交互」专章 + `接口/事件 | 对端系统 | 契约要点` 表格。否则台账拿不到
-        # 素材、下游 Plan/Design 无契约可对齐，而阶段却照样能确认——验收条款等于纸面文字。
-        # 只在多库 + 台账启用 + 开关开启时生效，单库需求零感知。
-        if stage_id == self._config.ledger_source_stage() and callable(self._check_research_format):
-            fmt = await self._check_research_format(requirement_id, codebase_id)
-            if not fmt.get("ok"):
-                pending[LEDGER_RESEARCH_FORMAT_KEY] = {
-                    "name": "研究产出的跨代码库交互清单",
-                    "items": [{"text": s} for s in (fmt.get("issues") or [])],
-                    "issues": fmt.get("issues") or [],
+        # 双轨判据：有节点上报的有效结论时用其 pending，跳过服务端判据计算；
+        # 无结论/指纹失配时 pending_override=None，走原判据（单机不回归）。
+        if pending_override is None:
+            pending = await self.get_upstream_pending(requirement_id, stage_id, codebase_id,
+                                                      pipeline=eff)
+            own_pending = (await self._get_own_pending(requirement_id, stage_id, codebase_id)
+                           if callable(self._get_own_pending) else [])
+            if own_pending:
+                pending[stage_id] = {"name": stage.get("label") or stage.get("name", stage_id), "items": own_pending}
+            # research 产出格式门禁（把验收标准变成可执行检查）：绑定多代码库时，research 必须
+            # 交付「跨代码库数据交互」专章 + `接口/事件 | 对端系统 | 契约要点` 表格。否则台账拿不到
+            # 素材、下游 Plan/Design 无契约可对齐，而阶段却照样能确认——验收条款等于纸面文字。
+            # 只在多库 + 台账启用 + 开关开启时生效，单库需求零感知。
+            if stage_id == self._config.ledger_source_stage() and callable(self._check_research_format):
+                fmt = await self._check_research_format(requirement_id, codebase_id)
+                if not fmt.get("ok"):
+                    pending[LEDGER_RESEARCH_FORMAT_KEY] = {
+                        "name": "研究产出的跨代码库交互清单",
+                        "items": [{"text": s} for s in (fmt.get("issues") or [])],
+                        "issues": fmt.get("issues") or [],
+                    }
+            # 跨系统交互契约台账门禁：消费阶段在本系统尚有未闭环契约条目时，不允许确认——
+            # 确认即把基于未拍板契约的产出固化进下游。与运行门禁（run_stage）同款开关。
+            if callable(self._check_ledger_gate):
+                ledger_gate = await self._check_ledger_gate(requirement_id, stage_id, codebase_id)
+            else:
+                ledger_gate = {"ok": True}
+            if not ledger_gate["ok"]:
+                # 时序闸门优先报：台账还没定稿（有人没调研完）时，「逐条确认」是伪动作——
+                # 此刻条目只有单侧依据，用户无从判断真假。两条阻塞分开登记，主因由
+                # api/confirm.py 的优先级挑选（provisional 在前）。
+                if ledger_gate.get("provisional"):
+                    pend = ledger_gate.get("pending_systems") or []
+                    pending[LEDGER_PROVISIONAL_KEY] = {
+                        "name": "跨系统交互契约（待定稿）",
+                        "items": [{"text": f"系统「{s.get('name') or s.get('id')}」尚未完成"
+                                           f"{ledger_gate.get('source_stage') or 'research'}调研："
+                                           f"契约只有单侧依据，仍需该系统的代码事实核对"}
+                                  for s in pend],
+                        "systems": pend,
+                        "reason": ledger_gate.get("reason") or "",
+                    }
+                if ledger_gate.get("items") or ledger_gate.get("cleared"):
+                    pending[LEDGER_STAGE_ID] = {
+                        "name": "跨系统交互契约", "items": ledger_gate["items"],
+                        # 结构化条目清单：服务端据此返回 {blocked_by:"interaction_ledger", entries:[...]}
+                        "entries": ledger_gate.get("entries") or [],
+                        # 台账已被清空且未重建：条目为空但门禁仍要拦，前端按 reason 提示「先重建」
+                        "cleared": ledger_gate.get("cleared") or False,
+                        "reason": ledger_gate.get("reason") or "",
+                    }
+            # Build 后契约回归核验：会改码的阶段确认前，把台账「确认时快照」与当前代码事实
+            # 重算一遍。台账门禁管的是「条目还没闭环」，这里管的是「已闭环的承诺被实现弄丢了」——
+            # 后者只有改码之后才可能发生，所以必须挂在改码阶段的确认口上，而不是台账面板里。
+            # 只拦「承诺失效」（确认时核到、现在核不到）；分支不一致 / 库不可查只作提示，
+            # 不能拿另一条分支的事实给契约定罪。
+            if self.stage_writes_code(stage):
+                reg = await self.check_contract_regression(requirement_id, codebase_id)
+                if reg.get("checked") and not reg.get("ok"):
+                    pending[CONTRACT_REGRESSION_KEY] = {
+                        "name": "构建后契约回归核验",
+                        "items": [{"text": f"{i.get('id') or ''} {i.get('iface') or ''}：{i.get('note')}"}
+                                  for i in (reg.get("blocking") or [])],
+                        "entries": reg.get("blocking") or [],
+                        "warnings": reg.get("warnings") or [],
+                        "reason": reg.get("reason") or "",
+                        "summary": reg.get("summary") or "",
+                    }
+            # 章节契约（section contract，确定性结构校验）：本阶段在 sdlc.yaml 声明了
+            # required_sections 时，确认前校验必备章节是否齐备（标题命中 / 表格形态 /
+            # 关键判定词）。缺章即拦截，给出「缺哪章、怎么补」的精确 guidance——与
+            # research_interaction_format 门禁并列、互不替代（后者查得更深：方向/证据）。
+            if stage.get("required_sections"):
+                sec_state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
+                sec_content = sec_state.get("draft_content") or sec_state.get("confirmed_content") or ""
+                sec_results = validate_required_sections(stage, sec_content)
+                failed = [r for r in sec_results if not r["ok"]]
+                if failed:
+                    pending[RESEARCH_SECTIONS_KEY] = {
+                        "name": "章节契约（必备章节）",
+                        "items": [{"text": r["guidance"]} for r in failed],
+                        # kind：missing=纯缺章（可自动补写）/ malformed=有标题但形态不符（转人工）
+                        "entries": [{"section_id": r["id"], "guidance": r["guidance"], "kind": r.get("kind")}
+                                    for r in failed],
+                    }
+            # 反思闭环确认门：反思过期 / 反思质量未达标（unmet>0）时拦截确认，带豁免逃生口。
+            # 与 interaction/section 门禁并列、互不替代；豁免只解「反思域」这一条。
+            refl_gate = await self.check_reflection_gate(requirement_id, stage_id, codebase_id)
+            if not refl_gate["ok"]:
+                pending[REFLECTION_GATE_KEY] = {
+                    "name": "验收反思",
+                    "blocked_by": refl_gate["blocked_by"],
+                    "stale": refl_gate.get("stale", False),
+                    "items": refl_gate.get("items") or [],
+                    "suggestions": refl_gate.get("suggestions") or [],
                 }
-        # 跨系统交互契约台账门禁：消费阶段在本系统尚有未闭环契约条目时，不允许确认——
-        # 确认即把基于未拍板契约的产出固化进下游。与运行门禁（run_stage）同款开关。
-        if callable(self._check_ledger_gate):
-            ledger_gate = await self._check_ledger_gate(requirement_id, stage_id, codebase_id)
         else:
-            ledger_gate = {"ok": True}
-        if not ledger_gate["ok"]:
-            # 时序闸门优先报：台账还没定稿（有人没调研完）时，「逐条确认」是伪动作——
-            # 此刻条目只有单侧依据，用户无从判断真假。两条阻塞分开登记，主因由
-            # api/confirm.py 的优先级挑选（provisional 在前）。
-            if ledger_gate.get("provisional"):
-                pend = ledger_gate.get("pending_systems") or []
-                pending[LEDGER_PROVISIONAL_KEY] = {
-                    "name": "跨系统交互契约（待定稿）",
-                    "items": [{"text": f"系统「{s.get('name') or s.get('id')}」尚未完成"
-                                       f"{ledger_gate.get('source_stage') or 'research'}调研："
-                                       f"契约只有单侧依据，仍需该系统的代码事实核对"}
-                              for s in pend],
-                    "systems": pend,
-                    "reason": ledger_gate.get("reason") or "",
-                }
-            if ledger_gate.get("items") or ledger_gate.get("cleared"):
-                pending[LEDGER_STAGE_ID] = {
-                    "name": "跨系统交互契约", "items": ledger_gate["items"],
-                    # 结构化条目清单：服务端据此返回 {blocked_by:"interaction_ledger", entries:[...]}
-                    "entries": ledger_gate.get("entries") or [],
-                    # 台账已被清空且未重建：条目为空但门禁仍要拦，前端按 reason 提示「先重建」
-                    "cleared": ledger_gate.get("cleared") or False,
-                    "reason": ledger_gate.get("reason") or "",
-                }
-        # Build 后契约回归核验：会改码的阶段确认前，把台账「确认时快照」与当前代码事实
-        # 重算一遍。台账门禁管的是「条目还没闭环」，这里管的是「已闭环的承诺被实现弄丢了」——
-        # 后者只有改码之后才可能发生，所以必须挂在改码阶段的确认口上，而不是台账面板里。
-        # 只拦「承诺失效」（确认时核到、现在核不到）；分支不一致 / 库不可查只作提示，
-        # 不能拿另一条分支的事实给契约定罪。
-        if self.stage_writes_code(stage):
-            reg = await self.check_contract_regression(requirement_id, codebase_id)
-            if reg.get("checked") and not reg.get("ok"):
-                pending[CONTRACT_REGRESSION_KEY] = {
-                    "name": "构建后契约回归核验",
-                    "items": [{"text": f"{i.get('id') or ''} {i.get('iface') or ''}：{i.get('note')}"}
-                              for i in (reg.get("blocking") or [])],
-                    "entries": reg.get("blocking") or [],
-                    "warnings": reg.get("warnings") or [],
-                    "reason": reg.get("reason") or "",
-                    "summary": reg.get("summary") or "",
-                }
-        # 章节契约（section contract，确定性结构校验）：本阶段在 sdlc.yaml 声明了
-        # required_sections 时，确认前校验必备章节是否齐备（标题命中 / 表格形态 /
-        # 关键判定词）。缺章即拦截，给出「缺哪章、怎么补」的精确 guidance——与
-        # research_interaction_format 门禁并列、互不替代（后者查得更深：方向/证据）。
-        if stage.get("required_sections"):
-            sec_state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
-            sec_content = sec_state.get("draft_content") or sec_state.get("confirmed_content") or ""
-            sec_results = validate_required_sections(stage, sec_content)
-            failed = [r for r in sec_results if not r["ok"]]
-            if failed:
-                pending[RESEARCH_SECTIONS_KEY] = {
-                    "name": "章节契约（必备章节）",
-                    "items": [{"text": r["guidance"]} for r in failed],
-                    # kind：missing=纯缺章（可自动补写）/ malformed=有标题但形态不符（转人工）
-                    "entries": [{"section_id": r["id"], "guidance": r["guidance"], "kind": r.get("kind")}
-                                for r in failed],
-                }
-        # 反思闭环确认门：反思过期 / 反思质量未达标（unmet>0）时拦截确认，带豁免逃生口。
-        # 与 interaction/section 门禁并列、互不替代；豁免只解「反思域」这一条。
-        refl_gate = await self.check_reflection_gate(requirement_id, stage_id, codebase_id)
-        if not refl_gate["ok"]:
-            pending[REFLECTION_GATE_KEY] = {
-                "name": "验收反思",
-                "blocked_by": refl_gate["blocked_by"],
-                "stale": refl_gate.get("stale", False),
-                "items": refl_gate.get("items") or [],
-                "suggestions": refl_gate.get("suggestions") or [],
-            }
+            pending = dict(pending_override)
         # 豁免逃生口：携带非空 exempt_reason 且仅「反思域」阻塞时，放行并留痕带责确认；
         # 若仍有其它阻塞（上游待确认 / 台账 / 章节），豁免不生效，照常 409。
         used_exempt = False
@@ -530,7 +600,8 @@ class GateService:
                             codebase_id: str = None,
                             exempt_reason: str = None,
                             accept_regression: bool = False,
-                            accept_regression_reason: str = None) -> Dict[str, Any]:
+                            accept_regression_reason: str = None,
+                            pending_override: Optional[dict] = None) -> Dict[str, Any]:
         """人工确认某阶段：draft 固化为 confirmed，解锁下游。
 
         确认门（前置）：
@@ -546,7 +617,8 @@ class GateService:
         gate = await self.evaluate_confirm_gate(
             requirement_id, stage_id, codebase_id, by=by,
             exempt_reason=exempt_reason, accept_regression=accept_regression,
-            accept_regression_reason=accept_regression_reason)
+            accept_regression_reason=accept_regression_reason,
+            pending_override=pending_override)
         stage = gate["stage"]
         state = gate["state"]
         exemptions = gate["exemptions"]

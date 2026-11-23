@@ -78,22 +78,25 @@ class StageGateMixin:
                                     codebase_id: str = None, *,
                                     by: str = None, exempt_reason: str = None,
                                     accept_regression: bool = False,
-                                    accept_regression_reason: str = None) -> Dict[str, Any]:
+                                    accept_regression_reason: str = None,
+                                    pending_override: Optional[dict] = None) -> Dict[str, Any]:
         """完整确认门判据（纯计算，不含写操作）——执行节点据此上报门禁结论。"""
         return await self._gate_service().evaluate_confirm_gate(
             requirement_id, stage_id, codebase_id, by=by,
             exempt_reason=exempt_reason, accept_regression=accept_regression,
-            accept_regression_reason=accept_regression_reason)
+            accept_regression_reason=accept_regression_reason,
+            pending_override=pending_override)
 
     async def confirm_stage(self, requirement_id: str, stage_id: str, by: str = None,
                             allow_without_run: bool = False,
                             codebase_id: str = None,
                             exempt_reason: str = None,
                             accept_regression: bool = False,
-                            accept_regression_reason: str = None) -> Dict[str, Any]:
+                            accept_regression_reason: str = None,
+                            pending_override: Optional[dict] = None) -> Dict[str, Any]:
         return await self._gate_service().confirm_stage(
             requirement_id, stage_id, by, allow_without_run, codebase_id,
-            exempt_reason, accept_regression, accept_regression_reason)
+            exempt_reason, accept_regression, accept_regression_reason, pending_override)
 
     async def _ingest_ledger_if_source(self, requirement_id: str, stage_id: str,
                                        codebase_id: str = None) -> None:

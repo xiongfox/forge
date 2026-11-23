@@ -32,6 +32,7 @@ from ..agent_result import (_TERMINAL_TASK_STATUS, ResultConflict, ResultScopeEr
 from ..agent_snapshot import (build_snapshot, config_snapshot_record,
                              execution_id_for)
 from ..doc_meta import doc_meta_from_revision, render_export
+from ..gate_service import gate_result_fresh
 from ..stage_run_manager import lock_message
 from ..store.common import norm_mid
 from ..store.db_agent import TASK_TYPES
@@ -526,6 +527,12 @@ async def api_gate_results(request: Request, requirement_id: str = Query(...)):
     """
     await _require_requirement_access(request, requirement_id)
     rows = await db.list_gate_results(requirement_id)
+    # 三态的第三态需要「结论是否仍有效」：节点跑完后产出/台账可能已被改动，
+    # 旧结论此时不能渲染成绿灯。用与 confirm 双轨消费完全同源的指纹判据算 fresh，
+    # 前端只在 fresh && passed 时才显示「可确认」，避免「绿灯但点下去被 409 拦」。
+    states = await state.list_states(requirement_id)
+    for row in rows.values():
+        row["fresh"] = gate_result_fresh(row, states)
     return {"requirement_id": norm_mid(requirement_id), "results": rows}
 
 

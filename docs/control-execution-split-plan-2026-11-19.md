@@ -1348,3 +1348,56 @@ created_at / updated_at / updated_by`。写入用 `UPSERT $rid CONTENT $data` �
 「有结论且指纹有效」时显示绿灯。这样 B1 在集群形态生效，单机不回归。
 
 是否按此推进 P4 / P3，请用户决策。
+
+---
+
+## 23. 实施记录（2026-11-23 第十二轮：B1 完全体 P4 + P3 落地）
+
+用户选择「双轨过渡 + 输入指纹」（§22.3 选项 A）。P4 / P3 本轮全部落地并通过全量回归。
+
+### 23.1 指纹与单一判据源
+
+`gate_service.py` 新增两个纯函数，节点 / confirm / UI 三处共用同一套判据，杜绝口径漂移：
+- `gate_input_fingerprint(states, config_version)`：对门禁依赖的全部 state 切片（产出 / status /
+  reflection / stale / changed_files）+ config_version 做 canonical JSON 的 sha256（前 32 位）。
+  sort_keys + 记录分隔符保证节点与服务端对同一份状态算出同一指纹。
+- `gate_result_fresh(result, states)`：**结论是否仍有效**的唯一判据——scope=confirm、带指纹、
+  指纹与当前状态一致；任一不满足或异常 → False（fail-closed，宁可回落服务端现算也不拿旧结论放行）。
+
+`confirm.py` 的 `_validated_gate_pending()` 改用 `gate_result_fresh()`（消除重复校验）；
+`agent.py` 的 `GET /api/agent/gate-results` 给每条结论附 `fresh` 字段，供前端三态使用。
+
+### 23.2 P4：confirm 双轨消费结论（服务端判据仍在，作为回落）
+
+- `gate_service.evaluate_confirm_gate()` 增加 `pending_override` 参数：提供则跳过服务端判据计算，
+  直接进入豁免 + build 门禁 + 写操作；不提供则走原判据。`confirm_stage()` 同步透传。
+- `db_agent.save_gate_result()` 增 `input_fingerprint` 字段（可选、向后兼容），
+  `agent_result.py` 透传；新增 `get_gate_result(requirement_id, stage, codebase_id)` 精确读取。
+- `api/confirm.py` 端点：确认前先调 `_validated_gate_pending()`——
+  **有效结论** → 用其 pending 作 override（跳过服务端判据，B1 生效）；
+  **无结论 / scope 不符 / 指纹失配 / 无指纹 / 读取异常** → override=None，回落服务端现算（单机不回归）。
+- 豁免（exempt_reason / accept_regression）、git 合入、state.confirm、stale 传导仍留服务端——
+  这些依赖用户输入或本机/DB 写权限，不是「结论」能替代的。
+- 15 个门禁测试 + 8 例双轨测试（`tests/test_confirm_gate_dualtrack.py`）守护：
+  有效消费 / 四类回落 / 指纹敏感性（产出 / reflection 变化即失配）/ override 跳过判据 / fresh 判据同源。
+
+### 23.3 P3：前端三态（可见性，不改确认行为）
+
+- `api.ts` 的 `GateResult` 加 `fresh`，新增 `getGateResults(requirementId)`。
+- `App.tsx` 并行拉 gate-results（失败独立回落为空，不影响主链路），按 `${stage}|${codebase_id}` 索引传给 StageCard。
+- `StageCard.tsx` 在确认按钮旁渲染门禁徽章，三态：
+  无结论 / scope≠confirm → **不显示**（不编绿灯）；
+  fresh && passed → 「节点门禁·通过」(ok)；
+  fresh && 未通过 → 「节点门禁·N 项阻塞」(warn，title 列前 3 项)；
+  指纹失配 → 「门禁结论已过期」(neutral)。
+  状态带符号（✓/⚠/○）+ 文字，不只靠颜色。**不改变确认按钮禁用逻辑**——后端才是裁决者，
+  前端只让静默的节点结论变可见（硬约束 4 / 9）。
+- `StageCard.gateState.test.tsx` 5 例锁定三态 + 不显示场景。
+
+### 23.4 效果与边界
+
+B1 在集群形态（节点跑过、结论新鲜）生效：confirm 直接消费节点完整门禁结论，服务端不再重算 7 类门禁。
+单机 / 外部工具完成（无节点结论）或结论过期时，自动回落服务端现算判据，**零行为回归**。
+指纹失配时前端显示「已过期」而非绿灯，避免「绿灯但点击被 409 拦」的误导。
+
+全量：草稿后端 1708+ passed / 1 skipped，前端 512 passed / 72 文件，均 0 failed。

@@ -29,7 +29,7 @@ import { ReflectionExemptionDialog } from "./components/dialogs/ReflectionExempt
 import { ResetRequirementDialog } from "./components/dialogs/ResetRequirementDialog";
 import { SectionFillDialog } from "./components/dialogs/SectionFillDialog";
 import { Button, Badge, Spinner, useToast, hasOpenModal, Callout } from "./components/ui";
-import { api } from "./lib/api";
+import { api, type GateResult } from "./lib/api";
 import { PlaneProvider, usePlane } from "./lib/plane";
 import { useAuth } from "./hooks/useAuth";
 import { useRequirements, readLastRequirementId } from "./hooks/useRequirements";
@@ -101,6 +101,10 @@ function AppInner() {
     }
     return ids;
   }, [requirements, summaries]);
+  // 节点上报的门禁结论（需求级），供阶段卡片展示三态：通过 / 有阻塞 / 未验证。
+  // 后端 gate-results 端点已按指纹标注 fresh；前端只在 fresh && passed 时才视作「可确认」，
+  // 不自行编造绿灯（违反「不编数 / 可见性同源」）。
+  const [gateResults, setGateResults] = useState<Record<string, GateResult>>({});
   const [cbBadgeKey, setCbBadgeKey] = useState(0);
   // 评审范围是唯一要跑 git 采集的辅助数据（本机实测 200~500ms），独立于主区骨架加载：
   // review 卡片据此区分「正在采集」与「确实没绑定代码库」，避免采集期间闪一句错误引导。
@@ -301,6 +305,9 @@ function AppInner() {
       // 跨系统交互契约台账：随「当前系统」切换刷新（投影按系统过滤，台账本体是共享的）
       const lg = await auxLedger;
       if (!cancelled) setLedger(lg);
+      // 节点门禁结论（需求级）：失败独立回落为空（无结论=未验证），不影响主链路
+      const gates = await api.getGateResults(selectedId).catch(() => null);
+      if (!cancelled) setGateResults(gates?.results ?? {});
     })();
     return () => { cancelled = true; };
   }, [selectedId, currentCodebaseId]);
@@ -1058,6 +1065,7 @@ function AppInner() {
                     requirementId={selectedId}
                     requirementName={selectedRequirement?.name}
                     currentSystemName={codebases.find((c) => c.id === currentCodebaseId)?.name ?? null}
+                    gateResult={gateResults[`${activeStage.id}|${currentCodebaseId ?? ""}`]}
                     references={selectedRequirement?.references}
                     stages={stages}
                     // 并行运行：>=2 个已绑定系统时卡片底部出现「并行运行全部系统」

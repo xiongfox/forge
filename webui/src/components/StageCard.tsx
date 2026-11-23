@@ -20,7 +20,7 @@ import { CliModelSelect } from "./modelPlan/CliModelSelect";
 import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
 import { PLAN_SELECT_CLASS, type PlanWriteResult } from "./modelPlan/modelPlanSelect";
 import { modelPlanKey, useModelPlanDisclosure } from "./modelPlan/useModelPlanDisclosure";
-import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo, type ExecutorModels } from "../lib/api";
+import { api, type ReviewFinding, type AdoptEvent, type StageInfo, type ReviewScope, type RequirementReference, type CodebaseBinding, type SystemRunState, type ExecutorInfo, type ExecutorModels, type GateResult } from "../lib/api";
 import { usePlane } from "../lib/plane";
 
 // token 数格式化：>=10000 用 k 缩写，否则加千分位
@@ -86,6 +86,8 @@ export function StageCard({
   requirementName,
   // 当前选中的「系统」（代码库）名称：胶囊系统条切换后传入，标注本卡片运行/查看的作用域
   currentSystemName,
+  // 节点上报的门禁结论（本阶段·本系统）：只做可见性提示，不改变确认按钮的禁用逻辑
+  gateResult,
   scopeMismatch,
   references,
   stages,
@@ -157,6 +159,7 @@ export function StageCard({
   // 作用域不匹配：当前选中系统下，本阶段产出不归属当前展示阶段（该产出基于其它系统 / 旧数据无归属）→
   // 看板主体清空并提示「基于本系统运行」，而非残留其它系统产出
   scopeMismatch?: boolean;
+  gateResult?: GateResult;
   // 需求级文件引用（全阶段共享）与阶段定义列表（用于把上游 stage id 映射为中文名）
   references?: RequirementReference[];
   stages?: StageInfo[];
@@ -393,6 +396,24 @@ export function StageCard({
     stage.reflection_stalled && "多轮反思未收敛：建议人工核查验收标准或产出",
   ].filter(Boolean) as string[];
   const confirmDegraded = confirmGate.length > 0;
+  // 节点门禁结论三态（可见性，不改变按钮禁用）：后端 gate-results 端点已按指纹标 fresh。
+  // 只在 scope=confirm 时展示；fresh&&passed 才是「通过」，失配一律「已过期」，无结论不显示。
+  // 这样避免「绿灯但点下去被 409 拦」——前端不自行判定可确认性，后端才是裁决者。
+  const gateTone: { text: string; tone: "ok" | "warn" | "neutral"; title: string } | null = (() => {
+    if (!gateResult || gateResult.scope !== "confirm") return null;
+    const blockers = gateResult.blockers ?? [];
+    if (!gateResult.fresh) {
+      return { text: "门禁结论已过期", tone: "neutral",
+        title: "节点跑完后产出或台账又变了，请重新运行以刷新门禁结论；确认时服务端会现算判据" };
+    }
+    if (gateResult.passed) {
+      return { text: "节点门禁·通过", tone: "ok",
+        title: `执行节点于 ${gateResult.evaluated_at ?? "—"} 判定本阶段门禁全部通过` };
+    }
+    const names = blockers.map((b) => b.detail || b.code || b.blocked_by || "阻塞").slice(0, 3);
+    return { text: `节点门禁·${blockers.length} 项阻塞`, tone: "warn",
+      title: `执行节点判定尚有阻塞：${names.join("、") || "详见门禁结论"}` };
+  })();
   // 上一阶段（上游）仍未确认的待确认事项计数：确认本阶段前的门禁（后端 confirm_stage
   // 同款校验，409 兜底）。按「每阶段只展示自己的待确认 / 已确认事项」原则，这里只把计数
   // 放在「确认」按钮的提示上，不在本阶段卡片罗列他阶段事项——点击「确认」会由 App 指引
@@ -1502,6 +1523,14 @@ export function StageCard({
               >
                 <Sparkles className="h-3.5 w-3.5" /> 改进重跑
               </Button>
+            )}
+
+            {/* 节点门禁结论三态：只做可见性提示，不改变确认按钮的禁用逻辑（后端才是裁决者）。
+                无结论不显示；fresh&&passed=通过，fresh&&阻塞=有阻塞，失配=已过期。 */}
+            {gateTone && (
+              <Badge tone={gateTone.tone} title={gateTone.title}>
+                {gateTone.tone === "ok" ? "✓ " : gateTone.tone === "warn" ? "⚠ " : "○ "}{gateTone.text}
+              </Badge>
             )}
 
             {/* 确认 / 重新确认：按当前是否已确认为切换；所有阶段统一受「本阶段待确认事项是否全部确认」门禁；

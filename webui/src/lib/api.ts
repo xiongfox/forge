@@ -71,6 +71,32 @@ export interface PipelineHealth {
   issues: PipelineHealthIssue[];
 }
 
+/** 节点上报的确认门结论（GET /api/agent/gate-results）。只读，服务端不再现算。 */
+export interface GateResult {
+  stage?: string;
+  codebase_id?: string;
+  passed: boolean;
+  blockers?: Array<{
+    code?: string;
+    detail?: string;
+    blocked_by?: string;
+    items?: Array<{ text?: string }>;
+    entries?: unknown[];
+    upstream_stage?: string;
+  }>;
+  evaluated_at?: string;
+  node_id?: string;
+  config_version?: string;
+  input_fingerprint?: string;
+  scope?: string;
+  /** 结论是否仍对当前状态有效（后端按指纹判定）；false 表示产出/台账在节点跑完后又变了。 */
+  fresh?: boolean;
+}
+export interface GateResults {
+  requirement_id: string;
+  results: Record<string, GateResult>;
+}
+
 /**
  * 「最近一次运行」的归一化结果（后端 forge/store/runs_store.py:summarize_run 产出）。
  *
@@ -1305,6 +1331,10 @@ export interface StageRunStatusAll {
 export const api = {
   /** 部署角色探针：/health 在鉴权白名单里，登录前也能读（见 lib/plane.tsx）。 */
   getHealth: () => jget("/health").then((d) => d as { status: string; role?: string }),
+  /** 节点上报的门禁结论（三态：有结论 passed / 有阻塞 / 无记录=未验证）。 */
+  getGateResults: (requirementId: string) =>
+    jget(`/api/agent/gate-results?requirement_id=${encodeURIComponent(requirementId)}`)
+      .then((d) => d as GateResults),
 
   listRequirements: () => jget("/api/requirements").then((d) => d.requirements as Requirement[]),
   // P2-1：列表不含正文，按需按 id 取回（含 content）回填，供编辑器 / 全屏使用。

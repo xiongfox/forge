@@ -348,7 +348,8 @@ class AgentRepoMixin:
     async def save_gate_result(self, requirement_id, stage: str, codebase_id: str,
                                passed: bool, blockers: List[dict],
                                evaluated_at: str, node_id: str,
-                               config_version: str = None, code_version: str = None) -> dict:
+                               config_version: str = None, code_version: str = None,
+                               input_fingerprint: str = None, scope: str = None) -> dict:
         rid = self._gate_rid(requirement_id, stage, codebase_id)
         data = {
             "requirement_id": norm_mid(requirement_id),
@@ -360,6 +361,10 @@ class AgentRepoMixin:
             "node_id": node_id,
             "config_version": config_version,
             "code_version": code_version,
+            # 双轨判据：节点上报的完整确认结论（scope=confirm）+ 输入指纹。
+            # 老记录没有这两个字段 → None，confirm 据此回落服务端现算（单机不回归）。
+            "input_fingerprint": input_fingerprint,
+            "scope": scope,
         }
         await self._q("UPSERT $rid CONTENT $data", {"rid": self._rid_obj(rid), "data": data})
         return data
@@ -380,6 +385,20 @@ class AgentRepoMixin:
             if prev is None or str(row.get("evaluated_at") or "") > str(prev.get("evaluated_at") or ""):
                 out[key] = row
         return out
+
+    async def get_gate_result(self, requirement_id, stage: str,
+                              codebase_id: str = None) -> Optional[dict]:
+        """按 (需求, 阶段, 系统) 取最近的门禁结论，供 confirm 双轨消费。
+
+        精确走 rid（与 save 同一个 `_gate_rid`），不扫描全表。
+        未上报过返回 None —— confirm 据此判定「无节点结论」，回落服务端现算。
+        """
+        try:
+            rid = self._gate_rid(requirement_id, stage, codebase_id)
+        except ValueError:
+            return None
+        rows = parse_records(await self._q("SELECT * FROM $rid", {"rid": self._rid_obj(rid)}))
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------
     # 需求锁（同需求并发互斥）

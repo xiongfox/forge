@@ -36,6 +36,7 @@ from ..code_review import REVIEW_STAGE_ID
 from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_reflection import reflection_has_judgment, reflection_empty_hint
+from ..gate_service import gate_result_fresh
 from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
 from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
@@ -111,6 +112,48 @@ _BLOCKED_BY_PRIORITY = (
 )
 
 
+async def _validated_gate_pending(requirement_id: str, stage: str,
+                                  codebase_id: Optional[str]) -> Optional[dict]:
+    """双轨判据：读取节点上报的完整门禁结论，校验有效性与时效性。
+
+    返回还原的 pending（供 confirm_stage 的 pending_override 消费），或 None 表示
+    「无有效结论」→ 回落服务端现算判据。有效性三条：
+    1. scope == "confirm"（排除运行前的「上游确认」门禁结论）；
+    2. input_fingerprint 存在（老记录没有 → 回落）；
+    3. 指纹与当前服务端状态一致（产出/反思/台账在节点跑完后又变了 → 失配 → 回落）。
+
+    任何异常都 fail-open 到 None（回落服务端判据），绝不因读结论失败而阻断确认。
+    """
+    try:
+        result = await db.get_gate_result(requirement_id, stage, codebase_id)
+        if not result or result.get("scope") != "confirm":
+            return None
+        states = await state.list_states(requirement_id)
+        # 指纹有效性唯一判据（与 UI 的 gate-results 端点同源）：过期/无指纹一律回落服务端现算。
+        if not gate_result_fresh(result, states):
+            logger.info("门禁结论不新鲜（%s/%s），回落服务端判据", stage, codebase_id)
+            return None
+        # blockers 还原成 pending：confirm_stage 的豁免/409 逻辑消费的就是这个结构
+        pending: Dict[str, Any] = {}
+        for b in (result.get("blockers") or []):
+            if not isinstance(b, dict):
+                continue
+            key = b.get("code") or "unknown"
+            if b.get("upstream_stage"):
+                key = b["upstream_stage"]
+            pending[key] = {
+                "name": b.get("detail") or key,
+                "blocked_by": b.get("blocked_by"),
+                "items": b.get("items") or [],
+                "entries": b.get("entries") or [],
+                "reason": b.get("detail") or "",
+            }
+        return pending
+    except Exception as e:
+        logger.warning("读取门禁结论失败，回落服务端判据：%s", e)
+        return None
+
+
 def _dominant_blocked_by(pending: Dict[str, Any]) -> Optional[str]:
     """按优先级挑出主阻塞原因（供 409 detail.blocked_by）。
 
@@ -140,6 +183,9 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
     accept_regression_reason = body.accept_regression_reason if body else None
     # allow_without_run=True：build 等配置了 confirm_without_run 的阶段，即使从未在
     # forge 内运行（无 draft）也允许直接确认——使用者可能已通过外部工具完成。
+    # 双轨判据：优先消费节点上报的有效门禁结论（pending_override），无结论/指纹失配
+    # 则传 None 回落服务端现算——单机部署与外部完成路径零回归（方案 §22.3）。
+    pending_override = await _validated_gate_pending(requirement_id, stage, codebase_id)
     try:
         # 多代码库：确认的是「(阶段, 系统)」这一份产出，各系统独立确认互不影响
         st = await orchestrator.confirm_stage(requirement_id, stage, by=by,
@@ -147,7 +193,8 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
                                               codebase_id=codebase_id,
                                               exempt_reason=exempt_reason,
                                               accept_regression=accept_regression,
-                                              accept_regression_reason=accept_regression_reason)
+                                              accept_regression_reason=accept_regression_reason,
+                                              pending_override=pending_override)
     except UpstreamPendingError as e:
         # 409：上一阶段（上游）尚有未确认的待确认事项。detail 带结构化清单，
         # 供前端弹出门禁弹窗逐项确认（与运行门禁 blocked_pending 同一交互）。

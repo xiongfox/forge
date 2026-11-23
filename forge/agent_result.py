@@ -325,6 +325,8 @@ async def apply_result(db, task: dict, payload: dict) -> Dict[str, Any]:
             str(gate.get("node_id") or task.get("lease_owner") or ""),
             gate.get("config_version"),
             gate.get("code_version"),
+            input_fingerprint=gate.get("input_fingerprint"),
+            scope=gate.get("scope"),
         )
         applied["gate"] = 1
 
