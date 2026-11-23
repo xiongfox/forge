@@ -269,8 +269,8 @@ POST /api/agent/tasks/{task_id}/result
 node_id: node-a1b2
 server: https://forge.internal
 repos:
-  oms:     /Users/apple/work/oms       # key = 服务端逻辑库 id
-  payment: /Users/apple/work/payment
+  oms:     /Users/me/work/oms       # key = 服务端逻辑库 id
+  payment: /Users/me/work/payment
 cli:
   claude: /usr/local/bin/claude
 ```
@@ -1255,3 +1255,48 @@ created_at / updated_at / updated_by`。写入用 `UPSERT $rid CONTENT $data` �
 | `executors.yaml` 服务端化 | 未做 | `bin` 路径属机器级配置，按 §5.3 留节点本地 |
 | 虚拟密钥自动分发到节点 | 只提供签发脚本 + 节点手工配 `FORGE_PROXY_API_KEY` | 大规模节点需接部署系统自动分发 |
 | 判据搬家（B1 完全体）、节点侧 3 类任务、前端按 `/health.role` 隐藏入口 | 同 §19.6 | 本轮未涉及 |
+
+---
+
+## 21. 实施记录（2026-11-23 第十轮：前三项落地 + 判据搬家的前置依赖判定）
+
+### 21.1 本轮完成
+
+承接 §19.6 / §20.7 的下轮候选，本轮交付三项（均已全量回归 + 同步开源基线）：
+
+| 项 | 落地内容 | 验证 |
+|---|---|---|
+| 前端按 `/health.role` 收敛执行面入口 | `lib/plane.tsx` 的 `PlaneProvider` / `usePlane`；App 顶部全局 banner；StageCard 运行/取消、AppHeader LLM 配置、useProviders 执行器清单、台账重建/重判、引用刷新、流程组运行等入口在 control 模式下隐藏或禁用；运行类 hook 加执行面前置守卫 | 前端 507 passed（新增 8 例） |
+| 节点侧三类任务 | `forge_agent/runner.py` 接入 `review_collect` / `ledger_recheck` / `reference_refresh`；`RemoteForgeDB` 写缓冲扩 reviewer/review-scope/runs 之外的结果段；`agent_result.py` 落 `task_results` 与引用快照；`api/agent.py` 建任务类型校验放开 | 后端新增 `test_agent_local_tasks.py` |
+| providers 入库与密钥集中 | 见 §20（事实源入库、三视图分离、默认开放 + 显式严格模式网关、虚拟密钥脚本） | 后端 1695 passed |
+
+开源基线本轮按白名单同步 55 个文件，并补齐历轮遗漏（`db_roles.py` / `agent_event_view.py` / 角色与快照测试 / `forge_agent/` 目录首次纳入——`pyproject.toml` 与 README 早已声明该 CLI）。配置种子文件 `config/providers.yaml`、`config/executors.yaml` 保持基线脱敏版本，不同步草稿的本机值；测试 mock 中的真实内网 IP 改为占位域名 `gateway.internal.example`。基线：后端 1694 passed / 2 skipped，前端 507 passed，0 failed。
+
+### 21.2 判据搬家（B1 完全体）：本轮判定为「未满足前置依赖，不实施」
+
+用户要求「全做」，但经代码级核查，判据搬家**不能安全落地**。记录理由，避免下一轮重复踩坑。
+
+**目标态（§3.3）**：服务端 `confirm` 只校验状态转移合法性，门禁结论取执行面上报的 `gate_results`；无结论则 UI 显示「环境未验证」，不渲染成可确认。
+
+**现状核查（三条事实）**：
+
+1. 执行面 `GateService.check_gate()`（`forge/gate_service.py:137-174`）**只算一条门禁**：同系统上游阶段是否 `confirmed`（`input_doc_types` 全部 confirmed 即 ok）。
+2. 控制面 `confirm` 走的是 `GateService.confirm_stage()`（`:326-470`），算的是**完整 7 类门禁**：上游待确认事项、research 交互格式、台账闭环/时序、构建后契约回归、章节契约、反思过期/未达标、以及本阶段自身待确认。其中「构建后契约回归」读本机 worktree（`check_contract_regression` → `compare_contracts` + `sandbox_path`）、台账代码核验读本地源码——正是 B1 定义的「只能执行面」判据。
+3. 链路已具备的部分：节点 runner 执行完会调 `check_gate()` 并把结论上报 `gate_results`（`forge_agent/runner.py:221-233`、`forge/agent_result.py:316-329`），服务端有只读端点 `GET /api/agent/gate-results`（`forge/api/agent.py:517-530`）。**但前端尚未读取该端点**，且上报结论只有第 1 条门禁的覆盖范围。
+
+**结论**：若本轮把 `confirm` 改为「只读 gate_results 结论、移除服务端判据」，等于让第 2–7 类门禁全部失效——用户会在台账未闭环、契约回归失败、反思未达标时仍能确认，这是门禁安全回退，不是架构演进。若只做前端三态展示而服务端仍算判据，则「绿灯」只代表 1/7 门禁通过，用户会被误导为全部通过，违反「不编数 / 可见性必须与门禁同源」两条硬约束。
+
+**前置依赖（按顺序，留给后续轮次）**：
+
+| 步骤 | 内容 | 说明 |
+|---|---|---|
+| P1 | 把 `confirm_stage` 的完整门禁集实现到执行面 `check_gate()`（或其扩展 `check_gate_full()`） | 必须在节点侧能取得等价输入：台账条目/绑定随快照下发、契约回归读节点 worktree、反思状态随快照下发。**这是主体工作量** |
+| P2 | 节点执行完上报**完整**门禁结论（含 blockers 明细 + 评估时间 + 节点 + config_version），`gate_results` 结构相应扩展 | 现有 `save_gate_result` 只存 passed/blockers/node，需评估是否够用 |
+| P3 | 前端读 `gate-results` 落地三态，且仅在 P1/P2 完成后才把 passed 渲染为「可确认」 | 在此之前渲染绿灯即误导 |
+| P4 | `confirm` 端点移除服务端门禁计算，只留状态转移合法性校验（重复确认 / stale / 跨态跳转） | 15 个 confirm 门禁测试文件需重写为「结论消费」语义；同步更新硬约束 9 的「可见性同源」口径 |
+
+**保持不变**：本轮 `confirm` _endpoint 与 `gate_service` 判据代码一行未改，15 个门禁测试继续守护现有语义。这是刻意选择——宁可留着 B1 的一段距离，也不交付一个表面达标、实际漏判的确认门。
+
+### 21.3 判据搬家的更好切入形态（给决策者）
+
+若后续要启动 P1，建议不要直接改 `check_gate()`（它被运行门禁依赖，改动回归面大），而是新增 `check_gate_for_confirm()` 只服务于确认结论上报，与运行门禁解耦。这样 P1 可以独立测试、灰度，不影响现有运行链路。是否需要启动，请用户决策。
