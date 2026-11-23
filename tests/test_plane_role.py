@@ -175,10 +175,12 @@ def test_every_rule_matches_a_real_route(rule):
 
 
 def test_blocked_payload_shape():
+    """detail 必须是字符串：前端有 `new Error(body.detail)` 的路径，对象会变 `[object Object]`。"""
     payload = blocked_payload("需要本机文件", PLANE_CONTROL)
-    assert payload["detail"]["code"] == "requires_execution_plane"
-    assert payload["detail"]["role"] == PLANE_CONTROL
-    assert "执行节点" in payload["detail"]["message"]
+    assert isinstance(payload["detail"], str)
+    assert payload["code"] == "requires_execution_plane"
+    assert payload["role"] == PLANE_CONTROL
+    assert "执行节点" in payload["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -215,9 +217,10 @@ def test_anonymous_still_gets_401_not_501(client):
 def test_logged_in_execution_endpoint_gets_501(client):
     r = client.post("/api/stage/run/product_design", headers={"Authorization": f"Bearer {TOKEN}"})
     assert r.status_code == 501
-    detail = r.json()["detail"]
-    assert detail["code"] == "requires_execution_plane"
-    assert detail["role"] == PLANE_CONTROL
+    body = r.json()
+    assert body["code"] == "requires_execution_plane"
+    assert body["role"] == PLANE_CONTROL
+    assert isinstance(body["detail"], str) and "执行节点" in body["detail"]
 
 
 def test_logged_in_providers_endpoint_gets_501(client):

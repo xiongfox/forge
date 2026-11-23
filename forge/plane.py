@@ -132,14 +132,17 @@ def is_execution_blocked(method: str, path: str, role: str) -> bool:
 
 
 def blocked_payload(reason: str, role: str) -> dict:
-    """501 响应体。前端按 `detail.code` 判，不用文案做逻辑。"""
+    """501 响应体。
+
+    `detail` **刻意是字符串**（不是 409 那种结构化对象）：前端有几条错误路径直接
+    `new Error(body.detail)`，对象会渲染成 `[object Object]`；字符串则所有既有路径都能
+    原样显示。机器判定用顶层 `code`，文案给人看——两者分开，不用文案做逻辑。
+    """
     return {
-        "detail": {
-            "code": "requires_execution_plane",
-            "message": (
-                f"{reason}；当前服务以控制面角色运行（{ROLE_ENV}={role}），"
-                "请在执行节点（forge-agent）上执行。"
-            ),
-            "role": role,
-        }
+        "detail": (
+            f"{reason}；当前服务以控制面角色运行（{ROLE_ENV}={role}），"
+            "请在执行节点（forge-agent）上执行。"
+        ),
+        "code": "requires_execution_plane",
+        "role": role,
     }

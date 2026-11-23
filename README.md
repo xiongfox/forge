@@ -156,7 +156,8 @@ python run_forge.py --role=control
 ```
 
 控制面角色下，**必须碰本机文件 / 起本机进程 / 读本机 git** 的端点返回
-`501 {"detail": {"code": "requires_execution_plane", ...}}`，包括：
+`501 {"detail": "…请在执行节点（forge-agent）上执行。", "code": "requires_execution_plane", "role": "control"}`
+（`detail` 是给人看的字符串，`code` 是给前端判逻辑的），包括：
 
 | 端点 | 为什么只能在执行面 |
 |---|---|
