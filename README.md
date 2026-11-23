@@ -22,6 +22,8 @@ Research → Plan → Design → Build → Review → Test
 | 三道门禁 | 结构（章节契约）· 事实（契约台账 / 待确认事项）· 环境（上游确认 / 评审范围 / 代码库分支） |
 | 跨系统契约台账 | 从 research 交互抽取接口契约，双侧代码佐证后才准入，三态判定，投影进下游提示词 |
 | 构建后契约回归核验 | 改码阶段确认前重算台账：确认过的接口在构建后核不到即拦（「实现可信」而非仅「文档可信」） |
+| 确认门双轨判据 | 执行节点算完整 7 类确认门禁并上报；确认端点有有效结论就消费、无结论/过期就回落服务端现算（单机不回归）。输入指纹防「拿旧结论放行」 |
+| 控制面 / 执行面分离 | `--role=control` 下碰本机文件 / 进程的端点返回 501；`forge-agent` 执行节点往外拉任务，门禁判据在执行面计算（见 §4.3） |
 | 构建隔离与可回滚 | Build 在 git worktree 副本里改码，原检出一行不动；确认才快进合入，驳回即丢弃副本 |
 | 多供应商 LLM | `config/providers.yaml` 单一事实源，`${ENV}` 插值密钥，经 LiteLLM 代理按请求动态路由 |
 | 阶段提示词可维护 | 看板内联 + 顶栏全局入口；自定义提示词保存 SurrealDB，运行即生效 |
@@ -171,10 +173,19 @@ python run_forge.py --role=control
 判断「是不是执行面」的唯一实现是 `forge/plane.py` 的规则表；新增执行面端点必须在那里登记，
 `tests/test_plane_role.py` 会同时拦住「规则写错」与「新增端点忘了登记」。
 
-> 当前限制（未做）：前端仍会显示本机执行入口（点下去拿到上述 501 文案，不会静默失败）；
-> 节点侧尚未接 `review_collect` / `ledger_recheck` / `reference_refresh` 三类任务，
-> 因此这三类在纯控制面 + 远端节点形态下仍不可用。判据实现与设计取舍见
-> `forge/plane.py` 的模块文档。
+前端按 `/health` 返回的 `role` 收敛入口：control 模式下隐藏 / 禁用本机执行入口
+（运行 / 取消、LLM 配置、评审采集、台账重建重判、引用刷新、流程组运行等），
+不让用户去点一个必然 501 的按钮。节点侧已接入 `review_collect` / `ledger_recheck` /
+`reference_refresh` 三类任务，纯控制面 + 远端节点形态下这些能力照常可用。
+
+**确认门禁也在执行面计算**：节点阶段跑完调 `evaluate_confirm_gate()` 算出完整 7 类门禁，
+连输入指纹一起上报 `gate_results`；控制面的确认端点按「双轨」消费——有有效结论就用它、
+无结论或指纹过期就回落服务端现算。这样既让「读本机源码 / worktree」的判据（台账核验、
+构建后契约回归）跑在能碰到代码的那台，又让单机部署零回归。详见 §5.2 与方案文档。
+
+`forge/plane.py` 的 `EXECUTION_ONLY_RULES` 是「哪些端点只能执行面用」的唯一判据（白名单，
+新增端点必须登记）；确认门的单一判据源在 `forge/gate_service.py` 的
+`gate_input_fingerprint` / `gate_result_fresh` / `evaluate_confirm_gate`。
 
 ---
 
@@ -215,6 +226,26 @@ required_sections / ledger_mode / needs / acceptance`。实际执行的阶段序
 （`detached`）。命中即抛 `binding_untrusted` 事件并终止本次运行，界面给出两条出路：切到绑定分支，
 或修正绑定（分支名写错时后者才是对的）。此时「查不到代码证据」只能报「没核到」，**不得**据此
 判「契约写错」——这是核验类系统最容易造成冤案的地方。
+
+以上是**运行侧**门禁（决定能不能跑）。阶段产出到手后，`draft → confirmed` 还要过
+**确认门**——完整 7 类：自身 / 上游待确认事项、research 交互格式、台账闭环与时序、
+构建后契约回归、章节契约、反思过期 / 未达标、上游阶段已确认。
+
+确认门走**双轨 + 输入指纹**（B1 完全体，见 §4.3）：
+
+- 执行节点跑完阶段时调 `GateService.evaluate_confirm_gate()` **算完整 7 类门禁**（这正是
+  台账核验 / 契约回归这类「必须读本机源码」判据的归属面），把结论（passed / blockers
+  含 `blocked_by` 与 entries / 评估时间 / 节点 / `config_version` / 输入指纹）上报到 `gate_results`；
+- 控制面确认端点优先消费该结论：**指纹匹配**才认可（产出 / 反思 / 台账在节点跑完后又变了
+  就失配 → 回落服务端现算，绝不拿旧结论放行）；**无结论**（单机部署 / 外部工具完成的 build）
+  也回落服务端现算，行为与过去完全一致；
+- 豁免（`exempt_reason` / `accept_regression`）与写操作（git 合入 / `state.confirm` / stale 传导）
+  永远留服务端——它们依赖用户输入或本机 / DB 写权限，不是一条「结论」能替代的。
+
+`gate_input_fingerprint` / `gate_result_fresh` 是判据唯一实现，confirm 与 UI 端点
+（`GET /api/agent/gate-results` 给每条结论标 `fresh`）共用，杜绝两处口径漂移。前端据此渲染
+三态徽章：无结论不显示（不编绿灯）、通过 / 有阻塞 / 已过期，且**不改变确认按钮的禁用逻辑**
+（后端才是裁决者）。
 
 门禁结论与界面可见性**同源**：门禁要求确认的事项，界面上必然存在能确认它的入口；反之亦然。
 
@@ -410,6 +441,24 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 - 驳回 → 撤销 `confirmed_content`，`status=rejected`，**下游锁回**，可重跑
 - 人工编辑 draft → `PUT /api/stage/draft/{stage}` 回写；已确认阶段编辑后降回 draft，**下游全部标记 stale**
 
+另一张表 `gate_results`（按 `requirement_id + stage + codebase_id` 取最近一次）存**执行节点上报的
+确认门结论**，与产出状态正交、不改写 8 态产出状态：
+
+```json
+{
+  "stage": "plan", "codebase_id": "requirement_codebases:xxxx",
+  "passed": false,
+  "blockers": [{"code": "interaction_ledger", "blocked_by": "interaction_ledger",
+                "items": [...], "entries": [...]}],
+  "evaluated_at": "2026-11-23T10:00:00", "node_id": "node-1",
+  "config_version": "…", "scope": "confirm", "input_fingerprint": "…"
+}
+```
+
+`scope=confirm` 表示这是「能否确认」的完整结论（区别于运行前的上游门禁）；`input_fingerprint`
+是产出 / 反思 / stale / 变更文件 + 配置的规范化哈希，confirm 端点和 UI 端点都用它判断结论
+是否仍有效（见 §5.2）。老记录没有 `scope` / `input_fingerprint` 两个字段 → 自动回落服务端现算。
+
 ---
 
 ## 7. API 速览
@@ -419,7 +468,8 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 | GET | `/api/pipeline` | 管道阶段定义（无需 requirement） |
 | GET | `/api/stages?requirement_id=` | 阶段总览（状态 / 是否可运行 / 验收标准 / stale） |
 | POST | `/api/stage/run/{stage}?requirement_id=&provider=&model=` | 运行阶段（SSE 流式） |
-| POST | `/api/stage/confirm/{stage}?requirement_id=` | 人工确认（draft 固化 confirmed，解锁下游） |
+| POST | `/api/stage/confirm/{stage}?requirement_id=` | 人工确认（双轨消费节点门禁结论，draft 固化 confirmed，解锁下游，见 §5.2） |
+| GET | `/api/agent/gate-results?requirement_id=` | 节点上报的确认门结论（每条含 `fresh`：是否有效；三态 UI 用） |
 | POST | `/api/stage/reject/{stage}?requirement_id=` | 驳回（下游锁回） |
 | GET | `/api/stage/output/{stage}?requirement_id=&which=` | 读取阶段产出（draft/confirmed） |
 | PUT | `/api/stage/draft/{stage}?requirement_id=` | 人工编辑 draft 回写（下游标记 stale） |
@@ -434,7 +484,9 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 | GET/POST | `/api/requirements/{id}/build-sandbox[/apply\|/discard]` | 构建隔离副本状态 / 合入原分支 / 丢弃 |
 | GET | `/api/effect-metrics` | 机制效果度量（一次通过率 / 拦截命中率 / 契约核实率…） |
 | GET | `/api/run-metrics` | 运行口径统计（含 `interrupted`、拦截率） |
-| GET | `/api/providers`、`/api/providers/{name}/models` | LLM 供应商与模型清单 |
+| GET | `/api/providers`、`/api/providers/{name}/models` | LLM 供应商与模型清单（事实源为 `providers` 表） |
+| GET/POST | `/api/agent/tasks`、`/api/agent/tasks/active` | 执行节点任务通道：建任务 / 查任务（`/api/agent/node/*` 前缀仅节点令牌可进） |
+| GET | `/api/agent/tasks/{id}/stream` | 任务事件流（SSE，浏览器查看节点执行过程） |
 
 > 所有 `/api/` 响应带 `Cache-Control: no-store`：这些是动态状态，浏览器对「无缓存头 + 200」
 > 的 GET 会走启发式缓存，写后读会拿到旧快照（表现为「界面停在库里已不存在的旧态」）。
@@ -496,18 +548,21 @@ master_key 只经进程环境变量 `LITELLM_MASTER_KEY` 传给代理，**不写
 
 ```bash
 # 后端（须项目 venv）
-./.venv/bin/python -m pytest -q                      # 1695 passed / 1 skipped（本轮实测，0 failed）
+./.venv/bin/python -m pytest -q                      # 1709 passed / 1 skipped（本轮实测，0 failed）
 
-# 前端（本轮未改动前端，沿用历史记录）
-cd webui && npx tsc -b && npx vitest run             # 历史基线 499 passed / 70 files
+# 前端
+cd webui && npx tsc -b && npx vitest run             # 512 passed / 72 files
 ```
 
-测试用内存桩替代 SurrealDB（`tests/conftest.py`），无需起库即可跑全量。除功能用例外，还有四类
+测试用内存桩替代 SurrealDB（`tests/conftest.py`），无需起库即可跑全量。除功能用例外，还有几类
 **机制守卫**：`tests/test_architecture.py`（分层方向、shim 引用、MRO 顺序快照、运行态不得散落回
 Mixin、转发层不得持有状态）、`tests/test_config_security.py`（明文密钥、环境变量声明、插值单一来源）、
 `tests/test_stage_context.py`（并发 run 状态隔离、作用域回收）、
 `tests/test_contract_regression.py` + `tests/test_build_sandbox.py`（承诺不得被实现悄悄弄丢 /
-隔离副本不得污染原检出）。
+隔离副本不得污染原检出），以及确认门的
+`tests/test_gate_evaluate_kernel.py`（判据内核与 confirm_stage 等价 / 只读 / 豁免分工）、
+`tests/test_confirm_gate_dualtrack.py`（双轨消费：有效结论 / 四类回落 / 指纹敏感性）、
+`tests/test_plane_role.py`（控制面 501 规则与实际路由双向对账）。
 
 ---
 
@@ -523,7 +578,9 @@ Mixin、转发层不得持有状态）、`tests/test_config_security.py`（明�
    `gate` / `research` / `content`，组合式服务 + 薄转发层 + 方法集合冻结）。剩下的是流程本体
    （`RunnersShell` / `LedgerMutation` / `RunnersDoc`），`sections` 与 `pending_*` 本就是纯函数
    模块，两者都不必再动
-6. 下一步：多人在同一需求上确认 / 裁决（权限 + 审计），`forge/ledger/` 抽成可嵌入包并暴露 MCP 工具
+6. 控制面 / 执行面分离：前端按角色收敛入口、`forge-agent` 接三类本机任务、供应商事实源入库与密钥集中（已完成，见 §4.3 / §8）
+7. 确认门判据搬家（B1 完全体）：节点算完整 7 类门禁 + 输入指纹，confirm 双轨消费、单机回落（已完成，见 §5.2）
+8. 下一步：多人在同一需求上确认 / 裁决（权限 + 审计），`forge/ledger/` 抽成可嵌入包并暴露 MCP 工具
 
 ---
 
