@@ -101,6 +101,10 @@ forge/                                  # 仓库根目录（项目名）
 cd forge && source .venv/bin/activate
 python run_forge.py
 
+# 只作控制面（多机部署）：需要读本机代码库 / 起本机子进程的端点返回 501，
+# 这些工作交给执行节点 `forge-agent`（见 §4.3）
+python run_forge.py --role=control
+
 # 前端（开发模式，另开终端）
 cd forge/webui && npm ci && npm run dev   # http://localhost:5173
 ```
@@ -116,6 +120,7 @@ cd forge/webui && npm ci && npm run dev   # http://localhost:5173
 | `FORGE_LLM_PROVIDER` | 全局默认 LLM 供应商（默认取 providers.yaml 的 `default_provider`） |
 | `FORGE_PROXY_URL` | 后端访问的 LLM 代理地址（默认 `http://127.0.0.1:4000/v1`） |
 | `FORGE_ADMIN_USER` / `FORGE_ADMIN_PASSWORD` | 首次启动种子管理员（**勿留默认值**，见 §8） |
+| `FORGE_ROLE` | 部署角色：`standalone`（默认，控制面+执行面同进程）/ `control`（只作控制面；等价于 `--role=control`。非法值启动即失败） |
 
 ### 4.1 Docker 快速开始
 
@@ -135,6 +140,40 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt    # 或 pip install -e ".[dev]"
 python run_forge.py                # :8011
 ```
+
+### 4.3 控制面 / 执行面分离（多机部署）
+
+单机默认形态是 `standalone`：一个进程既管需求、模板、角色、任务队列，也负责真跑阶段
+（起 CLI 子进程、读本机 git、建 worktree）。当「管流程的人」和「有代码库的机器」不是同一台时，
+把它拆成两边：
+
+```bash
+# 有代码库的那台：执行节点（不暴露端口，只往外拉任务）
+forge-agent            # 需要 ~/.forge/node.yaml，见方案文档 §12.2
+
+# 不碰代码库的那台：控制面
+python run_forge.py --role=control
+```
+
+控制面角色下，**必须碰本机文件 / 起本机进程 / 读本机 git** 的端点返回
+`501 {"detail": {"code": "requires_execution_plane", ...}}`，包括：
+
+| 端点 | 为什么只能在执行面 |
+|---|---|
+| `POST /api/stage/run/{stage}`、`/group/run`、`/cancel`、`/status`、`/stream` | 起本机执行器子进程 |
+| `POST /api/stage/review/collect`、`GET /api/requirements/{id}/review-scope` | 读本机 git 历史 |
+| `/api/requirements/{id}/build-sandbox*` | worktree 落在本机磁盘 |
+| `/api/requirements/{id}/references/{ref}/refresh` | 本机出网抓取 |
+| `POST /api/requirements/{id}/interaction-ledger/{rebuild,rejudge}` | 核验本机源码中的接口 |
+| `/api/executors*`、`/api/providers*`、`/api/litellm-*` | 本机路径、本机 `providers.yaml` 与密钥、本机投影文件 |
+
+判断「是不是执行面」的唯一实现是 `forge/plane.py` 的规则表；新增执行面端点必须在那里登记，
+`tests/test_plane_role.py` 会同时拦住「规则写错」与「新增端点忘了登记」。
+
+> 当前限制（未做）：前端仍会显示本机执行入口（点下去拿到上述 501 文案，不会静默失败）；
+> 节点侧尚未接 `review_collect` / `ledger_recheck` / `reference_refresh` 三类任务，
+> 因此这三类在纯控制面 + 远端节点形态下仍不可用。判据实现与设计取舍见
+> `forge/plane.py` 的模块文档。
 
 ---
 

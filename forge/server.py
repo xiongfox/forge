@@ -49,6 +49,12 @@ from .stage_config import (
 )
 from .ledger import ledger_auto_ingest_allowed
 from . import auth as auth_mod
+from .plane import PLANE_CONTROL, blocked_payload, execution_block_reason, resolve_role
+
+# 部署角色：standalone（默认，控制面 + 执行面同进程）/ control（不碰本机文件）。
+# 模块级解析一次，让非法取值在启动期就炸，而不是等到第一次执行才 500。
+# 具体哪些端点属执行面见 `forge/plane.py` 的规则表。
+ROLE = resolve_role()
 
 # 拆分后的 API router（端点契约不变，仅做编配）
 from .api.state import orchestrator, state, db, run_manager
@@ -118,6 +124,14 @@ async def lifespan(app: FastAPI):
                 )
         except Exception as e:
             logger.warning(f"种子管理员失败（不影响启动）: {e}")
+        # 角色注册表：表为空时用 agents.yaml 播种，然后装载进内存 LLMClient。
+        # 顺序很关键——必须在校验「阶段配置里的角色是否存在」之前完成，否则首启时
+        # 注册表还是空的，所有角色都会被判成未知。
+        try:
+            loaded = await orchestrator.sync_roles(seed=True)
+            logger.info(f"角色注册表就绪：{loaded} 个角色")
+        except Exception as e:
+            logger.warning(f"角色注册表装载失败（沿用种子文件，不影响启动）: {e}")
         # 幂等迁移：早期经「人工编辑草稿」首次落库的阶段状态缺 requirement_id / stage_id，
         # 按需求列举时查不到（stale 传导 / 系统进度会漏算），启动时按 record id 回填。
         # 需求级自定义阶段：先全量预热实例缓存，既让同步的 get_stage(自定义id)
@@ -263,6 +277,18 @@ async def _auth_guard(request: Request, call_next):
 
     request.state.user = user
     request.state.token = token
+
+    # 部署角色闸门（§3.2 B1）：控制面角色下，「必须读本机代码库 / 起本机子进程 /
+    # 写本机投影文件」的端点不可达。放在鉴权之后有两个理由：
+    #  ① 未登录访问仍是 401，不把「这台机器有哪些能力」变成免鉴权探测面；
+    #  ② 已登录用户拿到的是 501 + 明确原因，而不是路由不存在的 404（那会把排查
+    #     引向「版本不一致」）。
+    # 端点归属的唯一判据在 `forge/plane.py`，这里只做执行，不另写一套表。
+    if ROLE == PLANE_CONTROL:
+        reason = execution_block_reason(request.method, path)
+        if reason:
+            return JSONResponse(status_code=501, content=blocked_payload(reason, ROLE))
+
     return await call_next(request)
 
 
@@ -315,7 +341,9 @@ app.mount("/assets", StaticFiles(directory=SPA_DIR / "assets", check_dir=False),
 @app.get("/health")
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
+    # `role` 告诉前端与运维「这台实例能不能执行」：控制面角色下执行类端点返回
+    # 501（`requires_execution_plane`），界面据此隐藏 / 禁用本机执行入口。
+    return {"status": "ok", "role": ROLE}
 
 
 # ---------------------------------------------------------------------------
