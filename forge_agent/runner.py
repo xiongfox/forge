@@ -283,6 +283,19 @@ async def run_stage_task(cfg: NodeConfig, client: AgentClient, task: dict,
 
     if failure_reason:
         outcome = "failed"
+
+    # ---- ②b 运行后完整确认门禁（B1 判据搬家 P1/P2）----
+    # 运行前 gate_payload 只覆盖「上游是否 confirmed」（决定能不能跑）。
+    # 这里在产出落缓冲后调用 confirm 门判据内核，算出「跑完后能否确认」的完整结论
+    # （上游 pending / 台账 / 契约回归 / 章节 / 反思 / 格式 / 自身 pending），
+    # 覆盖 gate 字段——服务端 save_gate_result 存的正是这条结论，confirm 据此放行。
+    # 失败/被拦的产出不算门禁结论（没有可确认的产出），保留运行前结论即可。
+    if outcome == "success":
+        confirm_gate = await _build_confirm_gate(orch, requirement_id, stage, codebase_id,
+                                                  cfg, snapshot)
+        if confirm_gate is not None:
+            gate_payload = confirm_gate
+
     remote.record_run(_run_record(
         task, "done" if outcome == "success" else "error", outcome,
         failure_reason=failure_reason,
@@ -291,6 +304,47 @@ async def run_stage_task(cfg: NodeConfig, client: AgentClient, task: dict,
     await batcher.emit("done", "", terminal=True)
     return _result(outcome, failure_reason=failure_reason,
                    reason_detail=str(failure_detail or ""), gate=gate_payload)
+
+
+async def _build_confirm_gate(orch, requirement_id: str, stage: str, codebase_id: str,
+                              cfg: NodeConfig, snapshot: dict) -> Optional[Dict[str, Any]]:
+    """调用确认门判据内核，把 pending 转成结构化门禁结论（只存结论不存判据）。
+
+    节点不传豁免参数 → 拿到原始完整门禁；豁免留服务端 confirm 时按用户理由处理。
+    任何异常（快照缺字段 / 本机 git 不可读）都 fail-safe：返回 None 保留运行前结论，
+    绝不让「门禁计算失败」把一次成功运行误标成失败（B5：上报失败≠执行失败的同款纪律）。
+    """
+    try:
+        from forge.gate_service import SELF_GATE_KEYS, UpstreamPendingError
+
+        try:
+            result = await orch.evaluate_confirm_gate(requirement_id, stage,
+                                                      codebase_id=codebase_id)
+            pending = result.get("pending") or {}
+        except UpstreamPendingError as e:
+            pending = e.pending or {}
+
+        blockers = []
+        for key, info in pending.items():
+            blockers.append({
+                "code": key if key in SELF_GATE_KEYS else "upstream_pending",
+                "detail": (info.get("reason") or info.get("name") or key),
+                "blocked_by": info.get("blocked_by"),
+                "items": info.get("items") or [],
+                "entries": info.get("entries") or [],
+                "upstream_stage": None if key in SELF_GATE_KEYS else key,
+            })
+        return {
+            "passed": not bool(pending),
+            "evaluated_at": _now(),
+            "node_id": cfg.node_id,
+            "config_version": snapshot.get("config_version"),
+            "blockers": blockers,
+            "scope": "confirm",  # 与运行前门禁区分：这条结论回答「能否确认」
+        }
+    except Exception as e:  # fail-safe：门禁计算失败不误伤执行结果
+        logger.warning("确认门判据计算失败（保留运行前门禁结论）：%s", e)
+        return None
 
 
 async def run_task(cfg: NodeConfig, client: AgentClient, task: dict,

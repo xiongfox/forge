@@ -323,23 +323,18 @@ class GateService:
 
     # ============ 阶段执行主入口 ============
 
-    async def confirm_stage(self, requirement_id: str, stage_id: str, by: str = None,
-                            allow_without_run: bool = False,
-                            codebase_id: str = None,
-                            exempt_reason: str = None,
-                            accept_regression: bool = False,
-                            accept_regression_reason: str = None) -> Dict[str, Any]:
-        """人工确认某阶段：draft 固化为 confirmed，解锁下游。
+    async def evaluate_confirm_gate(self, requirement_id: str, stage_id: str,
+                                    codebase_id: str = None, *,
+                                    by: str = None, exempt_reason: str = None,
+                                    accept_regression: bool = False,
+                                    accept_regression_reason: str = None) -> Dict[str, Any]:
+        """计算确认门判据（纯判据 + 豁免，不含任何写操作）。
 
-        确认门（前置）：
-        1) 上一阶段（全部上游 input_doc_types）的待确认事项必须已全部确认；
-        2) **本阶段自身**的待确认事项也必须已全部确认（目前仅 review：评审范围 4 要素
-           + 产出中的待确认项）。
-        任一不满足即抛 UpstreamPendingError——结构化清单由调用方转为 409。
-
-        常规路径（有 draft_content）：委托 state.confirm 固化。
-        未运行路径（无 draft_content）：仅当 allow_without_run=True 且该阶段在 sdlc.yaml
-        配置了 confirm_without_run 时放行——使用者可能已通过外部工具完成本阶段工作。
+        这是 confirm_stage 的判据内核，也是执行节点上报门禁结论的唯一入口：
+        节点调用时不传豁免参数，得到原始门禁；服务端 confirm 传用户豁免参数。
+        抛出 UpstreamPendingError / ValueError 的语义与 confirm_stage 历史行为完全一致
+        （顺序不变、短路不变），保证 15 个门禁测试零漂移。
+        返回 {"stage", "state", "pending", "exemptions", "regression_ack"}。
         """
         # 有效管道预热：把该需求的自定义阶段注册进实例缓存，使后续同步的
         # get_stage(stage_id) / 章节契约 / 反思策略都能读到自定义定义；
@@ -527,6 +522,35 @@ class GateService:
                     stage_id=stage_id,
                     stage_label=stage.get("label") or stage.get("name"))
 
+        return {"stage": stage, "state": state, "pending": pending,
+                "exemptions": exemptions, "regression_ack": regression_ack}
+
+    async def confirm_stage(self, requirement_id: str, stage_id: str, by: str = None,
+                            allow_without_run: bool = False,
+                            codebase_id: str = None,
+                            exempt_reason: str = None,
+                            accept_regression: bool = False,
+                            accept_regression_reason: str = None) -> Dict[str, Any]:
+        """人工确认某阶段：draft 固化为 confirmed，解锁下游。
+
+        确认门（前置）：
+        1) 上一阶段（全部上游 input_doc_types）的待确认事项必须已全部确认；
+        2) **本阶段自身**的待确认事项也必须已全部确认（目前仅 review：评审范围 4 要素
+           + 产出中的待确认项）。
+        任一不满足即抛 UpstreamPendingError——结构化清单由调用方转为 409。
+
+        常规路径（有 draft_content）：委托 state.confirm 固化。
+        未运行路径（无 draft_content）：仅当 allow_without_run=True 且该阶段在 sdlc.yaml
+        配置了 confirm_without_run 时放行——使用者可能已通过外部工具完成本阶段工作。
+        """
+        gate = await self.evaluate_confirm_gate(
+            requirement_id, stage_id, codebase_id, by=by,
+            exempt_reason=exempt_reason, accept_regression=accept_regression,
+            accept_regression_reason=accept_regression_reason)
+        stage = gate["stage"]
+        state = gate["state"]
+        exemptions = gate["exemptions"]
+        regression_ack = gate["regression_ack"]
         # 构建隔离副本落回原分支：放在**所有门禁都已放行之后**——先合并再检查等于
         # 「没确认却已改真实代码」。合并不了（原分支前进 / 有本地改动）时不强行 merge，
         # 副本保留并如实报路径，由人处理。

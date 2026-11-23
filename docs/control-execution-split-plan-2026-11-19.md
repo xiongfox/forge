@@ -1300,3 +1300,51 @@ created_at / updated_at / updated_by`。写入用 `UPSERT $rid CONTENT $data` �
 ### 21.3 判据搬家的更好切入形态（给决策者）
 
 若后续要启动 P1，建议不要直接改 `check_gate()`（它被运行门禁依赖，改动回归面大），而是新增 `check_gate_for_confirm()` 只服务于确认结论上报，与运行门禁解耦。这样 P1 可以独立测试、灰度，不影响现有运行链路。是否需要启动，请用户决策。
+
+---
+
+## 22. 实施记录（2026-11-23 第十一轮：判据搬家 P1/P2 落地，P4 决策点）
+
+用户确认启动 P1。本轮完成前置依赖的前两步，P4 因产品行为决策暂停待批。
+
+### 22.1 P1：判据内核抽取（已落地，零语义漂移）
+
+`gate_service.py` 把 `confirm_stage` 的门禁计算段（7 类门禁 + 豁免 + build 门禁，原 344–528 行）
+**原样**抽成 `evaluate_confirm_gate()`：返回 `{pending, stage, state, exemptions, regression_ack}`，
+不含任何写操作。`confirm_stage` 改为调用它后继续写操作——服务端与节点共用同一份判据代码，
+杜绝「搬出去后判据漂移」。
+
+- `stage_gate.py` 加薄转发（同步更新 `test_architecture.py` 的 `THIN_FORWARDERS` 冻结集）。
+- `tests/test_gate_evaluate_kernel.py`（6 例）锁定三件事：
+  ① **等价性**——内核与 confirm_stage 对同一场景抛的 pending 逐项相等；
+  ② **只读性**——调用内核前后阶段状态不变；
+  ③ **豁免分工**——节点不传豁免保留反思门阻塞，服务端传理由放行。
+- 门禁测试 142 passed 零漂移；全量 **1701 passed / 1 skipped**。
+
+### 22.2 P2：节点上报完整门禁结论（已落地）
+
+`forge_agent/runner.py` 在 stage_run 成功后调用 `evaluate_confirm_gate()`（节点不传豁免参数），
+把 pending 转成结构化 `blockers`（含 `code` / `blocked_by` / `items` / `entries` /
+`upstream_stage`），加 `scope="confirm"` 与运行前门禁区分，覆盖 `gate` 字段写入 `gate_results`。
+
+- 失败/被拦的产出不重算门禁（无可确认产出），保留运行前结论。
+- 门禁计算本身抛异常 → fail-safe 返回 None，不误伤执行结果（B5 同款纪律）。
+- `save_gate_result` 的 `blockers: List[dict]` 本就能承载结构，**无需改 DDL / 签名**。
+- 新增 3 例节点上报测试（pending→blockers 映射 / 全通过 / 异常降级）。
+
+### 22.3 P4 暂停：需要产品行为决策
+
+目标态（§3.3）是 confirm 端点只读 gate_results、移除服务端判据。但有三个未决问题，
+贸然实施会改变现有行为，故暂停待批：
+
+| 问题 | 现状 | 决策选项 |
+|---|---|---|
+| **无节点结论时怎么办** | 单机部署 / `confirm_without_run`（外部工具完成的 build）从来没有 gate_results | A) 有结论用结论、无结论回落服务端算（双轨，过渡态）；B) 无结论即拒绝确认并提示「环境未验证」（纯 B1，但破坏单机/外部完成路径） |
+| **结论时效性** | 节点跑完上报的结论，在用户点确认前产出/台账可能已被改动（stale） | 需给 gate_results 加「输入指纹」（产出 hash + reflection + ledger 版本），confirm 时校验指纹，过期则要求重跑。否则用户拿到旧结论放行 |
+| **豁免与状态转移归属** | exempt_reason / accept_regression 依赖用户输入，confirm 时才知道；git 合入 / state.confirm / stale 传导是服务端写操作 | 这些必须留服务端；confirm 消费结论后仍要做豁免处理 + 写操作，不能真的「只存结论」 |
+
+**建议**：采用选项 A（双轨过渡）+ 输入指纹。即 confirm 优先用 gate_results，
+无结论时回落服务端判据（保单机可用），有结论时校验指纹防过期；前端三态只在
+「有结论且指纹有效」时显示绿灯。这样 B1 在集群形态生效，单机不回归。
+
+是否按此推进 P4 / P3，请用户决策。

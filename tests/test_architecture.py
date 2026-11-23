@@ -332,6 +332,7 @@ THIN_FORWARDERS = {
             "check_reflection_gate",
             "stage_writes_code",
             "check_contract_regression",
+            "evaluate_confirm_gate",
             "confirm_stage",
             "_ingest_ledger_if_source",
             "_mark_state_stale",
