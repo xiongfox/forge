@@ -57,7 +57,8 @@ def test_prompt_focus_only_unmet_criteria(orch: StageOrchestrator):
     focused = orch._build_reflection_prompt(
         stage, DOC, all_crit,
         focus_criteria=["标准乙：设备命名已闭环"],
-        decision_note="- 事项：是否使用 SELF_POS 命名\n- 决策意见：使用 SELF_POS\n")
+        decision_note="- 事项：是否使用 SELF_POS 命名\n- 决策意见：使用 SELF_POS\n",
+        human_items=["是否使用 SELF_POS 作为设备类型命名"])
     assert "本轮是【局部重验】" in focused
     assert "（共 1 条）" in focused
     assert "1. 标准乙：设备命名已闭环" in focused
@@ -65,8 +66,11 @@ def test_prompt_focus_only_unmet_criteria(orch: StageOrchestrator):
     assert "用户刚闭环的决策" in focused
     assert "使用 SELF_POS" in focused
     assert "严禁" in focused and "不得改判" in focused
-    # 决策变更后文档里的「已确认事项」章节仍照常注入（重验的正向证据）
-    assert "已确认结论" in focused
+    # 决策变更后文档里的「已确认事项」章节仍照常注入；且该条属于**人工逐项确认**，
+    # 归入正向证据栏，而不是「模型自声明」栏（后者不得据以判 met=true）
+    human_part = focused.split("# 本阶段【人工逐项确认的结论】", 1)[1] \
+                        .split("# 本阶段【模型自声明的已确认事项】", 1)[0]
+    assert "是否使用 SELF_POS 作为设备类型命名" in human_part
 
 
 async def test_revalidate_skips_when_no_unmet(orch: StageOrchestrator):

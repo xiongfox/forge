@@ -66,6 +66,17 @@ class CliExecutor:
     # 理解成「写文件再回复一句摘要」；非交互模式下写入被拒，那句拒绝说明就被当成正文存成草稿。
     # None = 该 CLI 无此开关（不猜，按各家 --help 实测登记）。
     no_tools_flag: Optional[str] = None
+    # doc 类阶段（research/plan）只读探索模式的工具集（2026-11-24）：绑定代码库挂载进
+    # 只读工作区后，允许 CLI 真实读代码。None = 该 CLI 不支持按名授权只读集
+    # （工具名体系不同 / 不可枚举），回落到旧行为（不传 tool_flag + 禁工具调用文案）。
+    # 只放读类工具——doc 阶段 edit_files=False，写类工具给出去也会被拒，徒增模型困惑。
+    readonly_tools: Optional[Tuple[str, ...]] = None
+    # 只读探索模式下给 CLI 的权限模式（2026-11-26）：非交互 `-p` 的 default 权限模式会
+    # 拒绝工具调用（即便 --allowedTools 已授权），CLI 把「请授权」当最终答案吐出、污染产出。
+    # 实测 `--permission-mode bypassPermissions` 能让白名单工具真正执行；因工具集已被
+    # readonly_tools 锁死为读类，bypass 只免确认、不放开写（探针验证 Write 仍被拒、未落盘）。
+    # None = 该 CLI 不支持此参数 / 未实测，不猜（trae/dsh 留空）。
+    readonly_permission_mode: Optional[str] = None
     model_flag: Optional[str] = "--model"
     model_style: str = "raw"                  # raw = 原样传；claude-tier = 只能传档位名
     extra_args: Tuple[str, ...] = ()          # 恒定追加
@@ -109,7 +120,8 @@ class CliExecutor:
                    edit_files: bool = False,
                    disable_tools: bool = False,
                    final_file: Optional[str] = None,
-                   gateway_ctx: Optional[Dict[str, str]] = None) -> List[str]:
+                   gateway_ctx: Optional[Dict[str, str]] = None,
+                   permission_mode: Optional[str] = None) -> List[str]:
         """拼出完整启动命令。
 
         顺序刻意固定为「子命令 → 最终文件开关 → 输出格式 → 恒定参数 → 模型 → 工具 →
@@ -161,6 +173,10 @@ class CliExecutor:
         # 被 CLI 的内建模型白名单校验拒绝。native 模式 model 非空，照常追加 --model。
         if model and self.model_flag and not gw_mode:
             argv.extend([self.model_flag, model])
+        # 只读探索模式：非交互 -p 的 default 权限会拒工具调用，bypassPermissions 只对
+        # 已授权的白名单工具免确认（写工具仍被 allowedTools 挡住）。仅在显式传值时注入。
+        if permission_mode:
+            argv.extend(["--permission-mode", permission_mode])
         if allowed_tools and self.tool_flag:
             if self.tool_arg_style == "csv":
                 argv.extend([self.tool_flag, ",".join(allowed_tools)])
@@ -312,6 +328,9 @@ EXECUTORS: Dict[str, CliExecutor] = {
         tool_flag="--allowedTools",
         tool_arg_style="repeat",
         no_tools_flag="--tools",   # 实测 `claude --help`：`--tools ""` 禁用全部工具
+        readonly_tools=("Read", "Grep", "Glob"),  # doc 阶段只读探索集（工具名与 codebuddy 同源）
+        # 实测 claude --help：`--permission-mode bypassPermissions`；非交互下 default 会拒工具。
+        readonly_permission_mode="bypassPermissions",
         model_style="claude-tier",
         env_kind="anthropic",
         requires_proxy=True,
@@ -333,6 +352,11 @@ EXECUTORS: Dict[str, CliExecutor] = {
         # 官方文档：--allowedTools 支持逗号或空格分隔，单参数最稳
         tool_arg_style="csv",
         no_tools_flag="--tools",   # 实测 `codebuddy --help`：同样支持 `--tools ""` 全禁用
+        # doc 阶段只读探索集：CodeBuddy Code 是 Claude Code 同源 fork，工具名一致（2026-11-24 实测）。
+        readonly_tools=("Read", "Grep", "Glob"),
+        # 实测 codebuddy --help：`--permission-mode bypassPermissions`；探针验证只读白名单
+        # 下 bypass 只免确认、Write 仍被拒未落盘（2026-11-26）。
+        readonly_permission_mode="bypassPermissions",
         env_kind="native",
         requires_proxy=False,
         # `codebuddy --help` 的 --model 说明里直接列出当前账号可用的全部模型 ID

@@ -50,8 +50,10 @@ export interface StageStateInput {
 }
 
 export interface StageStateContext {
-  /** 当前正在 SSE 运行的阶段 id：仅该阶段命中「运行中」 */
+  /** 当前正在 SSE 运行的阶段 id（单阶段兼容口径） */
   runningStageId?: string | null;
+  /** 并行运行时所有在跑阶段：每个阶段各自命中「运行中」，不互相覆盖。 */
+  runningStageIds?: readonly string[];
   /** 管道定义层的停用标记。有效管道不返回停用阶段，此值供流程定制弹窗/未来矩阵视图传入 */
   disabled?: boolean;
 }
@@ -107,7 +109,7 @@ const TONE_NODE: Record<StageTone, string> = {
  * gate_missing（如 review 范围未确认），只看 gate_missing 会漏判。
  */
 export function deriveStageState(stage: StageStateInput, ctx: StageStateContext = {}): StageState {
-  const running = !!ctx.runningStageId && ctx.runningStageId === stage.id;
+  const running = ctx.runningStageId === stage.id || !!ctx.runningStageIds?.includes(stage.id);
   let key: StageStateKey;
   if (ctx.disabled) key = "disabled";
   else if (stage.stale) key = "stale";

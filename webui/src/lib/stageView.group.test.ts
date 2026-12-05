@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { groupPipelineStages } from "./stageView";
+import { groupPipelineStages, isParallelLane } from "./stageView";
 
 /**
  * 编排面板的并行分组：把一维顺序列表折叠成「串行阶段 + 并行段」。
@@ -63,6 +63,44 @@ describe("groupPipelineStages", () => {
 
   it("空列表返回空分组", () => {
     expect(groupPipelineStages([])).toEqual([]);
+  });
+});
+
+/**
+ * 泳道判据：`needs` 没有默认依赖（未声明即无上游），所以默认管道里全部阶段都在第 0 层。
+ * 只认 `layer > 0` 会让泳道永不出现、「并行运行本组」入口点不到。
+ */
+describe("isParallelLane", () => {
+  it("同层 ≥2 且层号 > 0 → 泳道", () => {
+    const [g] = groupPipelineStages([
+      { id: "a", layer: 1 }, { id: "b", layer: 1 },
+    ]);
+    expect(isParallelLane(g)).toBe(true);
+  });
+
+  it("第 0 层全靠 needs 显式声明才折泳道", () => {
+    const [undeclared] = groupPipelineStages([
+      { id: "a", layer: 0 }, { id: "b", layer: 0 },
+    ]);
+    expect(isParallelLane(undeclared)).toBe(false);   // 默认未排依赖：平铺
+
+    const [declared] = groupPipelineStages([
+      { id: "a", layer: 0, needs_declared: true },
+      { id: "b", layer: 0, needs_declared: true },
+    ]);
+    expect(isParallelLane(declared)).toBe(true);      // 显式写 needs: []：要第一层并跑
+  });
+
+  it("段内只要有一个没声明过，就不折泳道（半个泳道比不折更误导）", () => {
+    const [g] = groupPipelineStages([
+      { id: "a", layer: 0, needs_declared: true }, { id: "b", layer: 0 },
+    ]);
+    expect(isParallelLane(g)).toBe(false);
+  });
+
+  it("单成员段永远不是泳道", () => {
+    const [g] = groupPipelineStages([{ id: "a", needs_declared: true }]);
+    expect(isParallelLane(g)).toBe(false);
   });
 });
 

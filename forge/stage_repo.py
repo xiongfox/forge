@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .stage_constants import _IGNORE_DIRS, _SOURCE_EXTS, _ORCH_KEYWORDS
+from .ledger.outline import compact, file_outline, wants_methods
 
 # ============ 代码库注入预算（窗口感知）============
 # 事故背景（2026-11-15）：本模块曾把 source_chars=40000 的源码 + 300 条文件路径 + README
@@ -28,6 +29,46 @@ from .stage_constants import _IGNORE_DIRS, _SOURCE_EXTS, _ORCH_KEYWORDS
 # 其余 23,960 字符（模板 8,969 + 技能 12,272 + 需求/台账/规范等）≈ 18,000 tokens
 # —— 中文模板与技能文档几乎 1 token/字，比按字符数估算密得多，不要低估这一项。
 FIXED_PROMPT_TOKENS = 18_000
+
+
+def _evidence_rank(rel: str) -> int:
+    """可引用清单的排序权重（越小越先占预算）。
+
+    为什么按命名分档而不是按内容排序：预算只够覆盖几十个文件，必须保证**会被写进
+    交互表「证据」的那些文件**先占位。实测反例：按命名一刀切时，`jy-ass-common` 下
+    几十个内部 Facade + DTO 把预算吃光，真正跨系统调用的 `IAssTaskRpcService.java`
+    （在 `jy-ass-client` 模块）连行号都排不进去。
+
+    分档依据是「跨系统契约相关度」：
+      0 跨系统调用点 / MQ：rpc、feign、client、producer、consumer、listener
+      1 REST 提供方：controller
+      2 常量 / 枚举（topic、状态码这类会被直接引用）
+      3 传输对象：dto / req / resp / message / event / vo / bo
+      4 同系统内部 Facade（内部调用，通常不进交互表）
+      5 Service 实现
+      6 其它
+    """
+    low = (rel or "").lower()
+    name = low.rsplit("/", 1)[-1]
+    # 框架自带的监听器 / 客户端不是业务契约，别占 0 档
+    if any(k in name for k in ("log4j", "contextlistener", "servlet", "spring")):
+        return 6
+    # 传输对象先判：`AfterSaleCloudRpcDto` 名字里带 rpc，但它是 DTO 不是调用点——
+    # 先判 rpc 会让几十个 `*RpcDto` 把 0 档占满，真正的 `IAssTaskRpcService` 反而进不来。
+    if any(k in name for k in ("dto", "req", "resp", "request", "response",
+                               "message", "event", "vo", "bo", "param", "query")):
+        return 3
+    if any(k in name for k in ("rpc", "feign", "client", "producer", "consumer", "listener")):
+        return 0
+    if "controller" in name:
+        return 1
+    if "constant" in low or "/enum" in low or name.endswith(("constants.java", "enum.java")):
+        return 2
+    if "facade" in name:
+        return 4
+    if "service" in name:
+        return 5
+    return 6
 # 仓库段落占「扣除固定注入后剩余预算」的比例：留 45% 余量吸收估算误差与阶段差异
 # （code_changes、上游文档等注入量随阶段变化），宁可少注入也不要再撞窗口。
 REPO_CONTEXT_SHARE = 0.55
@@ -191,6 +232,23 @@ class StageRepoMixin:
         except Exception:
             return ""
         lines = text.splitlines()
+
+        # 行号随摘录一起输出（L<真实行号>: <源码>）：模型必须写「证据：<相对路径>:<行号>」，
+        # 只能用它在上下文里**亲眼看到的行号**——摘录若只有裸代码、不带行号，模型只能猜，
+        # 猜出来的行号必然臆造。跳行处仍用「…」占位（不占行号）。
+        def _emit(i: int) -> str:
+            return f"L{i + 1}: {lines[i]}"
+
+        def _finish(out: List[str]) -> str:
+            """行号让每行变长，超预算时删中间整行（保首尾：类声明 / 收尾方法常在两端）。"""
+            joined = "\n".join(out)
+            if len(joined) <= max_chars:
+                return joined
+            keep = list(out)
+            while len("\n".join(keep)) > max_chars and len(keep) > 2:
+                del keep[len(keep) // 2]
+            return "\n".join(keep)[:max_chars]
+
         core: List[int] = []
         for i, line in enumerate(lines):
             low = line.lower()
@@ -216,11 +274,9 @@ class StageRepoMixin:
             for i in sorted(keep):
                 if i != prev + 1:
                     out.append("…")
-                out.append(lines[i])
+                out.append(_emit(i))
                 prev = i
-            joined = "\n".join(out)
-            if len(joined) <= max_chars:
-                return joined
+            return _finish(out)
         # 预算不够：对命中行做**分段抽样**，保证文件首尾都有代表。
         # 签名行与关键词行分开抽样并各占配额：签名行是能力清单（退款/查询/关闭都在这里），
         # 一次性混排会被关键词行挤掉，模型就又看不到 refund 方法了。
@@ -250,14 +306,15 @@ class StageRepoMixin:
         for i in picked_idx:
             if i != prev + 1:
                 out.append("…")
-            out.append(lines[i])
+            out.append(_emit(i))
             prev = i
-        return "\n".join(out)[:max_chars]
+        return _finish(out)
 
     @staticmethod
     def _repo_summary(path: Path, tokens=None, max_tree: int = None, readme_chars: int = None,
                       source_chars: int = None, per_file_chars: int = None,
-                      budget_chars: int = None, feature_tokens=None) -> str:
+                      budget_chars: int = None, feature_tokens=None,
+                      line_index: bool = True) -> str:
         """提取仓库现状素材：递归文件清单 + README 摘要 + 与需求相关的关键源码片段。
 
         全部有界，避免撑爆提示词；源码按「需求关键词命中数」排序，优先注入最相关的文件，
@@ -274,6 +331,12 @@ class StageRepoMixin:
         必须与 tokens 分开：tokens 含需求正文里几十个泛词（pay / service / 订单 …），
         拿它去匹配路径会把 `ApiWikiService`、`apiclient_cert.p12` 这类无关类也算成
         「与本需求相关且已实现」，摘要直接失去意义。源码内容打分仍用 tokens（宽召回没错）。
+
+        line_index=False：跳过 1.8) 的「可引用文件 + 声明行号索引」两段。
+        调用方已注入 `{code_facts}`（代码事实清单，同样给路径 + 行号 + 符号，且逐条核验过）
+        时必须关掉，否则同一份「可抄的行号」在提示词里出现两遍：① 双份语义（一处说
+        「从这段选」一处说「只能从这里抄」）会让模型挑宽松的那个；② 白吃仓库段 18% 预算。
+        路径「仅证明存在」那段也一并省掉——事实清单的 ② 层就是它。
         """
         budget = int(budget_chars) if budget_chars else 0
         tokens = tokens or []
@@ -403,34 +466,73 @@ class StageRepoMixin:
                 break
             _add(f"    [特征包] {rel}")
 
-        # 1.8) 真实源码路径白名单：让模型写「证据：<相对路径>」时有真实路径可对照，
-        #      从源头减少臆造（2026-11-19：模型编造 jy-oms-service/...PayResultNotifyDto.java
-        #      这类不存在的路径，research 门禁只能事后拦，入账前已污染产出）。
-        #      独立于目录树（tree 含非源码且按顶层轮转，小预算下源码路径列不全）。
-        #      用独立小预算切片，全部经 _add 计入 used → 源码段自动让位，总注入仍受 budget 硬约束。
-        if all_sources and not _full():
-            evidence_cap = int(budget * 0.12) if budget else 0
-            evidence_limit = 400  # 无预算（云模型）时的条数上限，避免白名单本身注入爆炸
-            _ev_used = 0
-            _ev_shown = 0
-            _ev_lines: List[str] = []
-            for rel in all_sources:
-                cost = len(rel) + 5  # 缩进 4 + 换行
+        # 1.8) 可引用源码清单 + **声明行号索引**：让模型写「证据：<相对路径>:<行号>」时有
+        #      真实路径**和真实行号**可对照，从源头减少臆造（2026-11-19：模型编造
+        #      jy-oms-service/...PayResultNotifyDto.java 这类不存在的路径，research 门禁只能事后拦）。
+        #      2026-12-02 用户要求「运行环节凡是涉及代码引用，都要把行号算出来」：只给路径不够——
+        #      行号过去只能抄「关键源码片段」，而片段受预算限制只覆盖少数文件，引用到片段之外的
+        #      文件就必然缺行号、被门禁打回，重跑还是同一个错。这里给文件附上它自己的
+        #      「类 / 方法 / 常量 → 声明行」，模型边写边抄，一次就能写对。
+        #
+        #      两段式（很重要）：带 `←` 的那段是「可引用」——路径 + 行号都在，能直接写证据；
+        #      不带 `←` 的那段只是「这些文件确实存在」，**不可引用为证据**（没有行号可用）。
+        #      这样「凡是写证据的引用都带行号」才有保证，而不是靠模型自觉。
+        if all_sources and not _full() and line_index:
+            # 行号索引比纯路径占空间，切片比例从 0.12 提到 0.18；纯路径段压到 0.05
+            lino_cap = int(budget * 0.18) if budget else 0
+            path_cap = int(budget * 0.05) if budget else 0
+            lino_no_budget_max = 120      # 无预算（云模型）时带行号的条数上限
+            path_no_budget_max = 160      # 无预算时纯路径条数上限
+            lino_lines: List[str] = []
+            path_lines: List[str] = []
+            lino_used = path_used = 0
+            lino_n = path_n = 0
+            # 契约型文件优先占预算：接口 / Controller / Client / MQ 才是会被写进交互表
+            # 「证据」的文件；DTO 次之；纯实现类 / 工具类最后，被截掉也不可惜。
+            for rel in sorted(all_sources, key=lambda r: (_evidence_rank(r), r)):
+                entry = f"    {rel}"
+                cmp_s = ""
+                # 可引用段预算已满就别再读文件算大纲：剩下的必然进「仅证明存在」段，
+                # 那里不需要行号，白读几十个文件只会拖慢运行前的准备。
+                lino_room_left = (lino_used < lino_cap) if budget else (lino_n < lino_no_budget_max)
+                if lino_room_left:
+                    try:
+                        _ol = file_outline(path / rel)
+                        cmp_s = compact(_ol) if wants_methods(rel) else compact(_ol, max_methods=0)
+                    except Exception:
+                        cmp_s = ""
+                if cmp_s:
+                    full = f"{entry}  ← {cmp_s}"
+                    cost = len(full) + 1
+                    room = (lino_used + cost <= lino_cap) if budget else (lino_n < lino_no_budget_max)
+                    if room:
+                        lino_lines.append(full)
+                        lino_used += cost
+                        lino_n += 1
+                        continue
+                cost = len(entry) + 1
                 if budget:
-                    if _ev_used + cost > evidence_cap:
-                        _ev_lines.append("    …（白名单达预算上限，其余路径请用 grep 在仓库中核对）")
+                    if path_used + cost > path_cap:
+                        path_lines.append("    …（其余路径略，请用 grep 在仓库中核对）")
                         break
-                elif _ev_shown >= evidence_limit:
-                    _ev_lines.append(f"    …（白名单仅列前 {evidence_limit} 条，其余请用 grep 核对）")
+                elif path_n >= path_no_budget_max:
+                    path_lines.append(f"    …（仅列前 {path_no_budget_max} 条，其余请用 grep 核对）")
                     break
-                _ev_lines.append(f"    {rel}")
-                _ev_used += cost
-                _ev_shown += 1
-            if _ev_shown:
-                _add("  真实源码路径白名单（写「证据：<相对路径>:<类名/方法>」时，路径须从此处"
-                     "或下方关键源码标题中选用，必须是真实存在的相对路径；"
-                     "对端系统代码未注入，对端侧请标「待对端调研确认」而不要编路径）:")
-                for line in _ev_lines:
+                path_lines.append(entry)
+                path_used += cost
+                path_n += 1
+            if lino_lines:
+                _add("  可引用文件 + 声明行号索引【写证据只能用这一段】（`←` 后是该文件里类 / 方法 / "
+                     "常量的**真实声明行号**，写「证据：<相对路径>:<行号>(符号)」时路径从这里选、"
+                     "行号从 `←` 后抄，与关键源码的 `L<n>:` 等价；系统会核①文件真实②行号不越界"
+                     "③该行确有该符号，缺行号或编行号判臆造；符号括号里：接口写方法名，"
+                     "DTO / 实体写类名；对端系统代码未注入，对端侧请标「待对端调研确认」）:")
+                for line in lino_lines:
+                    _add(line)
+            if path_lines:
+                _add("  其余源码路径（只证明文件存在，**没有行号、不可引用为证据**；"
+                     "要引用它就先用 grep 取到行号，取不到就只写接口类名并标「方法签名待代码核对」）:")
+                for line in path_lines:
                     _add(line)
 
         # 2) README 摘要（预算吃紧时跳过——目录树与源码对判定优先级更高）
@@ -528,7 +630,14 @@ class StageRepoMixin:
             block: List[str] = [title]
             # 逐行按「缩进 4 + 换行」的真实成本累计：只按 chunk 字符数计会低估约 12%
             # （平均行长 40 → 每行 +5），多注入的文件量足以把预算再顶破一次。
-            for line in chunk.splitlines():
+            # 行号统一注入：命中摘录已带 L<n>:，文件头路径没有，按真实行号补上。
+            # 模型只有看到行号才能写出可核实的「证据：路径:行号」。
+            _LINO_RE = re.compile(r"^L\d+:")
+            for lineno, line in enumerate(chunk.splitlines(), 1):
+                if line.strip() == "…":
+                    pass                       # 跳行标记，不占行号
+                elif not _LINO_RE.match(line):  # 摘录已带 L<n>: 的不重复编号
+                    line = f"L{lineno}: {line}"
                 cost = len(line) + 5
                 if src_budget and src_used + acc + cost > src_budget:
                     break

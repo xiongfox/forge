@@ -217,13 +217,15 @@ def _research_env(tmp_path):
     return pay, order, source, inspect_research_interaction
 
 
-def test_research_gate_flags_fabricated_url(tmp_path):
+def test_research_gate_drops_fabricated_url_before_evaluation(tmp_path):
+    """前置关卡：类/方法核不到的假接口整条剔除，不进评估；全被剔除时给出准确提示。"""
     pay, order, source, inspect = _research_env(tmp_path)
     res = inspect(_research_doc("POST /notify/yeshang"), source, [order, pay],
                   require_evidence=True, require_direction=True)
     assert res["ok"] is False
-    assert any("找不到（疑似杜撰）" in i for i in res["issues"])
-    assert any("/notify/yeshang" in i for i in res["issues"])
+    assert res["entries"] == 0                       # 假条目已被 parse 前置关卡剔除
+    assert any("疑似杜撰" in i for i in res["issues"])
+    assert any("/notify/yeshang" in i for i in res["issues"])  # 提示带出被剔除的接口名
 
 
 def test_research_gate_accepts_real_endpoint(tmp_path):
@@ -239,6 +241,71 @@ def test_research_gate_allows_declared_new_endpoint(tmp_path):
     res = inspect(_research_doc("POST /notify/yeshang", "；新增（代码中尚无，待实现）"),
                   source, [order, pay], require_evidence=True, require_direction=True)
     assert not any("疑似杜撰" in i for i in res["issues"])
+
+
+def test_rpc_method_verified_to_method_level(tmp_path):
+    """RPC「接口类.方法」核到方法级：真方法过、按语义编的假方法打回。
+
+    真实事故（2026-11-23）：接口 IAfterSaleRpcService 真实存在，但产出按语义编出
+    `commitAfterSale` / `lackCommit`（真方法是 createAfterSale / saveAfterSaleLack）。
+    读不到方法签名时的合法退路是只写接口类名，判据不得误伤。
+    """
+    from forge.ledger import inspect_research_interaction
+
+    ass = _repo(tmp_path, "jy-ass-client", {
+        "src/main/java/com/jy/ass/client/aftersale/service/IAfterSaleRpcService.java": (
+            "package com.jy.ass.client.aftersale.service;\n"
+            "public interface IAfterSaleRpcService {\n"
+            "    ResponseModel saveAfterSaleLack(AfterSaleLackCommitRpcDto dto);\n"
+            "    ResponseModel createAfterSale(AfterSaleCloudRpcDto dto);\n"
+            "}\n"),
+    })
+    order = _repo(tmp_path, "jy-base-oms", {
+        "order-core/src/main/java/com/x/order/client/PayClient.java":
+            "package com.x.order.client;\npublic interface PayClient {}\n",
+    })
+    ass["name"] = "售后服务"
+    order["name"] = "订单系统"
+
+    def doc(iface):
+        return ("# 需求调研报告\n\n## 二、跨代码库数据交互\n\n"
+                "| 接口/事件 | 对端系统 | 契约要点 |\n| --- | --- | --- |\n"
+                f"| {iface} | 售后服务 | 字段：afterSaleCode；方向：订单系统 → 售后服务；"
+                "时机：缺发售后提交；证据：src/main/java/com/jy/ass/client/aftersale/"
+                "service/IAfterSaleRpcService.java |\n")
+
+    def gate(iface):
+        return inspect_research_interaction(doc(iface), order, [order, ass],
+                                            require_evidence=True, require_direction=True)
+
+    # 真方法：放过
+    assert not any("疑似杜撰" in i for i in gate("IAfterSaleRpcService.saveAfterSaleLack")["issues"])
+    # 假方法（本次事故）单独一份报告：整条剔除 → entries=0，给出带接口名的准确提示
+    fake = gate("IAfterSaleRpcService.lackCommit")
+    assert fake["ok"] is False
+    assert fake["entries"] == 0
+    hit = next(i for i in fake["issues"] if "lackCommit" in i and "疑似杜撰" in i)
+    assert "示例里的占位名" in hit
+    assert "真实 Producer/Consumer 类" in hit
+    # 真 + 假混合：假条目剔除、真条目保留，但报告整体不予通过（2026-11-23 第二轮）——
+    # 剔除必须上浮打回，否则用户看到的正文里假引用原样保留（截图事故根因）
+    mixed_doc = ("# 需求调研报告\n\n## 二、跨代码库数据交互\n\n"
+                 "| 接口/事件 | 对端系统 | 契约要点 |\n| --- | --- | --- |\n"
+                 "| IAfterSaleRpcService.saveAfterSaleLack | 售后服务 | 字段：afterSaleCode；"
+                 "方向：订单系统 → 售后服务；时机：缺发售后提交；证据：src/main/java/com/jy/ass/"
+                 "client/aftersale/service/IAfterSaleRpcService.java |\n"
+                 "| IAfterSaleRpcService.lackCommit | 售后服务 | 字段：afterSaleCode；"
+                 "方向：订单系统 → 售后服务；时机：编造；证据：src/main/java/com/jy/ass/"
+                 "client/aftersale/service/IAfterSaleRpcService.java |\n")
+    mixed = inspect_research_interaction(mixed_doc, order, [order, ass],
+                                         require_evidence=True, require_direction=True)
+    assert mixed["ok"] is False
+    assert mixed["entries"] == 1, mixed["issues"]       # 台账解析只剩真方法那条
+    assert any("lackCommit" in i and "疑似杜撰" in i for i in mixed["issues"])
+    # 读不到签名时的退路：只写类名（带不带标注）都不得误伤
+    assert not any("疑似杜撰" in i for i in gate("IAfterSaleRpcService")["issues"])
+    assert not any("疑似杜撰" in i
+                   for i in gate("IAfterSaleRpcService（方法签名待代码核对）")["issues"])
 
 
 # ---------------------------------------------------------------------------

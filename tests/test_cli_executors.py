@@ -166,7 +166,25 @@ def test_runner_wires_disable_tools_to_doc_mode():
     from forge.runners.runners_shell import RunnersShellMixin
 
     src = inspect.getsource(RunnersShellMixin._run_shell_stream)
-    assert "disable_tools=not edit_files" in src
+    # 2026-11-24 只读探索模式：doc 阶段默认仍全禁用，但显式传入只读集
+    # （allowed_tools 非空）时不全禁——否则 `--tools ""` 会覆盖 `--allowedTools`。
+    assert "disable_tools=not edit_files and not allowed_tools" in src
+
+
+def test_readonly_tools_declared_for_doc_exploration():
+    """doc 类阶段只读探索模式（2026-11-24）：claude/codebuddy 声明只读集；
+    工具名体系不可枚举的执行器（trae/dsh）必须为 None——回落旧行为而非猜名字。"""
+    assert get_executor("claude").readonly_tools == ("Read", "Grep", "Glob")
+    assert get_executor("codebuddy").readonly_tools == ("Read", "Grep", "Glob")
+    assert get_executor("trae").readonly_tools is None
+    assert get_executor("dsh").readonly_tools is None
+    # 只读集授权在 argv 里真实生效（csv 风格 codebuddy / repeat 风格 claude）
+    cb_argv = get_executor("codebuddy").build_argv(
+        "codebuddy", "P", allowed_tools=["Read", "Grep", "Glob"])
+    assert cb_argv[cb_argv.index("--allowedTools") + 1] == "Read,Grep,Glob"
+    cl_argv = get_executor("claude").build_argv(
+        "claude", "P", allowed_tools=["Read", "Grep"])
+    assert cl_argv.count("--allowedTools") == 2
 
 
 def test_tool_flag_styles_differ_per_cli():
@@ -504,3 +522,121 @@ def test_native_executor_default_model_is_empty_without_config():
     # 没配 executors.yaml 的 model 时留空（用 CLI 默认模型），绝不能拿 forge 的别名顶上
     for cid in ("codebuddy", "trae", "dsh"):
         assert get_executor(cid).default_model == ""
+
+
+# ===========================================================================
+# 7. 节点心跳能力上报（必须与 is_installed() 同源）
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_node_capabilities_use_bin_override_not_only_path(monkeypatch, tmp_path):
+    """节点自报能力必须读 executors.yaml 的 bin 覆盖。
+
+    只扫 PATH 裸名会把装在 nvm 等非 PATH 位置的 codebuddy / dsh 误报成未安装，
+    控制面按节点展示时就得到一份错清单。
+    """
+    from forge_agent.client import AgentClient
+
+    fake = tmp_path / "codebuddy"
+    fake.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake.chmod(0o755)
+    monkeypatch.setattr("forge.cli_executors._load_overrides",
+                        lambda: {"codebuddy": {"bin": str(fake)}})
+    monkeypatch.setattr("shutil.which", lambda name: None)
+
+    client = AgentClient("http://127.0.0.1:1", "t", "node_test")
+    try:
+        caps = client.capabilities({"repo": "/tmp/repo"})
+    finally:
+        await client.aclose()
+    assert "codebuddy" in caps["cli"]
+    assert "dsh" not in caps["cli"]
+    assert caps["repo_ids"] == ["repo"]
+
+
+@pytest.mark.asyncio
+async def test_node_capabilities_fall_back_to_path_without_registry(monkeypatch):
+    """节点独立部署、拿不到 forge 包时降级到裸名探测，但不能让心跳失败。"""
+    import builtins
+    from forge_agent.client import AgentClient
+
+    real_import = builtins.__import__
+
+    def _no_registry(name, *args, **kwargs):
+        if name == "forge.cli_executors":
+            raise ImportError("no registry")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _no_registry)
+    monkeypatch.setattr("shutil.which",
+                        lambda name: "/usr/bin/claude" if name == "claude" else None)
+
+    client = AgentClient("http://127.0.0.1:1", "t", "node_test")
+    try:
+        caps = client.capabilities({})
+    finally:
+        await client.aclose()
+    assert caps["cli"] == ["claude"]
+
+
+# ===========================================================================
+# 8. 执行器清单按节点查询（分离部署下 installed 不能以控制面机器为准）
+# ===========================================================================
+
+@pytest.fixture
+def executors_api(monkeypatch):
+    import forge.api.executors as api_mod
+
+    monkeypatch.setattr(api_mod, "describe_all", lambda: [
+        {"id": "claude", "installed": True, "executable": "/srv/bin/claude"},
+        {"id": "codebuddy", "installed": True, "executable": "/srv/bin/codebuddy"},
+        {"id": "dsh", "installed": True, "executable": "/srv/bin/dsh"},
+    ])
+    return api_mod
+
+
+@pytest.mark.asyncio
+async def test_executors_api_node_id_uses_node_capabilities(executors_api, monkeypatch):
+    class FakeDB:
+        async def get_agent_node(self, node_id):
+            return {"node_id": node_id, "capabilities": {"cli": ["codebuddy"]}}
+
+    monkeypatch.setattr(executors_api, "db", FakeDB())
+    out = await executors_api.api_executors(node_id="node1")
+    by_id = {e["id"]: e for e in out["executors"]}
+    assert by_id["codebuddy"]["installed"] is True
+    assert by_id["claude"]["installed"] is False
+    assert by_id["dsh"]["installed"] is False
+    # 节点本机路径不下发控制面
+    assert all(e["executable"] is None for e in out["executors"])
+    assert out["capability_source"] == "node:node1"
+    assert out["capabilities_reported"] is True
+
+
+@pytest.mark.asyncio
+async def test_executors_api_unreported_node_keeps_server_probe(executors_api, monkeypatch):
+    """节点还没心跳：不能把「没数据」伪装成「该节点一个 CLI 都没有」。"""
+    class FakeDB:
+        async def get_agent_node(self, node_id):
+            return {"node_id": node_id, "capabilities": {}}
+
+    monkeypatch.setattr(executors_api, "db", FakeDB())
+    out = await executors_api.api_executors(node_id="node1")
+    assert out["capability_source"] == "server"
+    assert out["capabilities_reported"] is False
+    assert all(e["installed"] is True for e in out["executors"])
+
+
+@pytest.mark.asyncio
+async def test_executors_api_unknown_node_returns_404(executors_api, monkeypatch):
+    from fastapi import HTTPException
+
+    class FakeDB:
+        async def get_agent_node(self, node_id):
+            return None
+
+    monkeypatch.setattr(executors_api, "db", FakeDB())
+    with pytest.raises(HTTPException) as exc:
+        await executors_api.api_executors(node_id="missing")
+    assert exc.value.status_code == 404
+    assert "missing" in str(exc.value.detail)

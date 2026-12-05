@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from .state import orchestrator, state, db, run_manager
 from .deps import _require_requirement_access, _require_admin
-from ..stage_config import LEDGER_MODE_LABELS, LEDGER_MODES
+from ..stage_config import (
+    FACTS_MODE_LABELS, FACTS_MODES, LEDGER_MODE_LABELS, LEDGER_MODES,
+)
 from ..store.common import norm_mid
 
 logger = logging.getLogger(__name__)
@@ -64,6 +66,16 @@ class PipelineLedgerModeReq(BaseModel):
     off / consume / require；空串或 None = 清除覆盖，回到阶段定义 / 全局默认口径。
     走覆盖记录（requirement_stage_overrides）而非改定义：内置阶段没有可写的定义，
     自定义阶段的定义属于「模板」，同一份模板被多个需求复用时不该被其中一个需求改掉。
+    """
+    stage_id: str
+    mode: Optional[str] = None
+
+
+class PipelineFactsModeReq(BaseModel):
+    """阶段级「代码事实清单」参与模式。
+
+    off / consume / strict；空串或 None = 清除覆盖，回到「阶段定义 > 全局默认」解析链。
+    与 ledger-mode 同走覆盖记录：改的是「本需求这个阶段」，不动共享模板里的阶段定义。
     """
     stage_id: str
     mode: Optional[str] = None
@@ -248,6 +260,11 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
             # 前端据此渲染「强制对齐 / 只读对齐 / 不涉及」三个可选项。
             "ledger_mode": d.get("ledger_mode"),
             "ledger_mode_declared": bool(ov.get("ledger_mode")),
+            # 代码事实清单参与模式：同样由 effective_pipeline 解析成生效值
+            # （需求级覆盖 > 阶段定义 > 全局默认），面板据此渲染「不注入 / 只注入 / 注入并核验」。
+            # 少了这份回显，需求级 facts_mode 覆盖就成了「写得进、读不出」的死配置。
+            "facts_mode": d.get("facts_mode"),
+            "facts_mode_declared": bool(ov.get("facts_mode")),
             "phases": d.get("phases") or [],
             "is_custom": sid in eff["custom"],
             "enabled": sid not in eff["disabled"],
@@ -296,6 +313,10 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
             "ledger_mode": orchestrator.ledger_mode(sid, {**d, **({
                 "ledger_mode": ov["ledger_mode"]} if ov.get("ledger_mode") else {})}),
             "ledger_mode_declared": bool(ov.get("ledger_mode")),
+            # 停用阶段同样现算清单模式：重新启用后按同一口径立刻生效（与 ledger 同律）
+            "facts_mode": orchestrator.facts_mode(sid, {**d, **({
+                "facts_mode": ov["facts_mode"]} if ov.get("facts_mode") else {})}),
+            "facts_mode_declared": bool(ov.get("facts_mode")),
             "phases": d.get("phases") or [],
             "is_custom": sid in eff["custom"],
             "enabled": False,
@@ -315,6 +336,14 @@ async def _pipeline_view(requirement_id: str) -> Dict[str, Any]:
             "source_stage": orchestrator.ledger_source_stage(),
             "modes": list(LEDGER_MODES),
             "labels": dict(LEDGER_MODE_LABELS),
+        },
+        # 代码事实清单全局口径：与 ledger 同律——全局关掉时阶段级模式一律不生效，
+        # 面板要据此把阶段开关显示成只读，而不是让人白配一轮。
+        "facts": {
+            "enabled": orchestrator.facts_enabled(),
+            "gate": orchestrator.facts_gate_enabled(),
+            "modes": list(FACTS_MODES),
+            "labels": dict(FACTS_MODE_LABELS),
         },
         "catalog": [
             {"id": s["id"], "order": s.get("order"), "name": s.get("name"),
@@ -600,6 +629,37 @@ async def set_stage_ledger_mode(requirement_id: str, body: PipelineLedgerModeReq
     return await _pipeline_view(requirement_id)
 
 
+# ---------------------------------------------------------------------------
+# 写：代码事实清单参与模式（流程编排里的阶段级开关）
+# ---------------------------------------------------------------------------
+@router.put("/api/requirements/{requirement_id}/pipeline/facts-mode")
+async def set_stage_facts_mode(requirement_id: str, body: PipelineFactsModeReq,
+                               request: Request):
+    """配置某阶段参与代码事实清单的模式（off / consume / strict）。
+
+    `strict` 才会在确认门里校「正文引用的路径 / 行号是否真存在」；`consume` 只注入清单，
+    `off` 连注入都没有。默认 consume：臆造引用在哪个阶段都可能出现，但把每个阶段都设成
+    strict 会让「规划里写一个准备新建的类」反复被打回，收益远小于噪声。
+
+    `mode` 为空 = 清除覆盖，回到「阶段定义 facts_mode > 全局默认」的解析链
+    （见 StageConfigMixin.facts_mode / ConfigService.facts_mode）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    eff = await orchestrator.effective_pipeline(requirement_id)
+    sid = body.stage_id
+    if sid not in orchestrator.stages and sid not in eff["custom"]:
+        raise HTTPException(status_code=400, detail=f"未知阶段: {sid}")
+    mode = str(body.mode or "").strip().lower()
+    if mode and mode not in FACTS_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"mode 只能是 {' / '.join(FACTS_MODES)}（留空 = 恢复默认）")
+    await db.save_stage_override(
+        requirement_id, sid, {"facts_mode": mode or None})
+    # 只改清单参与度，不动流程结构：无需 DAG 复算 / stale 重算
+    return await _pipeline_view(requirement_id)
+
+
 @router.post("/api/requirements/{requirement_id}/pipeline/needs/bulk")
 async def bulk_set_needs(requirement_id: str, body: PipelineNeedsBulkReq,
                          request: Request):
@@ -793,3 +853,64 @@ async def reset_pipeline(requirement_id: str, request: Request):
             pass
     await _validate_after_change(requirement_id, before)
     return await _pipeline_view(requirement_id)
+
+
+# ---------------------------------------------------------------------------
+# 重跑影响预览（只读）
+# ---------------------------------------------------------------------------
+@router.get("/api/requirements/{requirement_id}/stages/{stage_id}/rerun-impact")
+async def stage_rerun_impact(stage_id: str, requirement_id: str,
+                             codebase_id: Optional[str] = Query(None),
+                             request: Request = None):
+    """重跑某阶段前，先告诉他「会作废哪些下游」。
+
+    为什么需要（而不是让用户自己看流程图推）
+    ----------------------------------------
+    stale 传导是自动的、静默的：点完重跑，下游几条已确认的产出就被标脏了，界面上
+    只多一个徽章。用户往往在「下游怎么又变黄了」的时候才回头找原因，而此时已经跑完一轮。
+    这类「后果不可见」在 forge 的判据体系里算缺陷——可见性必须与门禁同源（同一张依赖图、
+    同一个 `downstream_ids`、同一条 `has output` 判据），不能前端按 order 索引自己切。
+
+    **纯只读**：不写 stale、不动状态、不触发任何门禁。真正的标脏仍只由
+    `gate_service.mark_downstream_stale` 在重跑/编辑发生时执行（唯一写入口）。
+    """
+    await _require_requirement_access(request, requirement_id)
+    eff = await orchestrator.effective_pipeline(requirement_id)
+    stages, order = eff["stages"], eff["order"]
+    if stage_id not in stages:
+        raise HTTPException(status_code=404,
+                            detail=f"阶段不存在或已停用：{stage_id}")
+    down_ids = orchestrator.downstream_ids(stages, order, stage_id)
+
+    # 与列表页同一口径取状态：本系统有独立产出取本系统，否则回落共享记录。
+    states = (await state.list_states_for_system(requirement_id, codebase_id)
+              if hasattr(state, "list_states_for_system") else {})
+    items: List[Dict[str, Any]] = []
+    for sid in down_ids:
+        rec = states.get(sid) or {}
+        has_output = bool(rec.get("draft_content") or rec.get("confirmed_content"))
+        items.append({
+            "stage": sid,
+            "name": (stages.get(sid) or {}).get("name") or sid,
+            "order": (stages.get(sid) or {}).get("order"),
+            "status": rec.get("status") or "pending",
+            "has_output": has_output,
+            "already_stale": bool(rec.get("stale")),
+            "stale_from": rec.get("stale_from"),
+            # 判据与 `mark_downstream_stale` 逐字对齐：只有「已有产出且当前没被标脏」的
+            # 下游会在重跑后新增一条 stale。已 stale 的不重复计数（重复点重跑不该让
+            # 影响数变大，否则用户会以为越跑越糟）。
+            "will_mark_stale": has_output and not rec.get("stale"),
+        })
+    newly = [i for i in items if i["will_mark_stale"]]
+    return {
+        "stage": stage_id,
+        "stage_name": (stages.get(stage_id) or {}).get("name") or stage_id,
+        "codebase_id": codebase_id,
+        "downstream": items,
+        "will_mark_stale": [i["stage"] for i in newly],
+        "impact_count": len(newly),
+        "confirmed_count": len([i for i in newly if i["status"] == "confirmed"]),
+        "note": ("重跑本阶段会把上述已产出下游标记为「需重跑+重确认」（不改状态、不删产出）；"
+                 "当前未被标脏的下游才会新增标记。"),
+    }

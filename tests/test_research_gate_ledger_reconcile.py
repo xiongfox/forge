@@ -43,7 +43,7 @@ RESEARCH_NO_DIRECTION = """# 需求调研报告
 
 | 接口 / 事件 | 对端系统 | 契约要点 |
 | --- | --- | --- |
-| balanceQuery | 订单系统 | 字段：cardNo/cardSecret（余额查询请求）；证据：pay-core/src/main/java/com/x/pay/controller/BalanceQueryController.java、order-core/src/main/java/com/x/order/dto/BalanceQueryReq.java |
+| balanceQuery | 订单系统 | 字段：cardNo/cardSecret（余额查询请求）；证据：pay-core/src/main/java/com/x/pay/controller/BalanceQueryController.java:1、order-core/src/main/java/com/x/order/dto/BalanceQueryReq.java:1 |
 
 ## 三、业务影响范围
 

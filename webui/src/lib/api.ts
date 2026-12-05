@@ -23,6 +23,17 @@ export interface Requirement {
   collaborators?: string[];
   // intake 澄清轮：独立于 content 的澄清字段（创建「标题型需求」时自动生成）。
   clarification?: Clarification;
+  // ---- 需求生命周期字段（open / closed / archived）----
+  // owner：需求负责人（users 表 record id，如 users:admin）
+  owner?: string;
+  // priority：优先级（normal / high / urgent，默认 normal）
+  priority?: string;
+  // due：截止日期（YYYY-MM-DD），无则未设
+  due?: string;
+  // status：open（进行中）/ closed（已关闭）/ archived（已归档，软删）
+  status?: string;
+  // closed_reason：关闭 / 归档原因
+  closed_reason?: string;
 }
 
 /** intake 澄清轮字段：questions 为题，answers 为 {key: 文本}，status=pending/answered/skipped。 */
@@ -131,6 +142,11 @@ export interface RunSummary {
   finished_at?: string | null;
   /** 耗时（毫秒）；起止时间缺失时为 null，不猜不填 0 */
   duration_ms?: number | null;
+  /**
+   * 本次运行有几条产出被判并发冲突（正文留在「待决」版本、没进当前版本）。
+   * 由服务端落库时回填——执行面不知道自己跑的时候别人也跑过。缺省 0。
+   */
+  result_conflicts?: number | null;
 }
 
 export interface StageInfo {
@@ -388,6 +404,10 @@ export interface PendingItem {
   scope_key?: string;
   // 可自定义提示（非必填）：建议值可一键采纳，也可填自定义值覆盖
   custom_hint?: string;
+  // 来源绑定（pending_scope=requirement 的需求级聚合才有）：条目产自其它代码库绑定，
+  // 确认动作须路由到该绑定；当前绑定 / 绑定级阶段的条目无此字段。
+  codebase_id?: string;
+  codebase_name?: string;
 }
 
 // 绑定代码库的本地实况（后端算，不是存的）。
@@ -482,6 +502,17 @@ export interface LedgerEntry {
   blocking?: boolean;               // 是否拦门禁（悬空条目不拦）
   confidence?: "both_sides_code" | "adjudicated" | "single_side" | "conflict";
   missing?: string[];               // 还差什么才能自动闭环（方向 / 某侧代码依据 / 某维度待确认）
+  // 契约要点结构化（后端只读派生，正文被编辑后自动跟随）：
+  //   dims      = 跨侧合并的「维度 → 值」（字段 / 方向 / 时机 / 幂等 / 补偿 / 接口 / 证据）
+  //   divergent = 两侧同维度但说法不同（异步 vs 同步这类，是施工会踩的坑）
+  //   missing   = structured=true 时缺的必备维度（提示补写，不拦门禁）
+  //   structured= false 表示正文没按「维度：值」写——那不是「缺所有维度」，别据此告警
+  contract?: {
+    dims: Record<string, string[]>;
+    divergent: { dim: string; values: string[] }[];
+    missing: string[];
+    structured: boolean;
+  };
   both_sides_code?: boolean;        // 双方系统代码都已佐证
   // 接口声明能否在绑定代码库里核到：true=核到；false=所有可查库都没有（疑似杜撰）；
   // null/缺省=无法判定（库未 clone / 识别不出接口形态）。false 时不自动闭环、不可施工式采用。
@@ -553,6 +584,45 @@ export interface LedgerSuspect {
   shared: string[];
   reason: string;
 }
+
+/**
+ * 代码反查出的「台账漏写」交互。
+ *
+ * 事实来自代码（`@FeignClient` 的映射方法 / 同名 topic 的生产者与消费者），
+ * 而不是模型自述；对端必须能解析成**另一个绑定系统**才会出现在这里。
+ * 只提示、不拦门禁：Feign 的服务名常是注册中心名（`order-service`），
+ * 与仓库名（`t-order`）对不上时无法判定，宁可不报。
+ */
+export interface LedgerUnregisteredItem {
+  kind: "rest" | "mq";
+  role?: string;
+  iface: string;
+  topic?: string;
+  file?: string;
+  caller: string;
+  caller_id: string;
+  callee: string;
+  callee_id: string;
+  evidence: string;
+  /** missing = 台账完全没记；reversed = 记了但方向相反 */
+  status: "missing" | "reversed";
+  reverse_entry?: string;
+}
+
+export interface LedgerUnregistered {
+  items: LedgerUnregisteredItem[];
+  total: number;
+  /** 超出展示上限的条数（不静默丢弃） */
+  truncated: number;
+  /** 本次真正扫过的库（有本地目录） */
+  scanned: string[];
+  /** 没有本地目录、无法反查的库 */
+  skipped: string[];
+  /** Feign 服务名落不到绑定系统的次数（一条交互一个） */
+  unresolved_peer: number;
+  generated_at: string;
+}
+
 
 export interface InteractionLedger {
   enabled: boolean;
@@ -1353,11 +1423,23 @@ export const api = {
     return d.snapshot as ReferenceSnapshot;
   },
 
-  createRequirement: async (title: string, content: string, collaborators?: string[]) => {
+  createRequirement: async (
+    title: string,
+    content: string,
+    collaborators?: string[],
+    lifecycle?: { owner?: string; priority?: string; due?: string },
+  ) => {
     const r = await fetch("/api/requirements", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, content, collaborators: collaborators ?? [] }),
+      body: JSON.stringify({
+        title,
+        content,
+        collaborators: collaborators ?? [],
+        owner: lifecycle?.owner,
+        priority: lifecycle?.priority,
+        due: lifecycle?.due,
+      }),
     });
     if (!r.ok) throw new Error(await errDetail(r, `创建需求失败 ${r.status}`));
     return (await r.json()).requirement as Requirement;
@@ -1369,14 +1451,66 @@ export const api = {
     content: string,
     references?: RequirementReference[],
     collaborators?: string[],
+    lifecycle?: { owner?: string; priority?: string; due?: string; status?: string; closed_reason?: string },
   ) => {
     const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title, content, references, collaborators }),
+      body: JSON.stringify({
+        title,
+        content,
+        references,
+        collaborators,
+        owner: lifecycle?.owner,
+        priority: lifecycle?.priority,
+        due: lifecycle?.due,
+        status: lifecycle?.status,
+        closed_reason: lifecycle?.closed_reason,
+      }),
     });
     if (!r.ok) throw new Error(await errDetail(r, `更新需求失败 ${r.status}`));
     return (await r.json()).requirement as Requirement;
+  },
+
+  // 只更新生命周期字段（status / closed_reason 等），不触碰标题与正文。
+  // 用于「关闭 / 重开需求」这类不涉及内容编辑的动作，避免误清空标题正文。
+  setRequirementStatus: async (
+    requirementId: string,
+    patch: { status?: string; closed_reason?: string },
+  ) => {
+    const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: patch.status, closed_reason: patch.closed_reason }),
+    });
+    if (!r.ok) throw new Error(await errDetail(r, `更新需求状态失败 ${r.status}`));
+    return (await r.json()).requirement as Requirement;
+  },
+
+  // 软删（归档）：默认 status=archived，保留全部关联数据，可从回收站恢复。
+  archiveRequirement: async (requirementId: string, reason?: string) => {
+    const qs = reason ? `?reason=${encodeURIComponent(reason)}` : "";
+    const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}${qs}`, {
+      method: "DELETE",
+    });
+    if (!r.ok) throw new Error(await errDetail(r, `归档需求失败 ${r.status}`));
+    return (await r.json()) as { success: boolean; id: string; archived: boolean; status?: string; closed_reason?: string };
+  },
+
+  // 从回收站恢复被软删的需求（status 回 open）。
+  restoreRequirement: async (requirementId: string) => {
+    const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}/restore`, {
+      method: "POST",
+    });
+    if (!r.ok) throw new Error(await errDetail(r, `恢复需求失败 ${r.status}`));
+    return (await r.json()) as { success: boolean; id: string; restored: boolean; status?: string };
+  },
+
+  // 回收站：列出全部软删（status=archived）需求，按归档时间倒序。
+  listArchivedRequirements: async () => {
+    const r = await fetch("/api/requirements/archived");
+    if (!r.ok) throw new Error(await errDetail(r, `加载回收站失败 ${r.status}`));
+    return (await r.json()).requirements as Requirement[];
   },
 
   // intake 澄清轮：提交答案（answers 为 {key: 文本}）或跳过（skip=true）。
@@ -1529,6 +1663,20 @@ export const api = {
     };
   },
 
+  // 查询该 (需求, 阶段, 系统) 当前进行中的 **Agent 任务**；没有则返回 null（404）。
+  //
+  // 为什么单独一条：前端订阅的就是 Agent 任务通道，判断「后端还在跑吗」必须问同一个
+  // 来源。`getStageRunStatus` 读的是本机 `run_manager` 的内存会话（旧的本地执行通道），
+  // 两者互不可见——拿它去判「要不要续看」只会得到一对永远矛盾的答案。
+  getActiveTask: async (stage: string, requirementId: string, codebaseId?: string | null) => {
+    const p = new URLSearchParams({ requirement_id: requirementId, stage });
+    if (codebaseId) p.set("codebase_id", codebaseId);
+    const r = await fetch(`/api/agent/tasks/active?${p.toString()}`);
+    if (!r.ok) return null;   // 404 = 没有进行中的任务（常态，不是错误）
+    const d = await r.json().catch(() => null);
+    return d && d.task_id ? (d as { task_id: string; status?: string }) : null;
+  },
+
   // ---------------------------------------------------------------
   // 阶段间并行（跨系统扇出）：一次在多个绑定系统上启动同一阶段
   // ---------------------------------------------------------------
@@ -1590,14 +1738,29 @@ export const api = {
         (codebaseId ? `&codebase_id=${encodeURIComponent(codebaseId)}` : "")
     ).then((d) => ({ status: d.status as StageStatus, content: d.content as string | null })),
 
-  confirm: async (requirementId: string, stage: string, codebaseId?: string | null, exemptReason?: string | null) => {
+  confirm: async (requirementId: string, stage: string, codebaseId?: string | null,
+                  exemptReason?: string | null,
+                  acceptVerdictReason?: string | null,
+                  acceptRefsReason?: string | null) => {
     const r = await fetch(
       `/api/stage/confirm/${stage}?requirement_id=${encodeURIComponent(requirementId)}` +
         (codebaseId ? `&codebase_id=${encodeURIComponent(codebaseId)}` : ""),
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(exemptReason ? { by: "human", exempt_reason: exemptReason } : { by: "human" }),
+        // 三个带责放行字段互斥：反思豁免发 exempt_reason，结论值放行发 accept_verdict，
+        // 代码引用放行发 accept_refs（后端分别留痕 confirm_exemptions / verdict_ack /
+        // code_facts_ack）。每一个都只在「其余门禁全过」时才生效。
+        body: JSON.stringify({
+          by: "human",
+          ...(exemptReason ? { exempt_reason: exemptReason } : {}),
+          ...(acceptVerdictReason
+            ? { accept_verdict: true, accept_verdict_reason: acceptVerdictReason }
+            : {}),
+          ...(acceptRefsReason
+            ? { accept_refs: true, accept_refs_reason: acceptRefsReason }
+            : {}),
+        }),
       }
     );
     const body = await r.json().catch(() => ({}));
@@ -1659,11 +1822,17 @@ export const api = {
       providers: d.providers as ProviderInfo[],
     })),
 
-  listExecutors: () =>
-    jget("/api/executors").then((d) => ({
+  /**
+   * 执行器清单。传 nodeId 时 installed 取自该节点心跳上报的能力，
+   * 不传则是服务端本机探测——控制面 / 执行面分离部署下这两者不是同一台机器。
+   */
+  listExecutors: (nodeId?: string) =>
+    jget(`/api/executors${nodeId ? `?node_id=${encodeURIComponent(nodeId)}` : ""}`).then((d) => ({
       executors: (d.executors || []) as ExecutorInfo[],
       default: (d.default || "claude") as string,
       selfLabel: (d.self_label || "自研（内置模型）") as string,
+      capabilitySource: (d.capability_source || "server") as string,
+      capabilitiesReported: (d.capabilities_reported ?? null) as boolean | null,
     })),
 
   listModels: (name: string) =>
@@ -2081,6 +2250,17 @@ export const api = {
     );
     if (!r.ok) throw new Error(await errDetail(r, `读取交互契约台账失败 ${r.status}`));
     return (await r.json()) as InteractionLedger;
+  },
+
+  // 代码反查：代码里有、台账没记的跨系统交互（只读提示，不拦门禁）。
+  // 单独一个接口是因为要 walk 全部绑定仓库（后端按仓库缓存 600s）；
+  // force=true 强制重扫——刚补完代码 / 切过分支时用。
+  getUnregisteredInteractions: async (requirementId: string, force = false) => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/interaction-ledger/unregistered?force=${force ? "true" : "false"}`
+    );
+    if (!r.ok) throw new Error(await errDetail(r, `反查漏写交互失败 ${r.status}`));
+    return (await r.json()) as LedgerUnregistered;
   },
 
   ingestInteractionLedger: async (requirementId: string, force = false) => {

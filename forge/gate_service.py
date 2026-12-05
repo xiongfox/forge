@@ -29,12 +29,17 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from .ledger.regression import compare as compare_contracts
-from .stage_config import (BUILD_STAGE_ID, CONTRACT_REGRESSION_KEY, LEDGER_MODE_OFF,
+from .stage_config import (BUILD_STAGE_ID, CONTRACT_REGRESSION_KEY,
+                           DOC_REFERENCE_ACK_KEY, DOC_REFERENCE_KEY,
+                           FACTS_MODE_OFF, FACTS_MODE_STRICT, FACTS_STAMP_KEY,
+                           LEDGER_MODE_OFF,
                            LEDGER_PROVISIONAL_KEY,
                            LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, RESEARCH_SECTIONS_KEY,
-                           REFLECTION_GATE_KEY, REFLECTION_STALE_KEY)
+                           REFLECTION_GATE_KEY, REFLECTION_STALE_KEY,
+                           VERDICT_ACK_KEY, VERDICT_GATE_KEY)
 from .stage_config import BUILD_CHANGE_KEY
 from .stage_sections import validate_required_sections
+from .stage_verdict import evaluate_verdict
 from .stage_store import _sys_suffix
 
 logger = logging.getLogger(__name__)
@@ -47,9 +52,11 @@ SELF_GATE_KEYS = {
     LEDGER_PROVISIONAL_KEY: "跨系统交互契约（待定稿）",
     LEDGER_RESEARCH_FORMAT_KEY: "研究产出的跨系统交互清单",
     RESEARCH_SECTIONS_KEY: "章节契约（必备章节）",
+    VERDICT_GATE_KEY: "结论值门禁",
     REFLECTION_GATE_KEY: "验收反思",
     CONTRACT_REGRESSION_KEY: "构建后契约回归核验",
     BUILD_CHANGE_KEY: "构建变更一致性",
+    DOC_REFERENCE_KEY: "代码引用完整性",
 }
 # 兼容旧名（多个模块 import 了这个私有常量）
 _SELF_GATE_KEYS = SELF_GATE_KEYS
@@ -86,6 +93,8 @@ def gate_input_fingerprint(states: Dict[tuple, Dict[str, Any]],
             "reflection": state.get("reflection"),
             "stale": bool(state.get(REFLECTION_STALE_KEY)),
             "changed_files": state.get("changed_files"),
+            # 注入水位线有没有记上，直接决定引用门禁判不判（存量豁免），必须进指纹
+            "facts_stamp": bool(state.get(FACTS_STAMP_KEY)),
         }
         h.update(json.dumps(slice_, sort_keys=True, ensure_ascii=False,
                             default=str).encode("utf-8"))
@@ -172,6 +181,7 @@ class GateService:
 
     def __init__(self, state=None, pipeline=None, config=None,
                  extract_pending_items: Optional[Callable] = None,
+                 derive_pending_items: Optional[Callable] = None,
                  get_own_pending: Optional[Callable] = None,
                  filter_stale_ledger_items: Optional[Callable] = None,
                  check_ledger_gate: Optional[Callable] = None,
@@ -179,11 +189,17 @@ class GateService:
                  get_ledger_entries: Optional[Callable] = None,
                  ledger_bindings: Optional[Callable] = None,
                  sync_ledger_from_research: Optional[Callable] = None,
-                 finalize_ledger_if_frozen: Optional[Callable] = None):
+                 finalize_ledger_if_frozen: Optional[Callable] = None,
+                 derive_code_facts: Optional[Callable] = None,
+                 absorb_facts_build: Optional[Callable] = None,
+                 check_doc_references: Optional[Callable] = None):
         self._state = state
         self._pipeline = pipeline
         self._config = config
         self._extract_pending_items = extract_pending_items
+        # 门禁判据（2026-12-01）：只认 human_confirmed_items，文档勾选不算确认。
+        # 未注入时回落旧 extract_pending_items（仅 `- [ ]`），行为退化为历史口径。
+        self._derive_pending_items = derive_pending_items
         self._get_own_pending = get_own_pending
         self._filter_stale = filter_stale_ledger_items
         self._check_ledger_gate = check_ledger_gate
@@ -192,6 +208,13 @@ class GateService:
         self._ledger_bindings = ledger_bindings
         self._sync_ledger = sync_ledger_from_research
         self._finalize_ledger = finalize_ledger_if_frozen
+        # 代码事实清单物化入口（在 CodeFactsService 里，这里只在来源阶段确认后唤起一次）
+        self._derive_facts = derive_code_facts
+        # 产出正文的代码引用三态判定入口（同样在 CodeFactsService 里）
+        self._check_doc_refs = check_doc_references
+        # 构建合入后的清单增量同步入口（新增升格 / 删除失效传导）。
+        # 存成 `_fn` 后缀：实例属性若与方法 `_absorb_facts_build` 同名会把方法盖掉。
+        self._absorb_facts_build_fn = absorb_facts_build
 
     # ============ 确认门校验 ============
     async def check_gate(self, requirement_id: str, stage_id: str,
@@ -272,8 +295,14 @@ class GateService:
                   or (all_states.get((up, "")) if cb else None)
                   or {})
             content = st.get("draft_content") or st.get("confirmed_content") or ""
-            items = (self._extract_pending_items(content)
-                     if callable(self._extract_pending_items) else [])
+            if callable(self._derive_pending_items):
+                # 与 get_own_pending 同判据：只认人工确认痕（含模型自勾选 /
+                # 自写「已确认事项」的条目），文档勾选状态不作为确认依据。
+                items = (self._derive_pending_items(
+                    content, st.get("human_confirmed_items")) if content else [])
+            else:
+                items = (self._extract_pending_items(content)
+                         if callable(self._extract_pending_items) else [])
             if items and callable(self._filter_stale):
                 # 与 get_own_pending 同口径：指向已删除台账条目的「契约修订：[C-x]」
                 # 已无处置对象，不该继续把下游堵住（台账是动态的，清单一并动态）。
@@ -381,6 +410,72 @@ class GateService:
         report["codebase_id"] = codebase_id
         return report
 
+    # ============ 结论值门禁（读结论 / 通过率的“值”） ============
+    @staticmethod
+    def _verdict_gate(stage: Dict[str, Any],
+                      content: str) -> tuple:
+        """算结论值门禁：`(pending 条目 or None, 判定明细)`。
+
+        抽成静态纯函数：服务端两条路径（现算 / 消费节点结论）都要用，且不该各写一遍
+        「什么叫不合格」——判据唯一源是 `stage_verdict.evaluate_verdict`。
+        """
+        info = evaluate_verdict(stage, content)
+        if not info.get("blocking"):
+            return None, info
+        return ({
+            "name": "结论值门禁",
+            "items": [{"text": t} for t in info.get("items") or []],
+            "codes": info.get("codes") or [],
+            "conclusion": info.get("conclusion"),
+            "pass_rate": info.get("pass_rate"),
+            "min_pass_rate": info.get("min_pass_rate"),
+        }, info)
+
+    # ============ 代码引用完整性门禁（strict 阶段判臆造） ============
+    async def _refs_gate(self, requirement_id: str, stage_id: str,
+                         stage: Dict[str, Any],
+                         codebase_id: str = None) -> Optional[Dict[str, Any]]:
+        """strict 阶段正文的引用判定，返回 pending 条目或 `None`（不判）。**永不抛**。
+
+        四道「不判」闸门，少一道都会误杀，顺序即代价从低到高：
+          1) 全局 `code_facts.gate=false`，或本阶段 `facts_mode != strict`（只注入不拦）；
+          2) 本次产出**没有注入水位线**——它写作时手里没有可抄的真引用，事后判假等于追责；
+          3) 仓库读不到 / 清单为空 / 正文为空 → `checked=false`（口径见 facts/verify.py）；
+          4) 判假明细为空。
+        """
+        if not callable(self._check_doc_refs):
+            return None
+        try:
+            if not self._config.facts_strict_enabled():
+                return None
+            if self._config.facts_mode(stage_id, stage=stage) != FACTS_MODE_STRICT:
+                return None
+            state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
+            content = state.get("draft_content") or state.get("confirmed_content") or ""
+            if not content or not state.get(FACTS_STAMP_KEY):
+                return None
+            res = await self._check_doc_refs(requirement_id, stage_id=stage_id,
+                                             codebase_id=codebase_id, content=content,
+                                             stage=stage) or {}
+        except Exception as e:   # 判定链路故障不拦确认：门禁不能比产出更难用
+            logger.warning("代码引用判定失败（不拦确认）: %s", e)
+            return None
+        refs = res.get("fabricated") or []
+        if not res.get("checked") or not refs:
+            return None
+        return {
+            "name": "代码引用完整性",
+            "items": [{"text": f"{r.get('token') or ''}：{r.get('reason') or ''}"} for r in refs],
+            # 结构化明细：api/confirm.py 透传成 409 的 `refs`，反馈块据此回指正文
+            "refs": refs,
+            "fact_miss": res.get("fact_miss") or [],
+            "suspect": res.get("suspect") or [],
+            "counts": res.get("counts") or {},
+            "coverage": res.get("coverage"),
+            "truncated": res.get("truncated") or 0,
+            "granularity": res.get("granularity") or "",
+        }
+
     # ============ 阶段执行主入口 ============
 
     async def evaluate_confirm_gate(self, requirement_id: str, stage_id: str,
@@ -388,6 +483,10 @@ class GateService:
                                     by: str = None, exempt_reason: str = None,
                                     accept_regression: bool = False,
                                     accept_regression_reason: str = None,
+                                    accept_verdict: bool = False,
+                                    accept_verdict_reason: str = None,
+                                    accept_refs: bool = False,
+                                    accept_refs_reason: str = None,
                                     pending_override: Optional[dict] = None) -> Dict[str, Any]:
         """计算确认门判据（纯判据 + 豁免，不含任何写操作）。
 
@@ -395,7 +494,8 @@ class GateService:
         节点调用时不传豁免参数，得到原始门禁；服务端 confirm 传用户豁免参数。
         抛出 UpstreamPendingError / ValueError 的语义与 confirm_stage 历史行为完全一致
         （顺序不变、短路不变），保证 15 个门禁测试零漂移。
-        返回 {"stage", "state", "pending", "exemptions", "regression_ack"}。
+        返回 {"stage", "state", "pending", "exemptions", "regression_ack", "verdict",
+        "verdict_ack", "refs_ack"}。
 
         `pending_override`：双轨判据——confirm 端点拿到节点上报的有效门禁结论时，
         传入其 pending 还原，跳过服务端判据计算（只读结论）；为 None 时走原判据。
@@ -410,6 +510,9 @@ class GateService:
                 f"阶段 {stage_id} 不在当前需求的有效管道中（已停用或不存在），无法确认。")
         # 用有效定义：章节契约 / 反思策略等沿用原有字段，上游依赖取「按编排顺序」推导结果
         stage = eff["stages"][stage_id]
+        # 结论值判定的结论（供调用方展示「有条件通过」这类不阻塞的告警）。
+        # 双轨路径（消费节点上报结论）下服务端不重算，保持 None——节点结论里已带 blockers。
+        verdict_info: Dict[str, Any] = {"applicable": False}
         # 确认门：上游 + 本阶段自身的待确认事项未全部确认 → 拦截（结构化清单由调用方转为 409）
         # 双轨判据：有节点上报的有效结论时用其 pending，跳过服务端判据计算；
         # 无结论/指纹失配时 pending_override=None，走原判据（单机不回归）。
@@ -479,13 +582,15 @@ class GateService:
                         "reason": reg.get("reason") or "",
                         "summary": reg.get("summary") or "",
                     }
+            # 本阶段产出正文：章节契约与结论值门禁共用同一份（一次读、两处判，
+            # 避免同一份草稿读两遍在并发编辑下拿到不同版本）。
+            sec_state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
+            sec_content = sec_state.get("draft_content") or sec_state.get("confirmed_content") or ""
             # 章节契约（section contract，确定性结构校验）：本阶段在 sdlc.yaml 声明了
             # required_sections 时，确认前校验必备章节是否齐备（标题命中 / 表格形态 /
             # 关键判定词）。缺章即拦截，给出「缺哪章、怎么补」的精确 guidance——与
             # research_interaction_format 门禁并列、互不替代（后者查得更深：方向/证据）。
             if stage.get("required_sections"):
-                sec_state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
-                sec_content = sec_state.get("draft_content") or sec_state.get("confirmed_content") or ""
                 sec_results = validate_required_sections(stage, sec_content)
                 failed = [r for r in sec_results if not r["ok"]]
                 if failed:
@@ -496,6 +601,14 @@ class GateService:
                         "entries": [{"section_id": r["id"], "guidance": r["guidance"], "kind": r.get("kind")}
                                     for r in failed],
                     }
+            # 结论值门禁：章节契约只校形态——它的 must_contain 里含「不通过」，
+            # 所以一份写着「综合评审结论：不通过」的报告照样能过结构校验，再被人点一下
+            # 确认，下游就拿着「已通过的评审」开工。这里读**结论值**与**通过率**：
+            # 判据唯一源 stage_verdict.evaluate_verdict，策略来自阶段定义 verdict_policy
+            # （不按阶段 id 硬编码，自定义阶段声明同样生效）。
+            verdict_block, verdict_info = self._verdict_gate(stage, sec_content)
+            if verdict_block:
+                pending[VERDICT_GATE_KEY] = verdict_block
             # 反思闭环确认门：反思过期 / 反思质量未达标（unmet>0）时拦截确认，带豁免逃生口。
             # 与 interaction/section 门禁并列、互不替代；豁免只解「反思域」这一条。
             refl_gate = await self.check_reflection_gate(requirement_id, stage_id, codebase_id)
@@ -509,9 +622,28 @@ class GateService:
                 }
         else:
             pending = dict(pending_override)
+            # 双轨判据的**唯一例外**：结论值门禁由服务端自算，不吃节点上报的结论。
+            # 理由：它只是对已有正文做一次正则判定（零外部 IO），而节点的 sdlc.yaml 可能是
+            # 旧版本（没有 verdict_policy）——那样节点算出的 passed=true 会静默绕过本门禁，
+            # 恰好是最该拦的那类「模型自评通过」。重算幂等：节点报过就覆盖成同一结果。
+            try:
+                st_now = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
+                content_now = (st_now.get("draft_content")
+                               or st_now.get("confirmed_content") or "")
+                verdict_block, verdict_info = self._verdict_gate(stage, content_now)
+                if verdict_block:
+                    pending[VERDICT_GATE_KEY] = verdict_block
+            except Exception as e:  # 读不到正文不该让确认卡住：交给章节 / 反思门禁兜底
+                logger.warning("结论值门禁重算失败（按节点结论继续）: %s", e)
+        # 代码引用完整性：**服务端恒自算**，与结论值门禁同律（不吃节点上报）。节点的
+        # sdlc.yaml 可能是没有 code_facts 策略的旧版本，那它报的「无阻塞」会静默绕过本门禁，
+        # 而臆造引用正是最该由服务端定罪的「模型自述读过代码」。判定幂等，重算结果一致。
+        refs_block = await self._refs_gate(requirement_id, stage_id, stage, codebase_id)
+        if refs_block:
+            pending[DOC_REFERENCE_KEY] = refs_block
         # 豁免逃生口：携带非空 exempt_reason 且仅「反思域」阻塞时，放行并留痕带责确认；
         # 若仍有其它阻塞（上游待确认 / 台账 / 章节），豁免不生效，照常 409。
-        used_exempt = False
+        # 是否真的用了豁免，唯一判据是 `exemptions is not None`（下方落库处同此口径）。
         exemptions = None
         exempt_val = (exempt_reason or "").strip()
         if exempt_val and REFLECTION_GATE_KEY in pending:
@@ -519,7 +651,6 @@ class GateService:
             other_blocks = {k: v for k, v in pending.items() if k != REFLECTION_GATE_KEY}
             if not other_blocks:
                 pending.pop(REFLECTION_GATE_KEY, None)
-                used_exempt = True
                 exemptions = {
                     "reason": exempt_val,
                     "unmet_snapshot": [
@@ -543,6 +674,43 @@ class GateService:
                     "at": datetime.now().isoformat(),
                     "entries": [{k: i.get(k) for k in ("id", "iface", "note")}
                                 for i in (reg_block.get("entries") or [])],
+                }
+        # 结论值门禁的带责放行：**只**解这一条（评审判「不通过」/ 通过率不达标但仍要确认），
+        # 其余阻塞照常拦（与反思豁免 / 回归放行同构：`other_blocks` 为空才生效）。
+        # 留痕写进阶段状态，事后能回答「谁接受了一份不合格的评审」。
+        verdict_ack = None
+        if accept_verdict and VERDICT_GATE_KEY in pending:
+            v_block = pending[VERDICT_GATE_KEY]
+            other_blocks = {k: v for k, v in pending.items() if k != VERDICT_GATE_KEY}
+            if not other_blocks:
+                pending.pop(VERDICT_GATE_KEY, None)
+                verdict_ack = {
+                    "reason": (accept_verdict_reason or "").strip(),
+                    "by": by or "human",
+                    "at": datetime.now().isoformat(),
+                    "conclusion": v_block.get("conclusion"),
+                    "pass_rate": v_block.get("pass_rate"),
+                    "min_pass_rate": v_block.get("min_pass_rate"),
+                    "codes": v_block.get("codes") or [],
+                    "items": [i.get("text") for i in (v_block.get("items") or [])],
+                }
+        # 引用完整性的带责放行：**只**解这一条（其余阻塞照常拦，与前三个放行口同构）。
+        # 判假是确定性事实（仓库里没有这个名字），所以留痕必须记**当时判到了什么**——
+        # 事后翻状态能看到「谁在知道有 N 条臆造引用的前提下仍然确认」。
+        refs_ack = None
+        if accept_refs and DOC_REFERENCE_KEY in pending:
+            r_block = pending[DOC_REFERENCE_KEY]
+            other_blocks = {k: v for k, v in pending.items() if k != DOC_REFERENCE_KEY}
+            if not other_blocks:
+                pending.pop(DOC_REFERENCE_KEY, None)
+                refs_ack = {
+                    "reason": (accept_refs_reason or "").strip(),
+                    "by": by or "human",
+                    "at": datetime.now().isoformat(),
+                    "counts": r_block.get("counts") or {},
+                    "coverage": r_block.get("coverage"),
+                    "refs": [{k: i.get(k) for k in ("token", "path", "line", "symbol", "reason")}
+                             for i in (r_block.get("refs") or [])],
                 }
         if pending:
             raise UpstreamPendingError(
@@ -593,7 +761,11 @@ class GateService:
                     stage_label=stage.get("label") or stage.get("name"))
 
         return {"stage": stage, "state": state, "pending": pending,
-                "exemptions": exemptions, "regression_ack": regression_ack}
+                "exemptions": exemptions, "regression_ack": regression_ack,
+                # 结论值判定的结果（含「有条件通过」这类不阻塞的告警）：
+                # 门禁通过时调用方据此展示提示，不必重算一遍。
+                "verdict": verdict_info, "verdict_ack": verdict_ack,
+                "refs_ack": refs_ack}
 
     async def confirm_stage(self, requirement_id: str, stage_id: str, by: str = None,
                             allow_without_run: bool = False,
@@ -601,7 +773,11 @@ class GateService:
                             exempt_reason: str = None,
                             accept_regression: bool = False,
                             accept_regression_reason: str = None,
-                            pending_override: Optional[dict] = None) -> Dict[str, Any]:
+                            pending_override: Optional[dict] = None,
+                            accept_verdict: bool = False,
+                            accept_verdict_reason: str = None,
+                            accept_refs: bool = False,
+                            accept_refs_reason: str = None) -> Dict[str, Any]:
         """人工确认某阶段：draft 固化为 confirmed，解锁下游。
 
         确认门（前置）：
@@ -618,11 +794,18 @@ class GateService:
             requirement_id, stage_id, codebase_id, by=by,
             exempt_reason=exempt_reason, accept_regression=accept_regression,
             accept_regression_reason=accept_regression_reason,
+            accept_verdict=accept_verdict,
+            accept_verdict_reason=accept_verdict_reason,
+            accept_refs=accept_refs,
+            accept_refs_reason=accept_refs_reason,
             pending_override=pending_override)
         stage = gate["stage"]
         state = gate["state"]
         exemptions = gate["exemptions"]
         regression_ack = gate["regression_ack"]
+        verdict_ack = gate.get("verdict_ack")
+        refs_ack = gate.get("refs_ack")
+        verdict_info = gate.get("verdict") or {}
         # 构建隔离副本落回原分支：放在**所有门禁都已放行之后**——先合并再检查等于
         # 「没确认却已改真实代码」。合并不了（原分支前进 / 有本地改动）时不强行 merge，
         # 副本保留并如实报路径，由人处理。
@@ -646,15 +829,29 @@ class GateService:
                     "构建副本无法合入原分支：" + (sandbox_applied.get("message") or "")
                     + "。请先把原仓库切回构建时的分支并保持无本地改动，再重试确认"
                     "（改动仍在隔离副本中，原检出未被修改）。")
+            # 副本已合入原检出：原仓库的文件清单变了 → 证据索引必须失效。
+            # 否则「确认构建 → 立刻跑评审 / 台账核验」会把刚合入的文件判成不存在。
+            try:
+                from .ledger.evidence import invalidate_bindings
+                invalidate_bindings(None)
+            except Exception as e:  # 清缓存失败不影响确认本身
+                logger.warning("证据索引失效失败（不影响确认）: %s", e)
+            # 索引已失效，才能拿真实文件去核对：把本次合入的文件升格进代码事实清单，
+            # 并把「清单里因此失效的条目」所属系统标脏（新增文件不标脏，只补进清单）。
+            await self._absorb_facts_build(requirement_id, codebase_id, state)
         if state.get("draft_content"):
             res = await self._state.confirm(requirement_id, stage_id, by, codebase_id=codebase_id,
                                             confirm_exemptions=exemptions)
-            # 回归核验的带责放行 / 构建合入结果留痕：确认已落库，这里补写审计字段
-            # （重新读取再持久化，避免用确认前的旧快照覆盖 status=confirmed）。
-            if regression_ack or sandbox_applied:
+            # 回归核验 / 结论值 / 代码引用三处带责放行 + 构建合入结果留痕：确认已落库，
+            # 这里补写审计字段（重新读取再持久化，避免用确认前的旧快照覆盖 status=confirmed）。
+            if regression_ack or sandbox_applied or verdict_ack or refs_ack:
                 st_after = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
                 if regression_ack:
                     st_after["contract_regression_ack"] = regression_ack
+                if verdict_ack:
+                    st_after[VERDICT_ACK_KEY] = verdict_ack
+                if refs_ack:
+                    st_after[DOC_REFERENCE_ACK_KEY] = refs_ack
                 if sandbox_applied:
                     st_after["build_sandbox"] = {
                         "applied": bool(sandbox_applied.get("applied")),
@@ -665,6 +862,10 @@ class GateService:
             # 定稿：本系统已确认内容变更 → 本系统下游应基于最新产出重审（防过期）
             await self.mark_downstream_stale(requirement_id, stage_id, codebase_id)
             await self._ingest_ledger_if_source(requirement_id, stage_id, codebase_id)
+            await self._refresh_facts_if_source(requirement_id, stage_id, codebase_id)
+            # 「有条件通过」不拦确认，但必须让调用方看得见——否则它就是一句被忽略的话。
+            if verdict_info.get("conclusion") == "warn" and isinstance(res, dict):
+                res = {**res, "verdict": verdict_info}
             return res
         if not (allow_without_run and self.allows_confirm_without_run(stage)):
             raise ValueError(f"阶段 {stage_id} 尚无 draft 产出，无法确认")
@@ -692,11 +893,15 @@ class GateService:
         if regression_ack:
             # 外部完成直接确认同样要留痕（否则「带责放行」只在 forge 内运行时可见）
             state["contract_regression_ack"] = regression_ack
+        if verdict_ack:
+            state[VERDICT_ACK_KEY] = verdict_ack
+        if refs_ack:
+            state[DOC_REFERENCE_ACK_KEY] = refs_ack
         if sandbox_applied:
             state["build_sandbox"] = {"applied": bool(sandbox_applied.get("applied")),
                                       "reason": sandbox_applied.get("reason") or "",
                                       "details": sandbox_applied.get("details") or []}
-        # 反思闭环：带责确认豁免留痕（见 used_exempt / exemptions 计算）
+        # 反思闭环：带责确认豁免留痕（见上方 exemptions 计算）
         if exemptions is not None:
             state["confirm_exemptions"] = exemptions
         else:
@@ -708,6 +913,7 @@ class GateService:
         # 与 run_stage / save_draft 保持一致：产出变化 → 同系统下游标记 stale
         await self.mark_downstream_stale(requirement_id, stage_id, codebase_id)
         await self._ingest_ledger_if_source(requirement_id, stage_id, codebase_id)
+        await self._refresh_facts_if_source(requirement_id, stage_id, codebase_id)
         logger.info(f"阶段 {stage_id} 外部完成直接确认（by={by}, codebase={codebase_id}）")
         return state
 
@@ -748,6 +954,56 @@ class GateService:
         except Exception as e:
             logger.warning(f"交互契约台账定稿失败（非致命, req={requirement_id}）: {e}")
 
+    async def _refresh_facts_if_source(self, requirement_id: str, stage_id: str,
+                                       codebase_id: str = None) -> None:
+        """来源阶段（默认 research）确认后刷新代码事实清单：把这次产出里的代码引用重新核验入库。
+
+        放在确认而不是运行链路里：清单是「已定稿的引用」的冻结物，草稿阶段的内容还会变，
+        拿它当白名单等于给未核过的说法背书。
+
+        只重算**本次确认的那个系统**的事实（`scope`），其余系统的既有条目原样保留——
+        A 系统重新调研不该把 B 系统的事实标成失效。刷新失败不影响阶段确认本身。
+        """
+        if not callable(self._derive_facts):
+            return
+        try:
+            srcs = [str(x) for x in (self._config.facts_source_stages() or [])]
+        except Exception:
+            srcs = []
+        if stage_id not in srcs:
+            return
+        try:
+            res = await self._derive_facts(
+                requirement_id, scope=[codebase_id] if codebase_id else None)
+            logger.info(f"[facts] 来源阶段确认刷新清单（codebase={codebase_id or '-'}）："
+                        f"{res if isinstance(res, dict) else ''}")
+        except Exception as e:
+            logger.warning(f"[facts] 清单刷新失败（非致命, req={requirement_id}, "
+                           f"stage={stage_id}, codebase={codebase_id or '-'}）: {e}")
+
+    async def _absorb_facts_build(self, requirement_id: str, codebase_id: str,
+                                  state: Dict[str, Any]) -> None:
+        """build 合入后把本次改动同步进代码事实清单（新增升格 / 删除失效 + 标脏传导）。
+
+        数据源是本次构建自己检测到的 `changed_files`，不是重新扫全仓：清单要回答的是
+        「这个需求动了哪些文件」，全仓扫描会把无关的历史改动混进来。
+        非致命同上——清单同步失败不该让一次已通过的确认回滚。
+        """
+        if not callable(self._absorb_facts_build_fn):
+            return
+        changes = (state or {}).get("changed_files")
+        if not isinstance(changes, dict):
+            return
+        try:
+            res = await self._absorb_facts_build_fn(requirement_id, codebase_id, changes)
+            if isinstance(res, dict) and res.get("skipped"):
+                logger.debug(f"[facts] 构建合入跳过清单同步（{res.get('skipped')}）")
+            else:
+                logger.info(f"[facts] 构建合入同步清单（codebase={codebase_id or '-'}）：{res}")
+        except Exception as e:
+            logger.warning(f"[facts] 构建合入同步清单失败（非致命, req={requirement_id}, "
+                           f"codebase={codebase_id or '-'}）: {e}")
+
     async def _mark_state_stale(self, requirement_id: str, stage_id: str,
                                 state: Dict[str, Any], codebase_id: str,
                                 source: str, now: str) -> None:
@@ -765,11 +1021,15 @@ class GateService:
 
     async def _mark_stages_stale(self, requirement_id: str, stage_ids: List[str],
                                  codebase_id: str = None, source: str = "interaction",
-                                 from_plan: bool = False) -> int:
+                                 from_plan: bool = False, policy: str = "ledger") -> int:
         """按「系统 + 阶段清单」标记 stale，返回标记数量（自 plan 起 / 指定清单共用）。
 
         from_plan=True 时按有效顺序从 stale_from_stage（默认 plan）开始截取清单——
         契约修订只影响「按契约做事」的下游阶段，不该把作为台账来源的 research 标脏。
+
+        `policy` 决定「哪些阶段算参与者」：`ledger` 按台账模式筛（契约变了才惊动读契约的
+        阶段），`facts` 按代码事实清单模式筛（引用失效只惊动读清单的阶段）。把两者混成
+        一个筛子会出现「台账关了、代码引用失效却无人被标脏」的静默漏传。
         """
         # 有效管道口径：顺序定制 / 阶段停用时，stale 目标也随需求变化；
         # 未定制需求 = catalog 原序，行为不变。
@@ -787,10 +1047,14 @@ class GateService:
             # 台账是需求级共享产物，不参与「某阶段产出过期」语义（由重新入账刷新）
             if sid == LEDGER_STAGE_ID:
                 continue
-            # 契约修订只传导到「参与契约台账」的阶段：编排里声明 off 的阶段不读契约，
-            # 拿契约变更去标脏它只会制造一次无意义的重跑。
-            if from_plan and (eff["stages"].get(sid) or {}).get("ledger_mode") == LEDGER_MODE_OFF:
-                continue
+            # 修订只传导到「真会因此返工」的阶段：契约变更筛台账模式，代码事实失效筛清单模式。
+            # 编排里声明不参与该机制的阶段，标脏只会制造一次无谓的重跑。
+            if from_plan:
+                if policy == "facts":
+                    if self._config.facts_mode(sid, (eff["stages"].get(sid) or {})) == FACTS_MODE_OFF:
+                        continue
+                elif (eff["stages"].get(sid) or {}).get("ledger_mode") == LEDGER_MODE_OFF:
+                    continue
             st = states.get(sid)
             if not st or not (st.get("draft_content") or st.get("confirmed_content")):
                 continue
@@ -799,17 +1063,21 @@ class GateService:
         return count
 
     async def mark_systems_stale(self, requirement_id: str, systems: List[str],
-                                 source: str = "interaction") -> int:
+                                 source: str = "interaction",
+                                 policy: str = "ledger") -> int:
         """对指定系统列表标记 stale：自 plan 起（含 build / review / test）的已产出阶段。
 
         跨系统契约修订（含争议裁决）后调用：契约变了，对端系统基于旧契约做的规划 / 设计 /
         构建 / 评审 / 测试都需要重跑并重新确认。返回被标记的 (阶段, 系统) 数量。
+
+        `policy="facts"` 供代码事实清单失效传导使用（见 `_mark_stages_stale`）。
         """
         total = 0
         for cb in [s for s in (systems or []) if s]:
             try:
                 total += await self._mark_stages_stale(
-                    requirement_id, [], codebase_id=cb, source=source, from_plan=True)
+                    requirement_id, [], codebase_id=cb, source=source, from_plan=True,
+                    policy=policy)
             except Exception as e:
                 logger.warning(f"标记系统 {cb} 下游 stale 失败（req={requirement_id}）: {e}")
         return total

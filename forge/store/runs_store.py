@@ -49,6 +49,33 @@ PENDING_FIELDS = (
     "served_by.actual",
 )
 
+# ---- 拦截分桶（2026-12-01 口径修正）----
+# 为什么要分桶：不同拦截的正确响应动作不同，「换配置成功重跑」只对预算类成立。
+# 诊断依据（2026-12-01，106 条历史运行）：20 条拦截里 0 条预算类，全部是
+# binding_untrusted（11）与 own_pending_blocked（9）；这两类的正确修复都不涉及换配置，
+# 旧判据把用户的正确响应系统性漏计（19/20 最终重跑成功，只被认出 1 条）。
+# - budget：预算类（ctx_exceeded / eta_exceed）。正确响应 = 换配置降载 → 保留换配置判据，窗 30min。
+# - pending：确认门类。正确响应 = 处理待确认项后重跑；stage_runs 看不到确认动作，
+#   重跑成功只能算「命中（可能绕过确认门）」，且人工动作慢，窗放宽到 24h。
+# - env：环境/配置类（绑定未信任、评审配置缺失等）。正确响应 = 修复环境后重跑，
+#   换配置不是必要条件，窗 30min。未知 blocked_type 兜底归此桶（用最宽判据，不漏计正确响应）。
+INTERCEPT_BUCKETS: Dict[str, Dict[str, Any]] = {
+    "budget": {"window_minutes": 30, "require_config_change": True},
+    "pending": {"window_minutes": 24 * 60, "require_config_change": False},
+    "env": {"window_minutes": 30, "require_config_change": False},
+}
+# 确认门类 blocked_type：正确响应是「处理待确认项」，不是换配置。
+PENDING_BLOCKED_TYPES = frozenset({"own_pending_blocked", "blocked_pending"})
+
+
+def _bucket_for_intercept(rec: Dict[str, Any]) -> str:
+    """把一条拦截记录归入 budget / pending / env 之一（见 INTERCEPT_BUCKETS）。"""
+    if rec.get("failure_reason") in INTERCEPT_REASONS:
+        return "budget"
+    if rec.get("blocked_type") in PENDING_BLOCKED_TYPES:
+        return "pending"
+    return "env"
+
 # 进程重启后遗留的 `running` 记录：后台 asyncio 任务已随进程消失，无法续跑，只能标记
 # 「被中断」并由用户决定重跑。**不复用 failure_reason**——那是个 10 值闭集，加值会污染
 # 失败归因；用 status/outcome 单独表达，统计口径里也单列（不进失败率分母，也不算成功）。
@@ -116,6 +143,10 @@ def summarize_run(rec: Dict[str, Any], attempts: int = 1) -> Dict[str, Any]:
         "failure_reason": rec.get("failure_reason") or None,
         "reason_detail": rec.get("reason_detail") or None,
         "blocked_type": rec.get("blocked_type") or None,
+        # 本次运行的产出有几条被判为并发冲突（→ 落在 conflict 版本里、没进正文）。
+        # 只有服务端能判（执行面不知道别人跑过），所以由 apply_result 回填到本条记录；
+        # 缺这个字段 = 老记录，按 0 处理（不给 None：前端判 `> 0` 更直接）。
+        "result_conflicts": int(rec.get("result_conflicts") or 0),
         "attempt_no": rec.get("attempt_no") or None,
         "attempts": max(1, int(attempts or 1)),
         "started_at": started,
@@ -161,6 +192,34 @@ class StageRunStore:
         (self.state_dir / f"{attempt}.json").write_text(
             json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    async def patch_run(self, attempt_no: str, fields: Dict[str, Any]) -> bool:
+        """只更新指定字段（MERGE，不动其它字段）；记录不存在则不创建。
+
+        为什么需要：`upsert_run` 是整条 CONTENT 覆盖，用来补一个字段会把已有字段冲掉；
+        而「本次产出有几条冲突」是**服务端落库后才知道的事实**（执行面无从得知别人跑过），
+        只能事后回填到已经有记录的那一条上。返回 False = 该 attempt 本就没有运行记录，
+        调用方不要为了补一个计数虚构一条残缺记录。
+        """
+        if not attempt_no:
+            return False
+        if self.forge_db is not None:
+            await self.forge_db.ensure_schema()
+            updated = await self.forge_db._q(
+                "UPDATE $rid MERGE $patch",
+                {"rid": self.forge_db._rid_obj(self._rid(attempt_no)),
+                 "patch": dict(fields)})
+            return bool(parse_records(updated))
+        p = self.state_dir / f"{attempt_no}.json"
+        if not p.exists():
+            return False
+        try:
+            rec = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        rec.update(fields)
+        p.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        return True
+
     async def get_run(self, attempt_no: str) -> Optional[Dict[str, Any]]:
         if self.forge_db is not None:
             await self.forge_db.ensure_schema()
@@ -176,8 +235,15 @@ class StageRunStore:
             return None
 
     async def list_runs(self, requirement_id: str = None,
-                        stage: str = None, limit: int = 0) -> List[Dict[str, Any]]:
-        """列举运行记录，可按需求 / 阶段过滤。limit>0 时按 started_at 倒序截断。"""
+                        stage: str = None, limit: int = 0,
+                        since: str = None) -> List[Dict[str, Any]]:
+        """列举运行记录，可按需求 / 阶段 / 起始时间过滤。
+
+        `since` 是 ISO 8601 `started_at` 下界（含）：用于「基线以来的增量」口径。
+        所有 started_at 都由本系统的 datetime.isoformat() 生成，同格式字符串比较即
+        时间先后比较；不兼容的外部时间格式不在此列（不猜、不转换）。
+        limit>0 时按 started_at 倒序截断。
+        """
         if self.forge_db is not None:
             await self.forge_db.ensure_schema()
             where, params = [], {}
@@ -187,6 +253,9 @@ class StageRunStore:
             if stage:
                 where.append("stage_id = $sid")
                 params["sid"] = stage
+            if since:
+                where.append("started_at >= $since")
+                params["since"] = since
             clause = (" WHERE " + " AND ".join(where)) if where else ""
             result = await self.forge_db._q(f"SELECT * FROM stage_runs{clause}", params)
             rows = parse_records(result)
@@ -202,12 +271,15 @@ class StageRunStore:
                 rows = [r for r in rows if r.get("requirement_id") in (requirement_id, mid)]
             if stage:
                 rows = [r for r in rows if r.get("stage_id") == stage]
+            if since:
+                rows = [r for r in rows if str(r.get("started_at") or "") >= since]
         rows.sort(key=lambda r: r.get("started_at") or "", reverse=True)
         return rows[:limit] if limit > 0 else rows
 
-    async def stats(self, requirement_id: str = None, stage: str = None) -> Dict[str, Any]:
+    async def stats(self, requirement_id: str = None, stage: str = None,
+                    since: str = None) -> Dict[str, Any]:
         """按报告口径聚合：失败率分母排除拦截/取消，单列被拦截率 + 正向指标。"""
-        return compute_run_stats(await self.list_runs(requirement_id, stage))
+        return compute_run_stats(await self.list_runs(requirement_id, stage, since=since))
 
     async def mark_interrupted_runs(self, reason: str = "service_restart") -> int:
         """把上次进程遗留的 `status=running` 记录收敛为 `interrupted`。
@@ -246,7 +318,9 @@ def compute_run_stats(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
     失败率 = failed / (success+partial+degraded+failed)，分母**排除**
              running / cancelled / blocked / ctx_exceeded / eta_exceed。
     被拦截率 = 拦截数 / (拦截数 + 真正执行数)，不用总请求数（避免探活/重试污染）。
-    正向指标 = 拦截后 30 分钟内同 (需求, 阶段, 系统) 是否以其它配置成功重跑。
+    正向指标 = 拦截后按 blocked_type 分桶判命中（INTERCEPT_BUCKETS）：
+             budget 类换配置 30min 内成功；pending 类不限配置 24h 内成功；
+             env 类不限配置 30min 内成功。同 (需求, 阶段, 系统)。
     """
     from datetime import datetime, timedelta
 
@@ -279,9 +353,24 @@ def compute_run_stats(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     failure_denom = succeeded + partial + failed  # 排除 cancel/intercept
     rerun_ok = 0
+    rerun_buckets: Dict[str, Dict[str, Any]] = {}
     for ic in intercept_rows:
-        if _has_successful_rerun_after(ic, runs, minutes=30):
+        bucket = _bucket_for_intercept(ic)
+        spec = INTERCEPT_BUCKETS[bucket]
+        entry = rerun_buckets.setdefault(bucket, {
+            "total": 0, "ok": 0,
+            "window_minutes": spec["window_minutes"],
+            "require_config_change": spec["require_config_change"],
+        })
+        entry["total"] += 1
+        if _has_successful_rerun_after(
+                ic, runs, minutes=spec["window_minutes"],
+                require_config_change=spec["require_config_change"]):
             rerun_ok += 1
+            entry["ok"] += 1
+    for entry in rerun_buckets.values():
+        # 分母为 0 不会出现在这里（每桶至少有一条拦截才建 entry），但保持口径一致
+        entry["rate"] = round(entry["ok"] / entry["total"], 4) if entry["total"] else None
 
     return {
         "total": len(runs),
@@ -298,9 +387,18 @@ def compute_run_stats(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
         "failure_rate": round(failed / failure_denom, 4) if failure_denom else None,
         "intercept_rate": round(intercepted / (intercepted + executed), 4)
         if (intercepted + executed) else None,
-        # 正向指标：拦截后 30min 内有成功重跑的拦截占比。高=拦得对且可操作；
-        # 低=拦得对但没给用户足够提示。仅诊断归因，不进考核。
+        # 正向指标：拦截后按 blocked_type 分桶判命中（见 INTERCEPT_BUCKETS）。
+        # 高 = 拦得对且提示可操作；低 = 要么误拦，要么没给用户足够提示。
+        # 仅诊断归因，不进考核。注意这是混合窗口径（30min/24h 并存），
+        # 分桶明细看 rerun_after_intercept_buckets。
         "rerun_after_intercept_rate": round(rerun_ok / intercepted, 4) if intercepted else None,
+        # 原始命中计数：rate 经 round 后无法精确相减，基线对比只用这个字段。
+        # 新增字段不改任何既有口径，老调用方无感。
+        "rerun_after_intercept_ok": rerun_ok,
+        # 分桶明细：{bucket: {total, ok, rate, window_minutes, require_config_change}}。
+        # pending 桶的命中只代表「重跑成功」，不代表确认门真被处理（可能绕过）——
+        # 确认动作是否发生在 stage_states，本函数看不到，不猜。
+        "rerun_after_intercept_buckets": rerun_buckets,
         "failure_reason_breakdown": _reason_breakdown(terminal),
     }
 
@@ -316,8 +414,13 @@ def _reason_breakdown(runs: List[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def _has_successful_rerun_after(intercept: Dict[str, Any], runs: List[Dict[str, Any]],
-                                minutes: int = 30) -> bool:
-    """拦截后 window 内，同 (需求, 阶段, 系统) 是否有成功/部分成功且配置不同的记录。"""
+                                minutes: int = 30,
+                                require_config_change: bool = True) -> bool:
+    """拦截后 window 内，同 (需求, 阶段, 系统) 是否有成功/部分成功的重跑记录。
+
+    `require_config_change`：budget 桶为 True（正确响应 = 换配置降载，原样重跑不算命中）；
+    env / pending 桶为 False（正确修复不涉及换配置，原样重跑同样算命中）。
+    """
     from datetime import datetime, timedelta
 
     def parse(ts):
@@ -342,6 +445,8 @@ def _has_successful_rerun_after(intercept: Dict[str, Any], runs: List[Dict[str, 
             continue
         t1 = parse(r.get("started_at"))
         if t1 is not None and timedelta(0) <= t1 - t0 <= timedelta(minutes=minutes):
+            if not require_config_change:
+                return True
             # "以其它配置成功重跑"：provider/model 至少一项与拦截那次不同。
             if (r.get("planned_provider"), r.get("planned_model")) != (
                     intercept.get("planned_provider"), intercept.get("planned_model")):

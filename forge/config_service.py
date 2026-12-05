@@ -21,12 +21,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .stage_config import (
+    FACTS_MODE_CONSUME,
+    FACTS_MODE_OFF,
+    FACTS_MODE_STRICT,
+    FACTS_MODES,
     LEDGER_MODES,
     LEDGER_MODE_CONSUME,
     LEDGER_MODE_OFF,
     LEDGER_MODE_REQUIRE,
     RESEARCH_STAGE_ID,
     _ACCEPTANCE_LLM_DEFAULT,
+    _CODE_FACTS_POLICY_DEFAULT,
     _REFLECTION_POLICY_DEFAULT,
     _REFLECTION_REVIEWER_DEFAULT,
     resolve_sdlc_config,
@@ -46,11 +51,12 @@ class ConfigService:
     def __init__(self, config_path, custom_stages: Optional[Callable[[], Dict[str, Any]]] = None):
         self._path = Path(config_path)
         self._custom_stages = custom_stages or (lambda: {})
-        # reload() 会填这五项；先声明以便类型/属性存在性可枚举
+        # reload() 会填这六项；先声明以便类型/属性存在性可枚举
         self.seed: Dict[str, Any] = {}
         self.stages: Dict[str, Dict[str, Any]] = {}
         self.stage_order: List[Dict[str, Any]] = []
         self.ledger_config: Dict[str, Any] = {}
+        self.facts_config: Dict[str, Any] = dict(_CODE_FACTS_POLICY_DEFAULT)
         self.reflection_reviewer_config: Dict[str, Any] = dict(_REFLECTION_REVIEWER_DEFAULT)
         self.reload()
 
@@ -61,6 +67,7 @@ class ConfigService:
         self.stages = res["stages"]
         self.stage_order = res["stage_order"]
         self.ledger_config = res["ledger_config"]
+        self.facts_config = res["facts_config"]
         self.reflection_reviewer_config = res["reflection_reviewer_config"]
         return self
 
@@ -203,6 +210,82 @@ class ConfigService:
         if stage_id in set(self.ledger_consumer_stages()):
             return LEDGER_MODE_REQUIRE
         return LEDGER_MODE_CONSUME
+
+    # ---------------- 代码事实清单：全局策略与阶段级模式 ----------------
+    # 口径提醒（与 `ledger_mode` 同等地位）：**清单不受台账开关与多库判定影响**。
+    # 单库需求是常态，而杜撰引用在单库里同样发生；把 facts 挂在 `ledger_enabled` 或
+    # `is_multi_codebase` 上，等于让绝大多数需求继续裸奔。
+    def facts_config_of(self) -> Dict[str, Any]:
+        cfg = getattr(self, "facts_config", None)
+        return dict(cfg) if isinstance(cfg, dict) else dict(_CODE_FACTS_POLICY_DEFAULT)
+
+    def facts_enabled(self) -> bool:
+        return bool(self.facts_config_of().get("enabled", True))
+
+    def facts_strict_enabled(self) -> bool:
+        """全局是否允许引用判定（`gate`）：关掉时 strict 阶段也退化为只注入。
+
+        判定与物化解耦的用意：清单缺料（仓库未 clone / 超文件数上限）时，注入本身
+        仍是净收益，而判定会大量落到「无法判定」——先留一个不改代码就能收口的开关。
+        """
+        return self.facts_enabled() and bool(self.facts_config_of().get("gate", False))
+
+    def facts_source_stages(self) -> List[str]:
+        """事实来源阶段（读它们的产出抽引用）；缺省由默认工作流首阶段推导。"""
+        cfg = self.facts_config_of()
+        stages = [str(s) for s in (cfg.get("source_stages") or []) if s]
+        if stages:
+            return stages
+        order = [s["id"] for s in (getattr(self, "stage_order", None) or [])]
+        return [order[0]] if order else [RESEARCH_STAGE_ID]
+
+    def facts_policy_value(self, key: str, default: Any = None) -> Any:
+        """策略原值读取（数值项在此归一，坏配置回落默认而不是抛错——配置是数据）。"""
+        cfg = self.facts_config_of()
+        if key not in cfg or cfg[key] is None:
+            return default
+        return cfg[key]
+
+    def facts_int(self, key: str, default: int, minimum: int = 0) -> int:
+        try:
+            n = int(self.facts_policy_value(key, default))
+        except (TypeError, ValueError):
+            return default
+        return n if n >= minimum else default
+
+    def facts_mode(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        """该阶段参与代码事实清单的模式（off / consume / strict）。
+
+        **单一判定口径**：投影注入、引用门禁、失效重算都只读这里。
+        优先级与 `ledger_mode` 同构：
+          1) 全局 `code_facts.enabled=false` → 恒 off；
+          2) 阶段 / 需求级覆盖里显式 `facts_mode`（合法值才算）；
+          3) 全局 `stage_modes` 命中；
+          4) 其它 → consume（注入但不拦）。
+        """
+        if not self.facts_enabled():
+            return FACTS_MODE_OFF
+        st = stage if stage is not None else self.stage_or_empty(stage_id)
+        raw = str((st or {}).get("facts_mode") or "").strip().lower()
+        if raw in FACTS_MODES:
+            return raw
+        mode = str((self.facts_config_of().get("stage_modes") or {}).get(stage_id) or "").strip()
+        if mode in FACTS_MODES:
+            return mode
+        return FACTS_MODE_CONSUME
+
+    def facts_granularity(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        """判定粒度：`symbol`（引用的类/方法都要核到）| `concept`（只校文件路径存在）。
+
+        规划与设计阶段的区别不在阶段 id，而在**该阶段的产出该以什么粒度引用代码**：
+        plan 写「订单侧调用支付预扣接口」是概念，design 写 `PayFeignClient.deduct()` 是符号。
+        所以粒度是阶段属性，由配置声明，绝不在代码里按 `stage_id == "plan"` 硬编码。
+        """
+        st = stage if stage is not None else self.stage_or_empty(stage_id)
+        raw = str((st or {}).get("facts_granularity") or "").strip().lower()
+        if raw in ("symbol", "concept"):
+            return raw
+        return str(self.facts_policy_value("granularity", "symbol") or "symbol").lower()
 
     # ---------------- 验收反思闭环：reflection_policy ----------------
     def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:

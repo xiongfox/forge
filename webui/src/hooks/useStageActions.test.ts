@@ -75,6 +75,7 @@ function harness(stage: StageInfo = makeStage()) {
     setEditingDirty: vi.fn(),
     setViewingStage: vi.fn(),
     setSectionFill: vi.fn(),
+    setGateFix: vi.fn(),
     exemption: null,
     setExemption: vi.fn(),
     push,
@@ -254,5 +255,48 @@ describe("useStageActions · handleReReflect 进行中反馈", () => {
 
     expect(api.reReflect).not.toHaveBeenCalled();
     expect(result.current.reReflecting).toBeNull();
+  });
+});
+
+describe("useStageActions · 需求级聚合的跨绑定确认路由", () => {
+  // pending_scope=requirement（research）：条目可能来自其它绑定（带 codebase_id），
+  // 确认必须路由到来源绑定，且不能用来源绑定的全文覆盖当前视图内容。
+  const FOREIGN = "另一绑定上的待拍板决策";
+  const foreignStage = {
+    ...makeStage(),
+    pending_items: [{
+      text: FOREIGN, suggestion: "建议值",
+      codebase_id: "cb9", codebase_name: "订单系统",
+    }],
+  } as unknown as StageInfo;
+
+  it("带 codebase_id 的条目：确认路由到来源绑定，而不是当前绑定", async () => {
+    vi.mocked(api.confirmPending).mockResolvedValue({ success: true } as any);
+    vi.mocked(api.listStages).mockResolvedValue({ stages: [], codebaseStatuses: {} } as any);
+
+    const h = harness(foreignStage);
+    const { result } = renderHook(() => useStageActions(h.deps));
+    await act(async () => {
+      await result.current.handleConfirmPending("design", FOREIGN);
+    });
+
+    expect(api.confirmPending).toHaveBeenCalledWith("r1", "design", FOREIGN, undefined, "cb9");
+  });
+
+  it("跨绑定确认不用来源绑定的全文覆盖当前视图内容", async () => {
+    // 后端返回的是来源绑定（cb9）落库后的全文；当前查看的是 cb1 的草稿，
+    // 覆盖会把另一份草稿顶替进当前视图——必须跳过。
+    vi.mocked(api.confirmPending).mockResolvedValue({
+      success: true, confirmed_content: "# 来源绑定的产出全文",
+    } as any);
+    vi.mocked(api.listStages).mockResolvedValue({ stages: [], codebaseStatuses: {} } as any);
+
+    const h = harness(foreignStage);
+    const { result } = renderHook(() => useStageActions(h.deps));
+    await act(async () => {
+      await result.current.handleConfirmPending("design", FOREIGN);
+    });
+
+    expect(h.local.content.design).toBe(DOC);
   });
 });

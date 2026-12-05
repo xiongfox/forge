@@ -91,7 +91,6 @@ async def main(stage: str, clear: bool, yes: bool) -> int:
         {"sid": stage},
     )
     req_overrides = parse_records(res)
-    global_prompt = None  # 旧版全局覆盖（stage_prompts 表）已退役
 
     # ---- 报告生效来源 ----
     print("\n================ 生效来源诊断 ================")

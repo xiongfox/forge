@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { api, type StageInfo } from "../lib/api";
 import { markPendingConfirmed } from "../lib/pendingMark";
-import type { ReflectionExemptionState, SectionFillState } from "./useStageRun";
+import type { ReflectionExemptionState, SectionFillState, GateFixState } from "./useStageRun";
 
 /**
  * useStageActions：从 App 上帝组件中抽出的「阶段动作」hook（G10 第三步）。
@@ -49,7 +49,8 @@ interface GateError extends Error {
  * 尚有 1 项待确认」，点进去什么都没有；真实动作是去台账面板逐条确认。
  */
 const SELF_GATE_KEYS = ["interaction_ledger", "ledger_provisional", "reflection_gate",
-  "research_sections", "research_interaction_format", "contract_regression", "build_change"];
+  "research_sections", "stage_verdict", "research_interaction_format", "contract_regression",
+  "build_change", "code_fact_alignment"];
 
 type GateGroups = [string, { name: string; items: unknown[] }][];
 
@@ -76,6 +77,8 @@ export interface StageActionsDeps {
   setViewingStage: (v: string | null) => void;
   /** 缺章自愈对话框（状态由 useStageRun 持有） */
   setSectionFill: (v: SectionFillState | null) => void;
+  /** 确认门驳回反馈闭环对话框（状态由 useStageRun 持有） */
+  setGateFix: (v: GateFixState | null) => void;
   /** 反思带责豁免对话框（状态由 useStageRun 持有） */
   exemption: ReflectionExemptionState | null;
   setExemption: (v: ReflectionExemptionState | null) => void;
@@ -91,7 +94,7 @@ export function useStageActions(deps: StageActionsDeps) {
   const {
     selectedId, currentCodebaseId, stages, setStages, setCodebaseStatuses, content, setContent,
     editingStateRef, setEditingStage, setEditingDirty, setViewingStage,
-    setSectionFill, exemption, setExemption,
+    setSectionFill, setGateFix, exemption, setExemption,
     push, refreshStages, refreshMeta, refreshLedger, gateGuide,
   } = deps;
 
@@ -229,7 +232,7 @@ export function useStageActions(deps: StageActionsDeps) {
       }
     }
     try {
-      await api.confirm(selectedId, stageId, currentCodebaseId);
+      const res = await api.confirm(selectedId, stageId, currentCodebaseId);
       const idx = stages.findIndex((s) => s.id === stageId);
       const next = stages[idx + 1];
       await refreshStages(selectedId);
@@ -241,14 +244,22 @@ export function useStageActions(deps: StageActionsDeps) {
       // 确认后自动推进到下一环节（若正在看当前确认的阶段）
       if (next) setViewingStage(next.id);
       push("已确认：" + stageId, "ok");
+      // 「有条件通过」不拦确认，但条件必须回到界面上——否则它只是一句被忽略的话。
+      const verdict = res?.verdict as { conclusion?: string; items?: { text?: string }[] } | undefined;
+      if (verdict?.conclusion === "warn") {
+        push("已确认（有条件通过）：" + (verdict.items?.[0]?.text
+          || "条件清单见评审报告，请在测试前完成限期修复"), "info");
+      }
     } catch (e) {
       // 后端同款门禁（409）：前端总览数据可能滞后于后端实际状态，以后端校验为准
       const err = e as GateError;
-      // research 产出未达验收标准（缺交互专章 / 表头不合规 / 对端名匹配不上）：
-      // 与「逐条确认待确认事项」不同，这是产出本身不合格，要把缺什么逐条讲清楚。
+      // research 产出未达验收标准（缺交互专章 / 表头不合规 / 对端名匹配不上 / 引用核不到）：
+      // 与「逐条确认待确认事项」不同，这是产出本身不合格。驳回意见已在服务端落库，
+      // 弹「带反馈重跑」对话框闭环：意见 + 上一轮产出注入提示词定向修订，而非只给一句报错。
       if (err.status === 409 && err.detail?.blocked_by === "research_interaction_format") {
-        const issues = err.detail.issues || [];
+        const issues = (err.detail.issues || []).filter(Boolean);
         push("研究产出未达验收标准：" + issues.join("；"), "err");
+        if (issues.length) setGateFix({ stageId, blockedBy: "research_interaction_format", issues });
         return;
       }
       // 章节契约门禁（section contract）：本阶段必备章节缺失 / 形态不符（如「能力缺口对照」
@@ -270,8 +281,11 @@ export function useStageActions(deps: StageActionsDeps) {
           setSectionFill({ stageId, entries });
           return;
         }
+        // 非「纯缺章」（有 malformed 形态问题 / 已自愈过）→ 走确认门驳回反馈闭环：
+        // 形态问题是内容质量问题，自动补章兜不了底，但「意见注入 + 定向修订重跑」可以。
         push(`${target?.name || stageId} 产出缺必备章节，无法确认：`
           + (issues.length ? issues.join("；") : "请按该阶段声明的章节契约补全产出"), "err");
+        if (issues.length) setGateFix({ stageId, blockedBy: "research_sections", issues });
         return;
       }
       // 真·上游阶段仍有未确认事项 → 指引并跳到对应阶段卡片逐项确认。
@@ -328,6 +342,55 @@ export function useStageActions(deps: StageActionsDeps) {
           || `构建后有 ${entries.length} 条已确认契约在代码中核不到（${brief}${entries.length > 3 ? " 等" : ""}）`)
           + "。请把实现补回去，或在「跨系统交互契约台账」里修订成代码里真实存在的接口后再确认",
           "err");
+        return;
+      }
+      // 结论值门禁：章节齐备、但结论自己说了「不通过」/ 通过率低于阈值。
+      // 与缺章（research_sections）不同：缺章是「没写」，这是「写了但不合格」——
+      // 动作是修问题后重跑，或带责放行（accept_verdict，留痕 verdict_ack）。
+      if (err.status === 409 && blockedBy === "stage_verdict") {
+        setExemption({
+          stageId,
+          blockedBy: "stage_verdict",
+          kind: "verdict",
+          verdictCodes: err.detail?.verdict_codes || [],
+          items: (err.detail?.items || []).map((i: { text?: string }) => ({ text: i.text })),
+          suggestions: [],
+          reason: "",
+        });
+        return;
+      }
+      // 代码引用完整性门禁（design 等 strict 阶段与 {code_facts} 清单比对）：产出里写了
+      // 清单外、且仓库里核不到的 path:line / Class:line。与结论值门禁同构——不是「没写」，
+      // 是「写了但对不上代码」。出路两条：① 带反馈重跑（服务端已把逐条驳回意见 + 真实行号
+      // 定位表存进 gate_feedback，重跑时自动注入）；② accept_refs 带责放行（留痕 code_facts_ack）。
+      // 必须排在 stage_verdict 之后、reflection 之前：三者都走同一个放行弹窗但文案不同。
+      if (err.status === 409 && blockedBy === "code_fact_alignment") {
+        const refs: { token?: string; path?: string; reason?: string }[] =
+          err.detail?.refs || [];
+        const counts = err.detail?.counts || {};
+        const coverage = err.detail?.coverage;
+        setExemption({
+          stageId,
+          blockedBy: "code_fact_alignment",
+          kind: "refs",
+          items: refs.length
+            ? refs.map((r) => ({
+                text: r.token || r.path || "（未记引用原文）",
+                comment: r.reason,
+              }))
+            : (err.detail?.items || []).map((i: { text?: string }) => ({ text: i.text })),
+          suggestions: [
+            "优先「带反馈重跑」：本次驳回意见已落库，重跑时会自动带上「真实行号定位表」，"
+              + "引用直接从代码事实清单里抄，比自己编行号可靠。",
+            typeof coverage === "number"
+              ? `本次判定覆盖率 ${Math.round(coverage * 100)}%`
+                + `（清单内可抄 ${counts.listed ?? 0} 条、核到 ${counts.fresh_true ?? 0} 条`
+                + `、杜撰 ${counts.fabricated ?? 0} 条）`
+              : "",
+            err.detail?.truncated ? "仅列出前若干条（已按 max_flag 截断），实际数量见上方计数。" : "",
+          ].filter(Boolean),
+          reason: "",
+        });
         return;
       }
       // 反思闭环门禁（F3）分两种，动作完全不同，不能共用一个「填理由放行」的弹窗：
@@ -412,19 +475,30 @@ export function useStageActions(deps: StageActionsDeps) {
     }
   };
 
-  // F3 带责豁免确认：用户在反思质量门禁下填理由后放行（后端记录 confirm_exemptions，仅当
-  // 无其他上游 / 章节 / 台账门禁时才能豁免；理由为空则拒绝）。
+  // 带责放行：用户在门禁对话框里填理由后放行。三种门禁，三个字段，留痕位置不同：
+  //   - kind=reflection（默认）：发 exempt_reason → confirm_exemptions；
+  //   - kind=verdict：发 accept_verdict → verdict_ack（评审判不合格 / 通过率不达标）；
+  //   - kind=refs：发 accept_refs → code_facts_ack（产出里的代码引用在仓库中核不到）。
+  // 三者都只在「其余门禁都过了」时生效，理由为空一律拒绝——留痕要能被追责。
   const confirmWithExemption = async () => {
     if (!exemption || !selectedId) return;
     const { stageId, reason } = exemption;
+    const kind = exemption.kind || "reflection";
     if (!reason.trim()) {
-      push("请填写豁免理由（带责确认需说明为何跳过反思质量门禁）", "err");
+      push(kind === "verdict"
+        ? "请填写放行理由（带责确认需说明为何在结论不合格时仍要确认）"
+        : kind === "refs"
+          ? "请填写放行理由（带责确认需说明这些引用为何仍然成立——是仓库没同步，还是判定判错了）"
+          : "请填写豁免理由（带责确认需说明为何跳过反思质量门禁）", "err");
       return;
     }
     // 不再先 setExemption(null) 再发请求：失败时用户手输的豁免理由会一次性蒸发。
     // 弹窗只在服务端确认成功后关闭，失败保留理由与弹窗供直接重试。
     try {
-      await api.confirm(selectedId, stageId, currentCodebaseId, reason.trim());
+      await api.confirm(selectedId, stageId, currentCodebaseId,
+        kind === "reflection" ? reason.trim() : null,
+        kind === "verdict" ? reason.trim() : null,
+        kind === "refs" ? reason.trim() : null);
       const idx = stages.findIndex((s) => s.id === stageId);
       const next = stages[idx + 1];
       await refreshStages(selectedId);
@@ -433,7 +507,11 @@ export function useStageActions(deps: StageActionsDeps) {
       setEditingStage(false);
       setEditingDirty(false);
       if (next) setViewingStage(next.id);
-      push("已带责豁免确认：" + stageId, "ok");
+      // 三种带责放行的语义不同，提示不能混：豁免=跳过一个本该满足的判据，
+      // 结论值放行=接受了一份自己说不合格/不达标的产出（verdict_ack），
+      // 引用放行=明知有核不到的引用仍确认（code_facts_ack）。
+      push((kind === "verdict" ? "已带责放行（结论值不达标）："
+        : kind === "refs" ? "已带责放行（代码引用未核到）：" : "已带责豁免确认：") + stageId, "ok");
       setExemption(null);
     } catch (e) {
       const err = e as GateError;
@@ -443,7 +521,7 @@ export function useStageActions(deps: StageActionsDeps) {
         gateGuide(upGroups.map(([sid, g]) => ({ id: sid, name: g.name, count: g.items.length })));
         return;
       }
-      push("豁免确认失败：" + err.message, "err");
+      push((kind === "reflection" ? "豁免确认失败：" : "带责放行失败：") + err.message, "err");
     }
   };
 
@@ -480,6 +558,13 @@ export function useStageActions(deps: StageActionsDeps) {
   // 并在失败时按快照回滚（只覆盖本阶段，不冲掉其它阶段正在编辑的内容）。
   const handleConfirmPending = async (stageId: string, text: string, input?: string) => {
     if (!selectedId) return;
+
+    // 需求级聚合（pending_scope=requirement）：条目可能来自其它代码库绑定，
+    // 确认必须路由到**来源绑定**（后端按 (需求, 阶段, 绑定) 定位草稿）；
+    // 未标注（绑定级阶段 / 当前绑定条目）回落当前绑定。
+    const originCbId = stages.find((s) => s.id === stageId)
+      ?.pending_items?.find((p) => p.text === text)?.codebase_id;
+    const confirmCbId = originCbId || currentCodebaseId;
 
     // 回滚快照：只保存本阶段的产出与卡片状态，避免失败回滚时覆盖其它阶段的并发编辑
     const snapshotContent = content[stageId];
@@ -552,14 +637,17 @@ export function useStageActions(deps: StageActionsDeps) {
     };
 
     try {
-      const confirmRes = await api.confirmPending(selectedId, stageId, text, input, currentCodebaseId);
+      const confirmRes = await api.confirmPending(selectedId, stageId, text, input, confirmCbId);
       // ---- 3) 权威纠偏：用后端落库后的全文覆盖本地乐观版本 ----
       // 乐观更新只是「即时可用」的近似；后端还做了额外归一（迁移进「已确认事项」、
       // 清掉被掏空的空壳章节、台账场景回写表格状态）。不覆盖的话，本地会永久停留在
       // 近似版本——典型症状就是「待确认事项」标题下仍挂着一张已确认卡片，
       // 直到用户手动刷新页面才消失。
+      // 注意：返回的全文是**来源绑定**的产出；来源 ≠ 当前查看绑定时（需求级聚合的
+      // 跨条目确认）不能覆盖——否则会把另一份草稿内容顶替到当前视图里。
       const authoritative = confirmRes.confirmed_content;
-      if (typeof authoritative === "string" && authoritative.trim()) {
+      if (typeof authoritative === "string" && authoritative.trim()
+          && (!originCbId || originCbId === currentCodebaseId)) {
         setContent((prev) => ({ ...prev, [stageId]: authoritative }));
       }
       // 后端在确认后会自动对反思「未达标项」做局部重验；结果随 syncFromServer 回到卡片。

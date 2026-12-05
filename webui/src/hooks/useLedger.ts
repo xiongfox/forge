@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { api, type InteractionLedger } from "../lib/api";
+import { api, type InteractionLedger, type LedgerUnregistered } from "../lib/api";
 
 /**
  * useLedger：从 App 上帝组件中抽出的「跨系统交互契约台账」hook（P1-4）。
@@ -345,6 +345,18 @@ export function useLedger(deps: LedgerDeps) {
     }
   };
 
+  // 代码反查「台账漏写」：走仓库扫描（后端按仓库缓存 10 分钟），所以只在用户点按钮时调用；
+  // 与 refreshLedger 分开——打开面板不该等它，刷新台账也不该把它清掉。
+  const handleScanUnregistered = async (force = true): Promise<LedgerUnregistered | null> => {
+    if (!selectedId) return null;
+    try {
+      return await api.getUnregisteredInteractions(selectedId, force);
+    } catch (e) {
+      push("反查漏写交互失败：" + (e as Error).message, "err");
+      return null;
+    }
+  };
+
   // 构建依赖覆盖（pom / SDK）：面板展开时才调用。要走仓库，首次约数秒（后端按仓库缓存
   // 10 分钟），所以不并进 refreshLedger——否则每次打开台账都等它。
 
@@ -366,5 +378,6 @@ export function useLedger(deps: LedgerDeps) {
     handlePromoteCandidate,
     handleDismissCandidate,
     handleSetScope,
+    handleScanUnregistered,
   };
 }

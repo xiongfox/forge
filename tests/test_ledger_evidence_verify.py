@@ -32,7 +32,9 @@ def _repo(tmp_path: Path, name: str, files: dict) -> Path:
 
 def _bindings(tmp_path: Path):
     pay = _repo(tmp_path, "pay", {
-        "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java": "class A {}",
+        # 行 1 含 doPre / doPay 两个方法名，供「证据:行号(方法)」的符号交叉核对
+        "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java":
+            "class YeshangCardPayService { void doPre() {} void doPay() {} }",
         "t_pay_common/src/main/resources/sql/yeshang_card_migration.sql": "-- sql",
     })
     order = _repo(tmp_path, "order", {
@@ -64,7 +66,10 @@ def test_fabricated_paths_are_all_caught(tmp_path):
     ]
     checked, missing = unverifiable_evidence(fake, _bindings(tmp_path))
     assert checked is True
-    assert len(missing) == 3
+    # 三条假路径必须全部出现在缺失里；2026-11-24 起纯类名符号也核，可能同时报符号，
+    # 所以按「每条假路径都在」断言，而不是精确计数。
+    for rel in ("OrderCreateReq.java", "OrderRefundListener.java", "PayQueryController.java"):
+        assert any(rel in m for m in missing), (rel, missing)
 
 
 def test_missing_module_prefix_still_passes(tmp_path):
@@ -85,11 +90,30 @@ def test_gives_up_when_a_binding_has_no_local_path(tmp_path):
     assert checked is False and missing == []
 
 
-def test_symbol_only_evidence_is_not_path_checked(tmp_path):
-    """纯类名证据（`YeshangCardPayService`）无法定位文件，跳过路径校验。"""
+def test_symbol_only_evidence_is_existence_checked(tmp_path):
+    """2026-11-24 收紧：纯类名也按库内文件 stem 核存在性——真实类名核得到。"""
     reset_index_cache()
     checked, missing = unverifiable_evidence(["YeshangCardPayService"], _bindings(tmp_path))
     assert checked is True and missing == []
+
+
+def test_fabricated_symbol_is_caught(tmp_path):
+    """光写不存在的类名（`AfterSaleNotifyReqDto`）必须被核出，不再跳过。"""
+    reset_index_cache()
+    checked, missing = unverifiable_evidence(["AfterSaleNotifyReqDto"], _bindings(tmp_path))
+    assert checked is True and "AfterSaleNotifyReqDto" in missing
+
+
+def test_one_real_path_does_not_cover_fake_path(tmp_path):
+    """真路径 + 对端假路径：假路径不再被 found>0 豁免。"""
+    reset_index_cache()
+    checked, missing = unverifiable_evidence([
+        "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java",
+        "order-core/src/main/java/com/x/order/dto/OrderCreateReq.java",
+    ], _bindings(tmp_path))
+    assert checked is True
+    assert any("OrderCreateReq.java" in m for m in missing)
+    assert not any("YeshangCardPayService" in m for m in missing)
 
 
 # ----------------------- 未调研系统判缺口 -----------------------
@@ -144,7 +168,7 @@ def _report(extra: str = "") -> str:
         "## 跨代码库数据交互\n"
         "| 接口/事件 | 对端系统 | 契约要点 |\n| --- | --- | --- |\n"
         "| POST /api/order/create | 订单系统 | 方向：支付系统 → 订单系统；"
-        "证据：t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:doPre() |\n"
+        "证据：t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:1(doPre) |\n"
         + extra
     )
 
@@ -160,28 +184,29 @@ def test_gate_passes_clean_report(tmp_path):
 def test_gate_blocks_fabricated_evidence(tmp_path):
     reset_index_cache()
     text = _report().replace(
-        "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:doPre()",
+        "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:1(doPre)",
         "order-api/src/main/java/com/x/order/dto/OrderCreateReq.java")
     res = inspect_research_interaction(
         text, SRC, _bindings(tmp_path), require_evidence=True, require_direction=True)
     assert res["ok"] is False
-    assert any("找不到" in i and "疑似臆造" in i for i in res["issues"])
+    hit = next(i for i in res["issues"] if "找不到" in i and "疑似臆造" in i)
+    assert "疑似 / 可能 / 推测" in hit  # 反馈里明确堵住 hedge 前缀
 
 
-def test_gate_allows_peer_path_when_own_side_verified(tmp_path):
-    """本系统侧证据真实 + 对端路径无法核实（本次没注入对端）是合规写法，不得判臆造。
+def test_gate_blocks_peer_fake_path_even_when_own_side_verified(tmp_path):
+    """2026-11-24 二次收紧：本侧真路径 + 对端假路径混写，假的照样打回。
 
-    单侧调研的交互表天然「一半证据在对端」，按「每个路径都必须存在」判会误杀这种
-    正确产出；判据应为「一条交互至少有一条本侧可核实证据」。
+    对端未调研的正确写法是标「待对端调研确认」文字、不写具体路径/类名；写了一个核不到的
+    对端路径，就是在引用未经核实的代码，同行有真路径也不豁免。
     """
     reset_index_cache()
     text = _report().replace(
-        "YeshangCardPayService.java:doPre()",
-        "YeshangCardPayService.java:doPre()、t_order_common/src/main/java/com/jy/order/"
+        "YeshangCardPayService.java:1(doPre)",
+        "YeshangCardPayService.java:1(doPre)、t_order_common/src/main/java/com/jy/order/"
         "dto/OrderCreateReq.java")
     res = inspect_research_interaction(
         text, SRC, _bindings(tmp_path), require_evidence=True, require_direction=True)
-    assert not any("疑似臆造" in i for i in res["issues"]), res["issues"]
+    assert any("疑似臆造" in i and "OrderCreateReq" in i for i in res["issues"]), res["issues"]
 
 
 def test_negated_gap_wording_is_not_a_violation(tmp_path):
@@ -205,13 +230,31 @@ def test_gate_blocks_verdict_on_unscanned_system(tmp_path):
     assert any("未调研的系统" in i for i in res["issues"])
 
 
-def test_gate_allows_peer_evidence_with_pending_note(tmp_path):
-    """对端证据允许无法核实，只要契约要点写明「待对端调研确认」。"""
+def test_gate_allows_own_side_evidence_with_peer_pending(tmp_path):
+    """2026-11-24：合法写法是「本侧真实证据 + 对端细节标待确认」，不是「对端假路径 + 标注」。
+
+    靠 found>0 幸免——本侧路径可核实，不需要「未调研」标注豁免。
+    """
     reset_index_cache()
     text = _report("| 订单回调 | 订单系统 | 方向：订单系统 → 支付系统；"
-                   "证据：order-core/src/main/java/com/x/order/Callback.java:onPay；"
-                   "对端实现待对端调研确认 |\n")
+                   "证据：t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:1(doPay)；"
+                   "对端接口 / 字段待对端调研确认 |\n")
     res = inspect_research_interaction(
         text, SRC, _bindings(tmp_path), require_evidence=True, require_direction=True)
     assert res["scope_ok"] is True
     assert not any("疑似臆造" in i for i in res["issues"]), res["issues"]
+
+
+def test_gate_rejects_fake_path_even_with_unverified_note(tmp_path):
+    """2026-11-24 反转：标了「待对端调研确认」却填不存在的路径，照样打回（臆造）。
+
+    截图事故形态：`AfterSaleOrderNoticeListener.java` 这类精确假路径 + 「本次未调研」标注。
+    """
+    reset_index_cache()
+    text = _report("| 售后审批通知 | 订单系统 | 方向：售后系统 → 订单系统；"
+                   "字段：orderNo/afterSaleId（AfterSaleNotifyReqDto）；"
+                   "证据：jy-oms-open-platform/src/main/java/com/x/AfterSaleOrderNoticeListener.java；"
+                   "本次未调研该系统的代码 |\n")
+    res = inspect_research_interaction(
+        text, SRC, _bindings(tmp_path), require_evidence=True, require_direction=True)
+    assert any("疑似臆造" in i for i in res["issues"]), res["issues"]

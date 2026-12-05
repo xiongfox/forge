@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertCircle, Pencil, Search, X, ArrowUp, ArrowDown, FileText } from "lucide-react";
+import { AlertCircle, AlertTriangle, Search, X, ArrowUp, ArrowDown, FileText } from "lucide-react";
 import { Modal, Button, Input, Badge, Callout, Hint } from "./ui";
 import { CitationTooltip, type CitationApplyData, type CitationSel } from "./CitationTooltip";
 import { CitationList } from "./CitationList";
@@ -29,11 +29,18 @@ export function RequirementEditDialog({
   initialCodebasesExpanded = false,
   onCodebasesChanged,
   onCodebasesChange,
+  onCloseRequirement,
+  onReopenRequirement,
+  onArchiveRequirement,
 }: {
   requirement: Requirement | null;
   users?: User[];
   onClose: () => void;
-  onSave: (id: string, title: string, content: string, references: RequirementReference[], collaborators?: string[]) => Promise<void>;
+  onSave: (
+    id: string, title: string, content: string, references: RequirementReference[],
+    collaborators?: string[],
+    lifecycle?: { owner?: string; priority?: string; due?: string; status?: string; closed_reason?: string },
+  ) => Promise<void>;
   /** 文档导入即时落盘（与 CodebasePanel 同一范式：不参与「保存修改」的 dirty 提交） */
   onUploadDoc: (id: string, markdown: string, sourceName: string) => Promise<void>;
   /** 从「关联代码库」入口打开时为 true：区块默认展开并自动滚动定位 */
@@ -42,11 +49,20 @@ export function RequirementEditDialog({
   onCodebasesChanged?: (requirementId: string) => void | Promise<void>;
   /** 同步系统胶囊；由调用方判断是否为当前选中需求，避免把别的需求的绑定灌进看板 */
   onCodebasesChange?: (requirementId: string, items: CodebaseBinding[]) => void;
+  /** 关闭需求（status=closed，保留在列表） */
+  onCloseRequirement?: (id: string, reason?: string) => Promise<void>;
+  /** 重开需求（status=closed → open）：关闭必须可逆，否则是单行道 */
+  onReopenRequirement?: (id: string) => Promise<void>;
+  /** 归档需求（软删，从列表隐藏，可在回收站恢复） */
+  onArchiveRequirement?: (id: string, reason?: string) => Promise<void>;
 }) {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [refs, setRefs] = useState<RequirementReference[]>([]);
   const [collaborators, setCollaborators] = useState<string[]>([]);
+  const [owner, setOwner] = useState("");
+  const [priority, setPriority] = useState("");
+  const [due, setDue] = useState("");
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState("");
   // 文档导入：即时落盘 + 可撤销（保存导入前的正文快照，切需求时清掉）
@@ -151,6 +167,9 @@ export function RequirementEditDialog({
       setContent(requirement.content ?? "");
       setRefs(requirement.references ? [...requirement.references] : []);
       setCollaborators(requirement.collaborators ? [...requirement.collaborators] : []);
+      setOwner(requirement.owner ?? "");
+      setPriority(requirement.priority ?? "");
+      setDue(requirement.due ?? "");
       setErr("");
       setSaving(false);
       setImporting(false);
@@ -183,7 +202,10 @@ export function RequirementEditDialog({
       ? title !== requirement.name ||
         content !== requirement.content ||
         JSON.stringify(refs) !== JSON.stringify(requirement.references || []) ||
-        JSON.stringify(collaborators) !== JSON.stringify(requirement.collaborators || [])
+        JSON.stringify(collaborators) !== JSON.stringify(requirement.collaborators || []) ||
+        owner !== (requirement.owner ?? "") ||
+        priority !== (requirement.priority ?? "") ||
+        due !== (requirement.due ?? "")
       : false;
 
   // 文档导入：解析 → 合并正文 → 即时落盘（与 CodebasePanel 同一范式，不等待「保存修改」）。
@@ -253,7 +275,10 @@ export function RequirementEditDialog({
     setSaving(true);
     setErr("");
     try {
-      await onSave(requirement.id, title.trim(), content, refs, collaborators);
+      await onSave(
+        requirement.id, title.trim(), content, refs, collaborators,
+        { owner: owner.trim() || undefined, priority: priority || undefined, due: due || undefined },
+      );
       onClose();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "保存失败");
@@ -281,7 +306,7 @@ export function RequirementEditDialog({
       onClose={onClose}
       title="编辑需求"
       description={requirement
-        ? `${requirement.name} · 标题 / 原文 / 引用 / 协作人员统一保存；文档导入与代码库绑定即时生效`
+        ? `${requirement.name} · 内容与属性统一保存；状态操作、文档导入与代码库绑定即时生效`
         : undefined}
       width="max-w-2xl"
       footer={footer}
@@ -447,10 +472,156 @@ export function RequirementEditDialog({
               />
             </Field>
 
-            {/* 保存副作用：紧跟在「统一保存」的内容编辑区之后，用户改完即知保存后果 */}
-            <Callout tone="warn" icon={<Pencil className="h-3.5 w-3.5" aria-hidden="true" />}>
-              保存后，对应需求的所有已执行阶段会被标记为「需重新运行并确认」。
-            </Callout>
+            {/* 属性组（随「保存修改」提交）：字段层只讲用户语义，不暴露存储格式——
+                负责人从成员里选（值是 id，显示的是姓名），日期用原生 date 控件自带格式。 */}
+            <div className="rounded-lg border border-border bg-muted/20 p-3">
+              <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="text-[12px] font-medium text-foreground">需求生命周期</span>
+                <Badge tone="neutral">随「保存修改」提交</Badge>
+                {/* 说明放在组标题这一行，而不是只挂在「负责人」一个字段下：
+                    否则该字段多出一行 hint，同排三个控件的基线被撑歪（截图里负责人下拉明显低于另两个）。 */}
+                <span className="text-[11px] text-fg-3">负责人可留空</span>
+              </div>
+              <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-3">
+                <Field label="负责人" htmlFor="req-edit-owner">
+                  {users && users.length > 0 ? (
+                    <select
+                      id="req-edit-owner"
+                      value={owner}
+                      onChange={(e) => setOwner(e.target.value)}
+                      className={SELECT_CLASS}
+                    >
+                      <option value="">未指定</option>
+                      {users.filter((u) => !u.disabled).map((u) => (
+                        <option key={u.id} value={u.id}>{u.display_name || u.username}</option>
+                      ))}
+                      {/* 历史负责人可能已不在成员列表：保留原值，避免打开弹窗就被静默清空 */}
+                      {owner && !users.some((u) => u.id === owner) && (
+                        <option value={owner}>{owner}（历史记录）</option>
+                      )}
+                    </select>
+                  ) : (
+                    <Input
+                      id="req-edit-owner"
+                      value={owner}
+                      onChange={(e) => setOwner(e.target.value)}
+                      placeholder="负责人 ID"
+                    />
+                  )}
+                </Field>
+                <Field label="优先级" htmlFor="req-edit-priority">
+                  <select
+                    id="req-edit-priority"
+                    value={priority}
+                    onChange={(e) => setPriority(e.target.value)}
+                    className={SELECT_CLASS}
+                  >
+                    <option value="">未指定</option>
+                    <option value="low">低</option>
+                    <option value="normal">普通</option>
+                    <option value="high">高</option>
+                    <option value="urgent">紧急</option>
+                  </select>
+                </Field>
+                <Field label="截止日期" htmlFor="req-edit-due">
+                  <Input
+                    id="req-edit-due"
+                    type="date"
+                    value={due}
+                    onChange={(e) => setDue(e.target.value)}
+                  />
+                </Field>
+              </div>
+            </div>
+
+            {/* 状态组（即时生效）：与上方「保存」语义物理分开。
+                只读状态用语义徽章；生命周期动作按破坏性分级——归档（从列表隐藏）
+                用 destructive，关闭 / 重开用 outline，绝不再伪装成可点文字。 */}
+            {(onCloseRequirement || onReopenRequirement || onArchiveRequirement) && (
+              <div className="rounded-lg border border-border bg-muted/20 p-3">
+                <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-[12px] font-medium text-foreground">状态与操作</span>
+                  <Badge tone="info">即时生效</Badge>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-[12px] text-fg-3">
+                    当前状态
+                    <Badge tone={
+                      requirement?.status === "closed" ? "warn"
+                        : requirement?.status === "archived" ? "neutral" : "brand"
+                    }>
+                      {requirement?.status === "closed" ? "已关闭"
+                        : requirement?.status === "archived" ? "已归档" : "进行中"}
+                    </Badge>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onCloseRequirement && requirement?.status !== "closed" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          const reason = window.prompt("关闭原因（可选）：");
+                          if (reason === null) return;
+                          setErr("");
+                          try {
+                            await onCloseRequirement(requirement!.id, reason || undefined);
+                            onClose();
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : "关闭失败");
+                          }
+                        }}
+                      >
+                        关闭需求
+                      </Button>
+                    )}
+                    {onReopenRequirement && requirement?.status === "closed" && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={async () => {
+                          setErr("");
+                          try {
+                            await onReopenRequirement(requirement!.id);
+                            onClose();
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : "重开失败");
+                          }
+                        }}
+                      >
+                        重开需求
+                      </Button>
+                    )}
+                    {onArchiveRequirement && (
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        title="从列表隐藏（关联数据保留，可在回收站恢复）"
+                        onClick={async () => {
+                          if (!window.confirm("归档需求将从列表隐藏（关联数据保留，可在回收站恢复）。确认归档？")) return;
+                          setErr("");
+                          try {
+                            await onArchiveRequirement(requirement!.id);
+                            onClose();
+                          } catch (e) {
+                            setErr(e instanceof Error ? e.message : "归档失败");
+                          }
+                        }}
+                      >
+                        归档
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 保存副作用：只在真的攒了未保存改动时才提示——常驻警告等于没有警告。
+                文案落到「本次改动 / 保存后」的因果上，用户改完即知后果。 */}
+            {dirty && (
+              <Callout tone="warn" icon={<AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />}>
+                本次改动保存后，该需求所有已执行阶段会被标记为「需重新运行并确认」。
+              </Callout>
+            )}
           </section>
 
           {/* 组 2 · 即时落库：与上方内容物理分隔，避免用户以为这些改动也要点保存。
@@ -481,6 +652,9 @@ export function RequirementEditDialog({
     </Modal>
   );
 }
+
+/** 原生 select 与 Input 共用同一视觉契约：8px 圆角、语义 token、统一焦点环。 */
+const SELECT_CLASS = "h-9 w-full rounded-lg border border-input bg-card px-3 text-sm text-foreground outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring transition-colors duration-150";
 
 /** 分组标题：把一个长弹窗切成「保存语义」不同的两块，配一枚徽标点明各自提交方式。 */
 function GroupHeading({ id, title, badge, hint }: {

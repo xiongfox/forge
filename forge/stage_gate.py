@@ -30,6 +30,7 @@ class StageGateMixin:
             config=getattr(self, "_config_service", None)
             and self._config_service(),
             extract_pending_items=getattr(self, "extract_pending_items", None),
+            derive_pending_items=getattr(self, "derive_pending_items", None),
             get_own_pending=getattr(self, "get_own_pending", None),
             filter_stale_ledger_items=getattr(self, "_filter_stale_ledger_items", None),
             check_ledger_gate=getattr(self, "check_ledger_gate", None),
@@ -39,6 +40,9 @@ class StageGateMixin:
             ledger_bindings=getattr(self, "ledger_bindings", None),
             sync_ledger_from_research=getattr(self, "sync_ledger_from_research", None),
             finalize_ledger_if_frozen=getattr(self, "finalize_ledger_if_frozen", None),
+            derive_code_facts=getattr(self, "derive_code_facts", None),
+            absorb_facts_build=getattr(self, "absorb_build_changes", None),
+            check_doc_references=getattr(self, "check_doc_references", None),
         )
 
     # ============ 确认门校验 ============
@@ -79,12 +83,20 @@ class StageGateMixin:
                                     by: str = None, exempt_reason: str = None,
                                     accept_regression: bool = False,
                                     accept_regression_reason: str = None,
+                                    accept_verdict: bool = False,
+                                    accept_verdict_reason: str = None,
+                                    accept_refs: bool = False,
+                                    accept_refs_reason: str = None,
                                     pending_override: Optional[dict] = None) -> Dict[str, Any]:
         """完整确认门判据（纯计算，不含写操作）——执行节点据此上报门禁结论。"""
         return await self._gate_service().evaluate_confirm_gate(
             requirement_id, stage_id, codebase_id, by=by,
             exempt_reason=exempt_reason, accept_regression=accept_regression,
             accept_regression_reason=accept_regression_reason,
+            accept_verdict=accept_verdict,
+            accept_verdict_reason=accept_verdict_reason,
+            accept_refs=accept_refs,
+            accept_refs_reason=accept_refs_reason,
             pending_override=pending_override)
 
     async def confirm_stage(self, requirement_id: str, stage_id: str, by: str = None,
@@ -93,10 +105,16 @@ class StageGateMixin:
                             exempt_reason: str = None,
                             accept_regression: bool = False,
                             accept_regression_reason: str = None,
-                            pending_override: Optional[dict] = None) -> Dict[str, Any]:
+                            pending_override: Optional[dict] = None,
+                            accept_verdict: bool = False,
+                            accept_verdict_reason: str = None,
+                            accept_refs: bool = False,
+                            accept_refs_reason: str = None) -> Dict[str, Any]:
         return await self._gate_service().confirm_stage(
             requirement_id, stage_id, by, allow_without_run, codebase_id,
-            exempt_reason, accept_regression, accept_regression_reason, pending_override)
+            exempt_reason, accept_regression, accept_regression_reason, pending_override,
+            accept_verdict, accept_verdict_reason,
+            accept_refs=accept_refs, accept_refs_reason=accept_refs_reason)
 
     async def _ingest_ledger_if_source(self, requirement_id: str, stage_id: str,
                                        codebase_id: str = None) -> None:
@@ -112,13 +130,15 @@ class StageGateMixin:
 
     async def _mark_stages_stale(self, requirement_id: str, stage_ids: List[str],
                                  codebase_id: str = None, source: str = "interaction",
-                                 from_plan: bool = False) -> int:
+                                 from_plan: bool = False, policy: str = "ledger") -> int:
         return await self._gate_service()._mark_stages_stale(
-            requirement_id, stage_ids, codebase_id, source, from_plan)
+            requirement_id, stage_ids, codebase_id, source, from_plan, policy)
 
     async def mark_systems_stale(self, requirement_id: str, systems: List[str],
-                                 source: str = "interaction") -> int:
-        return await self._gate_service().mark_systems_stale(requirement_id, systems, source)
+                                 source: str = "interaction",
+                                 policy: str = "ledger") -> int:
+        return await self._gate_service().mark_systems_stale(
+            requirement_id, systems, source, policy)
 
     async def mark_downstream_stale(self, requirement_id: str, stage_id: str,
                                     codebase_id: str = None):

@@ -55,6 +55,19 @@ def remote():
 # ---------------------------------------------------------------------------
 # 读：命中快照
 # ---------------------------------------------------------------------------
+async def test_media_reads_snapshot_and_never_writes_back():
+    """素材清单随快照下发：节点只读，save 返回 None 让调用方跳过。
+
+    抓取与落库都在控制面完成（`/api/media/<id>` 先查 `media_assets` 再读文件），
+    节点自己抓的图既没有入库记录、前端也取不到。
+    """
+    db = RemoteForgeDB(_snapshot(media=[{"asset_id": "a1", "width": 800, "height": 600}]))
+    assert [m["asset_id"] for m in await db.list_media(REQ)] == ["a1"]
+    assert await db.save_media({"asset_id": "a2"}) is None
+    # 写不落库，也不污染只读清单
+    assert [m["asset_id"] for m in await db.list_media(REQ)] == ["a1"]
+
+
 async def test_reads_hit_snapshot(remote):
     req = await remote.get_requirement(REQ)
     assert req["name"] == "需求一"

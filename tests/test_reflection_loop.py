@@ -260,7 +260,8 @@ async def test_confirm_exemption_roundtrip(real_orch):
         "# Plan\n\n"
         "## 现状分析\n\n"
         "```mermaid\nflowchart TD\n  A[现有模块] --> B[待改造点]\n```\n\n"
-        "内容"
+        "内容\n\n"
+        "## 需求规模评估\n\n判定为 Feature。\n"
     )
     await real_orch.state.save_draft(REQ, "plan", plan_draft,
                                      reflection=FORMAT_REFLECTION())

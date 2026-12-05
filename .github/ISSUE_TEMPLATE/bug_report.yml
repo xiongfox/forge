@@ -1,0 +1,62 @@
+name: Bug report
+description: 报告一个可复现的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索是否已有相同 issue。
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 操作系统 / Python 版本 / Node 版本 / forge 版本 / 部署方式（本机 or 容器）
+      placeholder: |
+        - OS: macOS 14
+        - Python: 3.11
+        - Node: 22
+        - forge: 0.2.0
+        - 部署: 本机 `python run_forge.py`
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 简明描述现象。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 一步步列出如何让问题出现。
+      placeholder: |
+        1. 进入 '...'
+        2. 点击 '...'
+        3. 看到错误
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      description: 你期望发生什么。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: 粘贴相关日志（请先脱敏，移除密钥/口令）。可附截图。
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 自检
+      options:
+        - label: 我已搜索现有 issue，确认不是重复提交
+          required: true
+        - label: 我已移除日志/截图中的敏感信息
+          required: true

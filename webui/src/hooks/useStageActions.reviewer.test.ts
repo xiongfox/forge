@@ -45,6 +45,7 @@ function harness() {
     setEditingDirty: vi.fn(),
     setViewingStage: vi.fn(),
     setSectionFill: vi.fn(),
+    setGateFix: vi.fn(),
     exemption: null,
     setExemption: vi.fn(),
     push,

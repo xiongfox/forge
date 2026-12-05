@@ -174,7 +174,9 @@ def test_self_review_warns_only_when_independent_required():
         return [e for e in events
                 if e.get("type") == "notice" and "同模型自评" in (e.get("text") or "")]
 
-    quiet = _orch()
+    # 仓库默认已把 require_independent 打开（2026-11-30 P0：让自评当场可见），
+    # 所以「静默」这一侧要显式关掉——否则断言的是配置，不是本用例要验的行为。
+    quiet = _orch({"require_independent": False})
     events = __import__("asyncio").run(_collect(quiet))
     assert not _warn_events(events)
 

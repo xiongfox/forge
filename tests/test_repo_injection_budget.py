@@ -297,18 +297,21 @@ def test_codebase_budget_is_shared_across_bindings(tmp_path):
         f"两库共注入 {len(out)} 字符，超过总预算 {total_budget} 的合理范围（未均摊）")
 
 
-# ----------------------- 真实源码路径白名单（2026-11-19）-------------------------
+# ------------------- 可引用文件 + 声明行号索引（2026-11-19 路径白名单，2026-12-02 加行号）------
 
 def test_real_source_paths_whitelist_injected(fake_repo):
-    """注入文本须含真实源码路径白名单段，供模型写证据时对照，从源头减少臆造。"""
+    """注入文本须含可引用文件段：路径真实 + 行号算好，供模型写证据时直接照抄。"""
     out = M._repo_summary(fake_repo, tokens=_tokens(), budget_chars=12000)
-    assert "真实源码路径白名单" in out
-    # 白名单里给出的是仓库里真实存在的相对路径（带 .java 后缀）
+    assert "可引用文件 + 声明行号索引" in out
+    # 段内给出仓库里真实存在的相对路径（带 .java 后缀），且附有类/方法/常量的声明行号
     assert "JpyForwardPullJob.java" in out
+    cite = [l for l in out.splitlines() if "  ← " in l]
+    assert cite, "可引用段必须至少给出一条带行号的条目"
+    assert any(("类 " in l or "方法 " in l or "常量 " in l) for l in cite)
 
 
 def test_whitelist_absent_when_no_sources(tmp_path):
-    """空仓库（无源码）不应注入空的白名单段。"""
+    """空仓库（无源码）不应注入空的可引用段。"""
     (tmp_path / "README.md").write_text("# 空\n", encoding="utf-8")
     out = M._repo_summary(tmp_path, tokens=_tokens(), budget_chars=6000)
-    assert "真实源码路径白名单" not in out
+    assert "可引用文件 + 声明行号索引" not in out

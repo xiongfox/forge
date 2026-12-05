@@ -79,6 +79,30 @@ describe("runStatus · 运行留痕", () => {
     expect(n!.tooltip).toContain(long);
   });
 
+  it("成功但有产出冲突：必须留痕（否则就是静默失败）", () => {
+    const n = runNotice(mkRun({ result: "success", result_conflicts: 2 }));
+    expect(n).not.toBeNull();
+    expect(n!.tone).toBe("warn");
+    expect(n!.kind).toBe("conflict");
+    expect(n!.label).toBe("产出待决");
+    // 数字如实：说「有 2 条」而不是含糊的「有产出冲突」
+    expect(n!.detail).toContain("2 条");
+    expect(n!.detail).toContain("历史版本");
+  });
+
+  it("成功且无冲突：不打扰（保持原口径）", () => {
+    expect(runNotice(mkRun({ result: "success", result_conflicts: 0 }))).toBeNull();
+    // 老记录没有这个字段，按 0 处理
+    expect(runNotice(mkRun({ result: "success" }))).toBeNull();
+  });
+
+  it("失败且同时有冲突：两条事实都要说，不吞冲突计数", () => {
+    const n = runNotice(mkRun({ result: "failed", failure_reason: "timeout", result_conflicts: 3 }));
+    expect(n!.tone).toBe("bad");
+    expect(n!.title).toContain("执行超时");
+    expect(n!.detail).toContain("3 条产出未生效");
+  });
+
   it("耗时格式化：缺值给空串，不编造 0", () => {
     expect(fmtDuration(820)).toBe("820ms");
     expect(fmtDuration(12400)).toBe("12.4s");

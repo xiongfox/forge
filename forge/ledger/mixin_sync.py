@@ -30,7 +30,6 @@ from .endpoints import admit_iface
 from .entries import parse_interaction_entries
 from .evidence import fabricated_evidence, planning_in_research
 from .flow import ifaces_compatible
-from .sanitize import has_scope_marker
 from .merge import (mark_statement_conflict, merge_candidates, merge_entries,
                     same_statement)
 from .render import all_in_scope_confirmed, render_ledger_doc
@@ -193,9 +192,12 @@ class LedgerSyncMixin:
         两道判据都收口在 evidence.py，与 research 门禁同源，不在入账层另写：
           1. planning_in_research —— 调研阶段写了「需新建/需改造/新增待实现」等规划内容，
              本身就不合规（规划由 Plan / Design 完成），降候选；
-          2. fabricated_evidence —— 无对端豁免时整条交互一条路径都核不到，降候选。
+          2. fabricated_evidence —— 任一引用的代码（路径或纯类名符号）核不到，降候选
+             （2026-11-24 收紧：不再「整条一条都核不到」才判，同类真路径不替假引用背书）。
         豁免：`accepted`（人工已背书）尊重人工决策，不做自动降级；接口本体已被代码双侧
         命中（`iface_verified=True`）时证据路径写歪不改变契约事实，第二道跳过避免误杀。
+        不豁免：`peer_unresearched` / 范围标注不再是免检令牌（2026-11-24 反转）——标了
+        「未调研」却填不存在的精确路径正是截图臆造条目的形态，照降候选。
         """
         adm = p.get("admission") or ""
         if adm not in FORMAL_ADMISSIONS:
@@ -212,13 +214,16 @@ class LedgerSyncMixin:
                     f"调研阶段包含规划内容（{'、'.join(marks[:2])}），不属于现状事实；"
                     "新增 / 改造接口的契约由 Design 阶段定义，降为候选")
                 return out
-        # 第二道：无对端豁免时，整条交互一条路径都核不到 → 降候选。
+        # 第二道：任一引用的代码（路径或纯类名）核不到 → 降候选。对端未调研标注不再豁免，
+        # 同行真路径也不替它背书（2026-11-24 收紧）。
+        # designed（新增接口本就没有真实路径）/ accepted（人工背书）仍保留跳过。
+        # external：对端是绑定库之外的外部系统，其调用点类可能落在未注入的库里、核不到，
+        # 由接口形态校验 + 人工确认兜底，不走「本侧路径存在性」这道判据（避免误杀合法外调）。
         if adm in (ADMISSION_DESIGNED, ADMISSION_EXTERNAL, ADMISSION_ACCEPTED):
             return p
         if p.get("iface_verified") is True:
             return p
-        exempt = bool(p.get("peer_unresearched")) or has_scope_marker(p.get("detail") or "")
-        missing = fabricated_evidence(evidence, bindings, peer_unresearched=exempt)
+        missing = fabricated_evidence(evidence, bindings)
         if not missing:
             return p
         out = dict(p)

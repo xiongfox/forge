@@ -1,6 +1,5 @@
 """forge · stage_run API 路由（从 server.py 拆分，端点契约不变）"""
 import os
-import json
 import re
 import yaml
 import uuid
@@ -19,12 +18,17 @@ from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from .state import orchestrator, state, db, run_manager
+# 建任务 / 去重 / 抢锁 / 任务态的唯一实现都在 agent 模块：并行组与扇出**委托**它，
+# 不在这里另写一套「怎么算在跑」——两套判据必然漂移（历史事故：建任务说重复、
+# 订阅却找不到任务）。
+from .agent import _ACTIVE_TASK_STATUS, _find_active_task, api_create_task
 from .deps import (
     _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
     _session_cache_get, _session_cache_set, _session_cache_invalidate,
 )
 from .. import auth as auth_mod
 from ..runners import request_executor_cancel
+from ..sse import frame, sse_headers, with_heartbeat
 from ..stage_run_manager import RequirementLocked
 from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
@@ -49,10 +53,18 @@ async def _sse_follow(session, cursor: int = 0, client_id: Optional[str] = None)
     A6：``client_id`` 非空时按客户端去重——同一 id 的新订阅会取消旧订阅（断线重连时
     旧连接常尚未被服务端感知），保证一个前端最多挂一条流，避免正文重复 append 翻倍；
     不同标签页 client_id 不同，仍可各自续看。不传则保持原「多订阅者各自独立」行为。
+
+    心跳：阶段跑起来后可能长时间没有新事件（执行器在读文件 / 思考 / 跑工具），
+    空闲超过代理 read timeout 就会被掐断。`with_heartbeat` 在静默期插 SSE 注释帧保活，
+    注释帧不触发前端 onmessage（解析侧只认 ``data:`` 行）。
     """
-    # 订阅生命周期（去重 / 取消 / 注销）在 run_manager 层，API 层只做序列化
-    async for ev in run_manager.follow_subscription(session, cursor, client_id):
-        yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+    async def _events():
+        async for ev in run_manager.follow_subscription(session, cursor, client_id):
+            yield frame(ev)
+
+    # 订阅生命周期（去重 / 取消 / 注销）在 run_manager 层，API 层只做序列化与保活
+    async for chunk in with_heartbeat(_events()):
+        yield chunk
 
 
 
@@ -76,7 +88,8 @@ async def api_stage_run(stage: str, requirement_id: str = Query(...),
 
     mode / shell_cli：指定执行模式（self 自研 / shell 执行器）与执行器 CLI（claude）；
     缺省按 需求覆盖 > 阶段配置 > 默认 解析（见 StageOrchestrator._effective_mode）。
-    fix_mode="reflection_fix"：修复性重跑，注入上一轮反思未达标项 + 上一轮产出（反思闭环 F1）。
+    fix_mode="reflection_fix"：修复性重跑，注入上一轮反思未达标项 + 上一轮产出（反思闭环 F1）；
+    fix_mode="gate_fix"：带确认门驳回反馈重跑（注入上一轮确认门拦下的意见，与普通重跑同样自动生效）。
     client_id：可选的前端标签页标识，同一 id 的重复订阅会替换旧流（A6 去重）。
     访问权：admin 或该需求的协作人。
     """
@@ -88,7 +101,7 @@ async def api_stage_run(stage: str, requirement_id: str = Query(...),
         session, existing = await run_manager.start(
             requirement_id, stage, provider=provider, model=model,
             mode=mode, shell_cli=shell_cli, codebase_id=codebase_id,
-            fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
+            fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill", "gate_fix") else None,
             _user=(getattr(request.state, "user", None) or {}).get("id"),
         )
     except RequirementLocked as e:
@@ -112,7 +125,8 @@ async def api_stage_run(stage: str, requirement_id: str = Query(...),
                 "message": f"阶段「{stage}」正在运行中（同一需求同一阶段同一系统不可并发执行），"
                            f"请等待当前运行完成，或刷新后以「订阅」方式续看。",
             })
-    return StreamingResponse(_sse_follow(session, 0, client_id), media_type="text/event-stream")
+    return StreamingResponse(_sse_follow(session, 0, client_id),
+                            media_type="text/event-stream", headers=sse_headers())
 
 
 
@@ -133,7 +147,8 @@ async def api_stage_run_stream(stage: str, requirement_id: str = Query(...),
     session = run_manager.get_session(requirement_id, stage, codebase_id)
     if not session:
         raise HTTPException(status_code=404, detail="该阶段当前没有进行中的运行会话")
-    return StreamingResponse(_sse_follow(session, cursor, client_id), media_type="text/event-stream")
+    return StreamingResponse(_sse_follow(session, cursor, client_id),
+                            media_type="text/event-stream", headers=sse_headers())
 
 
 
@@ -148,17 +163,7 @@ async def api_stage_run_status(stage: str, requirement_id: str = Query(...),
     的运行会话。访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
-    session = run_manager.get_session(requirement_id, stage, codebase_id)
-    if not session:
-        return {"running": False, "status": None, "started_at": None,
-                "event_count": 0, "error": None}
-    return {
-        "running": session.status == "running",
-        "status": session.status,
-        "started_at": session.started_at,
-        "event_count": len(session.events),
-        "error": session.error,
-    }
+    return await _stage_run_state(requirement_id, stage, codebase_id)
 
 
 
@@ -179,6 +184,97 @@ async def api_stage_run_cancel(stage: str, requirement_id: str = Query(...),
     await _require_requirement_access(request, requirement_id)
     cancelled = request_executor_cancel(requirement_id, stage, codebase_id)
     return {"cancelled": cancelled}
+
+
+# ============ 阶段间并行：统一走 Agent 任务通道 ============
+
+async def _launch_stage_task(request: Request, requirement_id: str, stage: str,
+                             codebase_id: Optional[str], params: Dict[str, Any],
+                             *, lock_scope: str = "stage"):
+    """把「跑这个阶段」登记成一条 Agent 任务，返回 `(status, extra)`。
+
+    为什么并行组 / 扇出必须走这条而不是本机 `run_manager.start`：前端订阅的是
+    Agent 任务通道（`GET /api/agent/tasks/{id}/stream`），它只能看见任务表里的东西。
+    本机 `run_manager` 起的运行**没有任务记录**，前端探测 `/agent/tasks/active`
+    永远 404 → 起来了也订阅不到实时输出，用户看到的就是「点了并行，什么都没发生」。
+
+    与建任务端点共用同一份实现（去重 / 抢锁 / 落库），只把 409 翻译成逐行状态：
+    `locked`（被别人占着，带回文案与持有者）与 `already_running`（本阶段已在跑）。
+    """
+    try:
+        rec = await api_create_task(request, {
+            "type": "stage_run",
+            "requirement_id": requirement_id,
+            "stage": stage,
+            "codebase_id": codebase_id or "",
+            "params": params or {},
+            "lock_scope": lock_scope,
+        })
+    except HTTPException as e:
+        detail = e.detail if isinstance(e.detail, dict) else {}
+        if detail.get("code") == "requirement_locked":
+            return "locked", {"message": detail.get("message"), "holder": detail.get("holder")}
+        if e.status_code == 409:
+            return "already_running", {}
+        raise
+    if rec.get("deduplicated"):
+        return "already_running", {"task_id": rec.get("task_id")}
+    return "started", {"task_id": rec.get("task_id")}
+
+
+async def _stage_tasks(requirement_id: str, stage: str,
+                       codebase_id: Optional[str]) -> tuple:
+    """该 (需求, 阶段, 系统) 的任务：返回 `(进行中的, 最近一条)`。
+
+    查询失败返回 `(None, None)`——状态查询是观测手段，不能因为一次库抖动就把
+    「有没有在跑」答错（答错会让前端决定去订阅或不订阅，都是错的动作）。
+    """
+    try:
+        rows = await db.list_agent_tasks(requirement_id=requirement_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("查询阶段任务失败（按无任务处理）: %s", e)
+        return None, None
+    cb = codebase_id or ""
+    mine = [r for r in rows
+            if str(r.get("type") or "") == "stage_run"
+            and str(r.get("stage") or "") == stage
+            and str(r.get("codebase_id") or "") == cb]
+    active = next(
+        (r for r in mine if str(r.get("status") or "") in _ACTIVE_TASK_STATUS), None)
+    return active, (mine[-1] if mine else None)
+
+
+async def _stage_run_state(requirement_id: str, stage: str,
+                           codebase_id: Optional[str]) -> Dict[str, Any]:
+    """阶段运行态的**唯一**回答：以 Agent 任务为准，旧本地通道仅在确有会话时兜底。
+
+    兜底只为兼容「仍在用 POST /api/stage/run/{stage} 的调用方」，且**只在 Agent 任务
+    完全查不到时**生效；两套同时有记录时以任务为准（同一件事不能有两个答案）。
+    """
+    active, latest = await _stage_tasks(requirement_id, stage, codebase_id)
+    if active or latest:
+        t = active or latest
+        return {
+            "running": active is not None,
+            "status": str(t.get("status") or "") or None,
+            "started_at": t.get("claimed_at") or t.get("created_at"),
+            "finished_at": t.get("finished_at"),
+            "event_count": 0,
+            "error": (str(t.get("reason_detail") or "") or None)
+            if str(t.get("outcome") or "") in ("failed", "interrupted") else None,
+        }
+    session = run_manager.get_session(requirement_id, stage, codebase_id)
+    if not session:
+        return {"running": False, "status": None, "started_at": None,
+                "finished_at": None, "event_count": 0, "error": None}
+    return {
+        "running": session.status == "running",
+        "status": session.status,
+        "started_at": session.started_at,
+        "finished_at": session.finished_at,
+        "event_count": len(session.events),
+        "error": session.error,
+    }
 
 
 # ============ 阶段间并行：跨系统扇出 ============
@@ -204,6 +300,34 @@ def _session_brief(codebase_id: str, name_by: Dict[str, str], session) -> Dict[s
         "error": session.error,
         "started_at": session.started_at, "finished_at": session.finished_at,
         "event_count": len(session.events),
+    }
+
+
+def _task_brief(codebase_id: str, name_by: Dict[str, str], task: Optional[dict],
+                active: bool) -> Dict[str, Any]:
+    """把一条 Agent 任务压成聚合状态条目；无任务以 idle 呈现。
+
+    与 `_session_brief` 同形状（前端只认这一份），差别只在数据源：任务态是
+    **跨节点权威**，会话态只在本机内存里有意义。
+    """
+    if task is None:
+        return {
+            "codebase_id": codebase_id or None,
+            "name": _system_label(codebase_id, name_by),
+            "status": "idle", "running": False, "error": None,
+            "started_at": None, "finished_at": None, "event_count": 0,
+        }
+    outcome = str(task.get("outcome") or "")
+    return {
+        "codebase_id": codebase_id or None,
+        "name": _system_label(codebase_id, name_by),
+        "status": str(task.get("status") or "") or "idle",
+        "running": bool(active),
+        "error": (str(task.get("reason_detail") or "") or None)
+        if outcome in ("failed", "interrupted") else None,
+        "started_at": task.get("claimed_at") or task.get("created_at"),
+        "finished_at": task.get("finished_at"),
+        "event_count": 0,
     }
 
 
@@ -280,23 +404,31 @@ async def api_stage_run_fanout(stage: str, requirement_id: str = Query(...),
                 ],
             })
             continue
-        try:
-            _session, existing = await run_manager.start(
-                requirement_id, stage, provider=provider, model=model,
-                mode=mode, shell_cli=shell_cli, codebase_id=cb_arg,
-                fix_mode=fix_mode if fix_mode in ("reflection_fix", "section_fill") else None,
-                _user=(getattr(request.state, "user", None) or {}).get("id"),
-            )
-        except RequirementLocked as e:
+        # 逐系统登记一条 Agent 任务，由执行节点认领后跑（控制面不执行）。
+        # 任务天然并行：互斥锁按「阶段|系统」分键，各系统各持一把。
+        params: Dict[str, Any] = {}
+        if provider:
+            params["provider"] = provider
+        if model:
+            params["model"] = model
+        if mode:
+            params["mode"] = mode
+        if mode == "shell" and shell_cli:
+            params["shell_cli"] = shell_cli
+        if fix_mode in ("reflection_fix", "section_fill", "gate_fix"):
+            params["fix_mode"] = fix_mode
+        status, extra = await _launch_stage_task(
+            request, requirement_id, stage, cb_arg, params, lock_scope="stage")
+        entry = {"codebase_id": cb_arg, "name": _system_label(cb, name_by)}
+        if extra.get("task_id"):
+            entry["task_id"] = extra["task_id"]
+        if status == "locked":
             # 该系统的锁被别人占着：不启动，并把「谁在跑」如实带回。
             # message 由后端给出（lock_message 唯一实现），前端只显示不拼装。
-            locked.append({"codebase_id": cb_arg,
-                           "name": _system_label(cb, name_by),
-                           "message": e.message(),
-                           "holder": e.holder})
+            entry.update({"message": extra.get("message"), "holder": extra.get("holder")})
+            locked.append(entry)
             continue
-        entry = {"codebase_id": cb_arg, "name": _system_label(cb, name_by)}
-        (already if existing else started).append(entry)
+        (already if status == "already_running" else started).append(entry)
 
     return {
         "stage": stage,
@@ -322,15 +454,43 @@ async def api_stage_run_status_all(stage: str, requirement_id: str = Query(...),
     binds = await db.list_codebase_bindings(requirement_id)
     bound_ids = [(b.get("id") or "") for b in binds]
     name_by = {cb: (b.get("name") or cb) for cb, b in zip(bound_ids, binds)}
-    sessions = run_manager.stage_sessions(requirement_id, stage)
+    try:
+        rows = await db.list_agent_tasks(requirement_id=requirement_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("查询阶段任务失败（按无任务处理）: %s", e)
+        rows = []
+    by_cb: Dict[str, List[dict]] = {}
+    for r in rows:
+        if str(r.get("type") or "") != "stage_run":
+            continue
+        if str(r.get("stage") or "") != stage:
+            continue
+        by_cb.setdefault(str(r.get("codebase_id") or ""), []).append(r)
+    # 旧本地通道的会话只作兜底：某个系统既没有任务记录、又有本机会话时才用它，
+    # 否则同一件事会出现「任务说 done、会话说 running」两个答案。
+    legacy = run_manager.stage_sessions(requirement_id, stage)
 
     systems: List[Dict[str, Any]] = []
     for cb in bound_ids:
-        systems.append(_session_brief(cb, name_by, sessions.get(cb)))
-    # 未绑定的历史会话（如解绑后残留 / 无系统共享记录）也要露出，避免状态凭空消失
-    for cb, session in sessions.items():
-        if cb not in bound_ids:
-            systems.append(_session_brief(cb, name_by, session))
+        items = by_cb.get(cb) or []
+        active = next(
+            (r for r in items if str(r.get("status") or "") in _ACTIVE_TASK_STATUS), None)
+        task = active or (items[-1] if items else None)
+        if task is None and legacy.get(cb) is not None:
+            systems.append(_session_brief(cb, name_by, legacy[cb]))
+            continue
+        systems.append(_task_brief(cb, name_by, task, active is not None))
+    # 未绑定的历史记录（解绑后残留 / 无系统共享）也要露出，避免状态凭空消失
+    for cb, items in by_cb.items():
+        if cb in bound_ids:
+            continue
+        active = next(
+            (r for r in items if str(r.get("status") or "") in _ACTIVE_TASK_STATUS), None)
+        systems.append(_task_brief(cb, name_by, active or items[-1], active is not None))
+    for cb, session in legacy.items():
+        if cb in bound_ids or cb in by_cb:
+            continue
+        systems.append(_session_brief(cb, name_by, session))
     return {
         "stage": stage,
         "running": any(x["running"] for x in systems),
@@ -443,16 +603,24 @@ async def api_stage_group_run(requirement_id: str = Query(...),
             rows.append(row)
             continue
         try:
-            _session, existing = await run_manager.start(
-                requirement_id, sid, codebase_id=cb_arg, _skip_lock=True)
-        except RequirementLocked as e:  # 防御：_skip_lock 分支本不该抛
+            # 组内成员各登记一条 Agent 任务（不传 provider/model：各阶段按
+            # 「需求覆盖 > 阶段配置 > 全局默认」各自解析，组内可跑不同模型 / 执行器）。
+            # 锁粒度是「阶段|系统」——同层兄弟本来就互为上游的兄弟，各持一把即可并行；
+            # 旧实现传 _skip_lock 绕开需求锁，现在不需要绕：锁压根不再按整需求分。
+            status, extra = await _launch_stage_task(
+                request, requirement_id, sid, cb_arg, {}, lock_scope="stage")
+        except HTTPException:
+            raise
+        if extra.get("task_id"):
+            row["task_id"] = extra["task_id"]
+        if status == "locked":
             row["status"] = "locked"
-            row["locked_by"] = e.holder
-            row["message"] = e.message()
+            row["locked_by"] = extra.get("holder")
+            row["message"] = extra.get("message")
             locked += 1
             rows.append(row)
             continue
-        if existing:
+        if status == "already_running":
             row["status"] = "already_running"
             already += 1
         else:

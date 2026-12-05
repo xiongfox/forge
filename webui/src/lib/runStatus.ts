@@ -61,6 +61,12 @@ export interface RunNotice {
   detail: string;
   /** tooltip 全文（窄栏截断时的完整信息） */
   tooltip: string;
+  /**
+   * 附加入口类型。当前只有 `conflict`：卡片据此在详情条右侧补一个
+   * 「查看待决版本」按钮——提示必须和能解决问题的入口在一起，
+   * 只写「产出未生效」而不给点开的地方，等于把问题留在原地。
+   */
+  kind?: "conflict";
 }
 
 /** 耗时格式化：毫秒 → 「820ms / 12.4s / 2m14s」。缺值给空串，不编造 */
@@ -80,21 +86,60 @@ export function failureReasonLabel(code?: string | null): string {
   return FAILURE_REASON_LABELS[code] || code;
 }
 /**
+ * 「跑完了但产出没生效」的独立留痕。
+ *
+ * 触发条件：服务端落库时判定本次正文与更新版本并发冲突 → 正文进 conflict 版本、
+ * **指针不移动**（这是 forge 写栅栏的正确选择：不覆盖别人的产出）。代价是用户
+ * 看到「运行成功」，实际正文还是旧的。这条提示就是那个代价的对冲——
+ * 不给它，安全性就变成了静默失败。
+ */
+function conflictNotice(run: RunSummary, conflicts: number): RunNotice {
+  const when = fmtDate(run.finished_at || run.started_at || undefined);
+  const dur = fmtDuration(run.duration_ms);
+  const bits = [dur && `耗时 ${dur}`, when].filter(Boolean).join(" · ");
+  const title = "本次产出未生效";
+  const detail = [
+    `有 ${conflicts} 条产出与更新版本冲突，已留作「待决」版本，正文未变更`,
+    bits,
+    "在「历史版本」里对比后采用",
+  ].filter(Boolean).join(" · ");
+  return {
+    tone: "warn",
+    label: "产出待决",
+    short: "产出待决",
+    title,
+    detail,
+    tooltip: `${title}\n${detail}`,
+    kind: "conflict",
+  };
+}
+
+/**
  * 由最近一次运行生成「留痕提示」。
  *
- * 返回 null = 无需留痕（还没跑过 / 运行中 / 成功 / 状态未知）。
+ * 返回 null = 无需留痕（还没跑过 / 运行中 / 成功且无冲突 / 状态未知）。
  * 有提示时：徽标 + 详情条共用同一份文案，保证两处说的不是两件事。
  */
 export function runNotice(run?: RunSummary | null): RunNotice | null {
   if (!run) return null;
   const meta = RESULT_META[run.result] || RESULT_META.unknown;
+  const conflicts = run.result_conflicts || 0;
+  // 先于 notice 判据：`success` 本来不提示，但「成功却没生效」必须提示，
+  // 否则这条路径只能靠用户主动点开「历史版本」才发现。
+  if (conflicts > 0 && !meta.notice) return conflictNotice(run, conflicts);
   if (!meta.notice) return null;
 
   const when = fmtDate(run.finished_at || run.started_at || undefined);
   const dur = fmtDuration(run.duration_ms);
   const reason = failureReasonLabel(run.failure_reason);
   const attempts = run.attempts > 1 ? `第 ${run.attempts} 次尝试` : "第 1 次尝试";
-  const detailBits = [attempts, dur && `耗时 ${dur}`, when].filter(Boolean).join(" · ");
+  const detailBits = [
+    attempts,
+    dur && `耗时 ${dur}`,
+    when,
+    // 失败/拦截同时还有冲突时不能吞掉冲突计数：两条事实都要说
+    conflicts > 0 && `另有 ${conflicts} 条产出未生效`,
+  ].filter(Boolean).join(" · ");
   // reason_detail 与 failure_reason 相同时不重复展示（避免「… · upstream_error」这种冗余）
   let raw = (run.reason_detail || "").trim();
   if (raw && raw === (run.failure_reason || "")) raw = "";

@@ -35,6 +35,17 @@ BLOCK_EVENT_TYPES = frozenset({
     "binding_untrusted",
 })
 
+# 门禁 pending 里除 items/entries 之外、服务端还原时要用的字段。上行时必须原样带上，
+# 否则「节点算出的完整结论」到服务端就残缺了：`issues`（research 交互格式的逐条意见）、
+# `sections`（章节契约结构化条目）、结论值门的 codes/conclusion/pass_rate 都属于这一类。
+# 判据只有一处（pending 的键），这里只做字段透传，不新增语义。
+_GATE_BLOCKER_PASSTHROUGH = (
+    "issues", "sections", "codes", "conclusion", "pass_rate", "min_pass_rate",
+    "systems", "cleared",
+    # 引用完整性门禁明细（与 api/confirm._GATE_PENDING_PASSTHROUGH 同集合，有测试断言）
+    "refs", "counts", "coverage", "truncated",
+)
+
 # 门禁拦截时给服务端的事件类型（前端据此区分「跑失败」与「被拦下」）
 _FLUSH_MAX_EVENTS = 50
 _FLUSH_INTERVAL = 0.3  # 秒
@@ -326,19 +337,40 @@ async def _build_confirm_gate(orch, requirement_id: str, stage: str, codebase_id
 
         blockers = []
         for key, info in pending.items():
-            blockers.append({
+            info = info or {}
+            blocker = {
                 "code": key if key in SELF_GATE_KEYS else "upstream_pending",
                 "detail": (info.get("reason") or info.get("name") or key),
                 "blocked_by": info.get("blocked_by"),
                 "items": info.get("items") or [],
                 "entries": info.get("entries") or [],
                 "upstream_stage": None if key in SELF_GATE_KEYS else key,
-            })
+            }
+            # 逐条意见必须原样上行：确认门被拦时服务端要从这里还原 pending 生成「带反馈
+            # 重跑」的注入内容（`api/confirm.py:_self_gate_feedback`）。此前只带
+            # items/entries，`research_interaction_format` 的 `issues` 在节点→服务端
+            # 这一跳被丢弃——重跑时整类意见凭空消失，用户看到的是「反馈只剩一条」。
+            # 这里按白名单原样透传（不改字段名，服务端按同一套键还原）。
+            for extra in _GATE_BLOCKER_PASSTHROUGH:
+                if info.get(extra) is not None:
+                    blocker[extra] = info[extra]
+            blockers.append(blocker)
+        # 输入指纹：覆盖门禁依赖的产出/reflection/台账状态，供服务端 confirm 判断
+        # 结论是否过期（产出在节点跑完后又被编辑 → 指纹失配 → 回落服务端现算）。
+        fingerprint = None
+        try:
+            from forge.gate_service import gate_input_fingerprint
+            states = await orch.state.list_states(requirement_id)
+            fingerprint = gate_input_fingerprint(states, snapshot.get("config_version"))
+        except Exception as e:
+            logger.warning("门禁输入指纹计算失败（结论将不携带指纹）：%s", e)
+
         return {
             "passed": not bool(pending),
             "evaluated_at": _now(),
             "node_id": cfg.node_id,
             "config_version": snapshot.get("config_version"),
+            "input_fingerprint": fingerprint,
             "blockers": blockers,
             "scope": "confirm",  # 与运行前门禁区分：这条结论回答「能否确认」
         }

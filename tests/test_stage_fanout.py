@@ -69,6 +69,29 @@ class FakeRunManager:
                    for s in self.stage_sessions(requirement_id, stage).values())
 
 
+class FakeTaskLauncher:
+    """替身：`sr.api_create_task`（建任务的唯一实现）。
+
+    扇出现在**只登记 Agent 任务**（控制面不执行，执行节点认领后跑），所以这里断言
+    「每个系统有没有各建一条任务」，而不是本机 run_manager 有没有起会话。
+    """
+
+    def __init__(self):
+        self.started = []      # [(stage, codebase_id)]
+        self.lock_scopes = []
+        self.running = {}      # (stage, cb) → task_id
+
+    async def __call__(self, request, body):
+        stage = body.get("stage") or ""
+        cb = body.get("codebase_id") or ""
+        self.lock_scopes.append(body.get("lock_scope") or "")
+        if (stage, cb) in self.running:
+            return {"task_id": self.running[(stage, cb)], "deduplicated": True}
+        self.started.append((stage, cb))
+        self.running[(stage, cb)] = f"t-{stage}-{cb}"
+        return {"task_id": f"t-{stage}-{cb}", "deduplicated": False}
+
+
 @pytest.fixture
 def wired(monkeypatch):
     orch = make_orchestrator()
@@ -77,12 +100,14 @@ def wired(monkeypatch):
     orch.forge_db.overrides[(REQ, "plan")] = {
         "requirement_id": REQ, "stage_id": "plan", "needs": ["research"]}
     rm = FakeRunManager()
+    launcher = FakeTaskLauncher()
     monkeypatch.setattr(sr, "orchestrator", orch)
     monkeypatch.setattr(sr, "db", orch.forge_db)
     monkeypatch.setattr(sr, "state", orch.state)
     monkeypatch.setattr(sr, "run_manager", rm)
+    monkeypatch.setattr(sr, "api_create_task", launcher)
     monkeypatch.setattr(deps, "db", orch.forge_db)   # _require_requirement_access 用模块级 db
-    return orch, rm
+    return orch, rm, launcher
 
 
 async def _fanout(stage: str, **kw):
@@ -97,7 +122,7 @@ async def _fanout(stage: str, **kw):
 # ---------------------------------------------------------------------------
 async def test_fanout_blocks_only_systems_with_unconfirmed_upstream(wired):
     """research 只在订单系统确认 → plan 扇出：订单启动、支付被拦并说明缺什么。"""
-    orch, rm = wired
+    orch, _, launcher = wired
     orch.state.put("research", CB_ORDER, "# 调研（订单）", status="confirmed")
     res = await _fanout("plan")
 
@@ -107,37 +132,42 @@ async def test_fanout_blocks_only_systems_with_unconfirmed_upstream(wired):
     # 展示名来自有效管道定义，前端据此给出「需先确认 X」的提示
     eff = await orch.effective_pipeline(REQ)
     assert res["blocked"][0]["missing_names"] == [eff["stages"]["research"]["label"]]
-    assert rm.started == [("plan", CB_ORDER)]
+    assert launcher.started == [("plan", CB_ORDER)]
 
 
 async def test_fanout_starts_all_when_every_system_ready(wired):
-    orch, rm = wired
+    orch, _, launcher = wired
     orch.state.put("research", CB_ORDER, "# 调研（订单）", status="confirmed")
     orch.state.put("research", CB_PAY, "# 调研（支付）", status="confirmed")
     res = await _fanout("plan")
     assert sorted(s["codebase_id"] for s in res["started"]) == sorted([CB_ORDER, CB_PAY])
     assert res["blocked"] == [] and res["total"] == 2
+    # 每个系统各一条任务，锁按「阶段」粒度（同需求不同系统因此可并行）
+    assert sorted(launcher.started) == sorted([("plan", CB_ORDER), ("plan", CB_PAY)])
+    assert set(launcher.lock_scopes) == {"stage"}
 
 
 async def test_fanout_does_not_restart_running_system(wired):
     """已在运行的系统不重复启动（否则与单系统接口一样会造成双跑）。"""
-    orch, rm = wired
+    orch, _, launcher = wired
     orch.state.put("research", CB_ORDER, "x", status="confirmed")
     orch.state.put("research", CB_PAY, "x", status="confirmed")
-    rm.sessions[("plan", CB_ORDER)] = FakeSession("plan", CB_ORDER, "running")
+    launcher.running[("plan", CB_ORDER)] = "t-plan-order"   # 该系统的任务已在跑
 
     res = await _fanout("plan")
     assert [x["codebase_id"] for x in res["already_running"]] == [CB_ORDER]
     assert [s["codebase_id"] for s in res["started"]] == [CB_PAY]
-    assert rm.started == [("plan", CB_PAY)]
+    assert launcher.started == [("plan", CB_PAY)]
 
 
 async def test_fanout_falls_back_to_single_system_without_bindings(wired):
     """需求未绑定代码库 → 回退「无系统」单跑，与改造前口径一致。"""
-    orch, _ = wired
+    orch, _, _ = wired
     orch.forge_db.bindings = []
     res = await _fanout("research")
-    assert res["started"] == [{"codebase_id": None, "name": "默认（未分系统）"}]
+    assert [(s["codebase_id"], s["name"]) for s in res["started"]] == [
+        (None, "默认（未分系统）")]
+    assert res["started"][0].get("task_id")
 
 
 async def test_fanout_rejects_unknown_codebase(wired):
@@ -158,7 +188,7 @@ async def test_fanout_rejects_stage_not_in_pipeline(wired):
 # ---------------------------------------------------------------------------
 async def test_status_all_lists_bound_systems_including_idle(wired):
     """已绑定但从未运行的系统也要列出（status=idle），否则前端拿不到完整系统清单。"""
-    orch, rm = wired
+    orch, rm, _ = wired
     rm.sessions[("plan", CB_ORDER)] = FakeSession("plan", CB_ORDER, "done")
     res = await sr.api_stage_run_status_all("plan", requirement_id=REQ,
                                             request=admin_request())
@@ -169,7 +199,7 @@ async def test_status_all_lists_bound_systems_including_idle(wired):
 
 
 async def test_status_all_reports_running_and_names(wired):
-    orch, rm = wired
+    orch, rm, _ = wired
     rm.sessions[("plan", CB_PAY)] = FakeSession("plan", CB_PAY, "running")
     res = await sr.api_stage_run_status_all("plan", requirement_id=REQ,
                                             request=admin_request())
@@ -194,7 +224,7 @@ async def test_concurrent_runs_keep_reflection_isolated(wired):
     这是并发改造的回归守卫：反思结论曾存在编排器（进程级单例）的属性上，
     两轮并发会互相覆盖——晚结束的系统会把早结束系统的结论写成自己的。
     """
-    orch, _ = wired
+    orch, _, _ = wired
 
     async def fake_run_doc(stage, requirement_id, provider, model,
                            code_changes="", codebase_id=None, fix_feedback=""):

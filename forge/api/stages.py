@@ -30,7 +30,7 @@ from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
-    REVIEWER_OVERRIDE_KEYS,
+    HUMAN_CONFIRMED_ITEMS_KEY, REVIEWER_OVERRIDE_KEYS,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..review.scope import review_scope_visible
@@ -239,12 +239,22 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
         # 「定制」判定：需求级覆盖（override）存在，或阶段在 sdlc.yaml 里定义了专属 skills
         # （即该阶段由流水线做了配置化，而非仅用全局默认），流程进度里均显示「定制 · 模型」徽章。
         stage_customized = bool(ov) or bool(st.get("skills"))
-        # 该阶段自身产出中的待确认项（含模型建议），供看板内联确认入口；无 requirement_id 时为空
-        content_items = (
-            orchestrator.extract_pending_items(
-                (st_state.get("draft_content") or st_state.get("confirmed_content") or "")
-            ) if requirement_id else []
-        )
+        # 该阶段自身产出中的待确认事项（含模型建议），供看板内联确认入口；无 requirement_id 时为空。
+        # 与运行 / 确认门禁同一判据：只认人工确认痕，模型预勾选 / 自写「已确认事项」
+        # 的条目同样出现在这里，否则会出现「门禁拦了、看板却没有可确认项」的死锁。
+        # pending_scope=requirement 的阶段（research）走需求级聚合（跨绑定条目带
+        # codebase_id 来源标注）——门禁拦了别的绑定的项，看板必须能确认它；
+        # 其余阶段保持预取的 st_state 直取，不回查库（避免 N+1）。
+        if requirement_id and orchestrator.stage_pending_scope(sid) == "requirement":
+            content_items = await orchestrator.get_own_content_pending(
+                requirement_id, sid, codebase_id)
+        else:
+            content_items = (
+                orchestrator.derive_pending_items(
+                    (st_state.get("draft_content") or st_state.get("confirmed_content") or ""),
+                    st_state.get(HUMAN_CONFIRMED_ITEMS_KEY),
+                ) if requirement_id else []
+            )
         content_confirmed = (
             orchestrator.extract_confirmed_items(
                 (st_state.get("draft_content") or st_state.get("confirmed_content") or "")
@@ -395,7 +405,15 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
     # 与 orchestrator.get_upstream_pending 同源口径（draft 优先），供前端在卡片上
     # 提前提示、点击「确认」时直接弹门禁弹窗；此处二次遍历复用已算出的 pending_items，
     # 避免每个阶段各读一次上游状态（N+1）。
-    pending_by_stage = {s["id"]: s["pending_items"] for s in out}
+    # 注意：上游门禁按**当前绑定**校验（多系统上游独立是显式设计），因此需求级聚合
+    # 的上游 pending_items 在此要滤掉其它绑定来的条目（codebase_id 标注），保证
+    # 「卡片提示的上游阻塞」与「真实上游门禁」一致——不一致就是新的假象。
+    cur_cb = codebase_id or ""
+    pending_by_stage = {
+        s["id"]: [it for it in s["pending_items"] if not it.get("codebase_id")
+                  or it.get("codebase_id") == cur_cb]
+        for s in out
+    }
     for s in out:
         up_pending: Dict[str, Any] = {}
         for up in s.get("input_doc_types") or []:

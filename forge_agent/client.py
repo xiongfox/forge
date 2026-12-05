@@ -109,10 +109,23 @@ class AgentClient:
 
     # ---- 节点自述能力（只用于界面提示，不参与门禁）----
     def capabilities(self, repos: Dict[str, str], extra: Dict[str, Any] = None) -> Dict[str, Any]:
-        import shutil
+        """探测本机可用的 CLI 执行器（与执行时 `is_installed()` 同源）。
 
-        clis = [name for name in ("claude", "codebuddy", "trae", "dsh")
-                if shutil.which(name)]
+        不能只扫 PATH 裸名：codebuddy / dsh 常装在 nvm 等非 PATH 位置，靠
+        `config/executors.yaml` 的 `overrides.<id>.bin` 或 `FORGE_CLI_<ID>_BIN`
+        指定才能用。裸名探测会把可用执行器误报成「未安装」，控制面按节点展示时
+        就会得到一份错的能力清单。
+        """
+        try:
+            from forge.cli_executors import EXECUTORS
+            clis = [eid for eid, ex in EXECUTORS.items() if ex.is_installed()]
+        except Exception as exc:
+            # 节点独立部署、拿不到 forge 包时退回裸名探测：能力提示降级即可，
+            # 不能让心跳因此失败。
+            logger.warning("加载执行器注册表失败，capabilities 回落到 PATH 探测: %s", exc)
+            import shutil
+            clis = [name for name in ("claude", "codebuddy", "trae", "dsh")
+                    if shutil.which(name)]
         return {
             "node_id": self._node_id,
             "cli": clis,

@@ -26,7 +26,7 @@ const WIDTH_CANVAS = "w-[360px]";
 // status / stale / runnable / running；SHORT_LABEL 与 STATUS_META 已移除。
 export function StageStepper({
   stages, currentId, viewingId, activeStage, onSwitch, onViewDoc,
-  outputs = {}, requirementName, codebaseName, runningStageId = null,
+  outputs = {}, requirementName, codebaseName, runningStageId = null, runningStageIds,
 }: {
   stages: StageInfo[];
   currentId: string | null;     // 流程当前所处环节（第一个未完成阶段）
@@ -37,14 +37,15 @@ export function StageStepper({
   outputs?: Record<string, string | null>;  // 各阶段产出（doc_type 内容），用于流程进度中罗列
   requirementName?: string;     // 需求标题，作为阶段文档下载文件名前缀
   codebaseName?: string | null; // 当前选中的代码库名称（胶囊系统条），作为文件名最前缀
-  runningStageId?: string | null; // SSE 正在运行的阶段：步骤条同步显示「运行中」
+  runningStageId?: string | null; // SSE 正在运行的阶段（单阶段兼容口径）
+  runningStageIds?: readonly string[]; // 并行运行时全部在跑阶段
 }) {
   // 验收标准默认折叠为一行，避免占用节点列表空间
   const [showAcceptance, setShowAcceptance] = useState(false);
   // 视图切换：列表（读单点状态）/ 画布（读依赖结构与回流关系）
   const [view, setView] = useState<"list" | "canvas">("list");
 
-  const ctx = { runningStageId };
+  const ctx = { runningStageId, runningStageIds };
   const stateOf = (s: StageInfo): StageState => deriveStageState(s, ctx);
   // 阶段级聚合：只有「已确认」计入 n/total，需重跑 / 驳回 / 待确认都不算完成
   const { confirmed, pct } = stageProgress(stages, ctx);
@@ -52,6 +53,7 @@ export function StageStepper({
   // 运行失败 / 中断 / 被拦截的阶段数：与 stale 正交（前者是运行结论，后者是产出需重做）。
   // 面板头给出总量，节点下方给出单条原因——窄栏放不下的完整信息进 tooltip。
   const failedCount = stages.filter((s) => runNotice(s.last_run)).length;
+  const runningCount = runningStageIds?.length ?? (runningStageId ? 1 : 0);
   const activeState = activeStage ? stateOf(activeStage) : null;
 
   const nodeCls = (state: StageState, isViewing: boolean, isCurrent: boolean) =>
@@ -89,6 +91,11 @@ export function StageStepper({
             <AlertTriangle className="h-3 w-3 shrink-0" /> {failedCount} 个阶段运行异常
           </div>
         )}
+        {runningCount > 1 && (
+          <div className="mt-1 flex items-center gap-1 text-[11px] text-brand font-semibold leading-tight">
+            <Workflow className="h-3 w-3 shrink-0" /> {runningCount} 个阶段并行中
+          </div>
+        )}
 
         {/* 视图切换：列表读「单点状态」，画布读「依赖结构 + 往回走」。
             两者回答的问题不同，所以做成并列的两个入口，而不是把画布硬塞进列表。 */}
@@ -120,7 +127,7 @@ export function StageStepper({
 
       {view === "canvas" ? (
         <div className="flex-1 overflow-y-auto thin-scroll">
-          <StageCanvas stages={stages} runningStageId={runningStageId} />
+          <StageCanvas stages={stages} runningStageId={runningStageId} runningStageIds={runningStageIds} />
         </div>
       ) : (
         <>

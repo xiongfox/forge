@@ -141,3 +141,46 @@ def test_local_dir_returns_existing_dir(tmp_path):
     from forge.repo_state import local_dir
 
     assert local_dir(str(tmp_path)) == tmp_path
+
+
+# ---------------------------------------------------------------------------
+# is_git_root：仓库「根」与「位于仓库内」必须区分
+#
+# 为什么单独守（2026-12-01 实测）：`git rev-parse --git-dir` 在仓库任意子目录里都成功，
+# 于是一个普通空目录只要放在仓库下面，就被当成独立仓库——构建变更清点出父仓库 702 个
+# 文件，`git worktree add` 复制的也是父仓库整棵树。判据必须「目录内直接有 .git」。
+# ---------------------------------------------------------------------------
+
+def test_is_git_root_true_for_repo(tmp_path):
+    from forge.repo_state import is_git_root
+
+    assert is_git_root(str(_repo(tmp_path))) is True
+
+
+def test_is_git_root_false_for_plain_dir(tmp_path):
+    from forge.repo_state import is_git_root
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert is_git_root(str(plain)) is False
+
+
+def test_is_git_root_false_for_subdir_of_repo(tmp_path):
+    """仓库内的子目录不是「仓库根」：否则 git 会把父仓库的改动算到它头上。"""
+    from forge.repo_state import is_git_root
+
+    repo = _repo(tmp_path)
+    sub = repo / "src"
+    sub.mkdir()
+    assert is_git_root(str(sub)) is False
+
+
+def test_is_git_root_handles_worktree_git_file(tmp_path):
+    """worktree / submodule 的 `.git` 是文件（`gitdir: ...`），仍应判为仓库根。"""
+    from forge.repo_state import is_git_root
+
+    repo = _repo(tmp_path)
+    wt = tmp_path / "wt"
+    _git(repo, "worktree", "add", "-q", str(wt), "-b", "wt-branch")
+    assert (wt / ".git").is_file()
+    assert is_git_root(str(wt)) is True

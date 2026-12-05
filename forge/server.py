@@ -40,7 +40,6 @@ from pydantic import BaseModel
 from .llm_client import LLMClient
 from .stage_orchestrator import StageOrchestrator, UpstreamPendingError
 from .stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
-from .stage_run_manager import run_manager
 from .code_review import REVIEW_STAGE_ID
 from .stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY, RESEARCH_SECTIONS_KEY,
@@ -70,6 +69,7 @@ from .api.stage_run import router as stage_run_router
 from .api.confirm import router as confirm_router
 from .api.review import router as review_router
 from .api.ledger import router as ledger_router
+from .api.code_facts import router as code_facts_router
 from .api.providers import router as providers_router
 from .api.executors import router as executors_router
 from .api.litellm_config import router as litellm_config_router
@@ -78,6 +78,7 @@ from .api.users import router as users_router
 from .api.pipeline import router as pipeline_router
 from .api.stage_templates import router as stage_templates_router
 from .api.metrics import router as metrics_router
+from .api.media import router as media_router
 from .api.roles import router as roles_router
 from .api.agent import router as agent_router
 
@@ -374,12 +375,14 @@ app.include_router(stage_run_router)
 app.include_router(confirm_router)
 app.include_router(review_router)
 app.include_router(ledger_router)
+app.include_router(code_facts_router)
 app.include_router(providers_router)
 app.include_router(executors_router)
 app.include_router(litellm_config_router)
 app.include_router(overrides_router)
 app.include_router(users_router)
 app.include_router(pipeline_router)
+app.include_router(media_router)
 app.include_router(stage_templates_router)
 app.include_router(metrics_router)
 app.include_router(roles_router)

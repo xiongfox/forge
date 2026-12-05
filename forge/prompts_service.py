@@ -37,6 +37,8 @@ SYSTEM_PLACEHOLDERS: Dict[str, str] = {
     "multi_codebase_guidance": "多代码库调研专项指引",
     "realized": "代码库已存在实现注入",
     "interaction_ledger": "跨系统交互契约台账",
+    "code_facts": "代码事实清单（已核验的路径 / 行号 / 符号，写「证据：」只能从这里抄）",
+    "context_file_check": "设计《上下文文件引用清单》与当前仓库的核对结果（构建前失效提示，不阻断）",
     "prior_confirmed": "上游已确认结论",
     "inputs": "上游阶段产出",
     # 「待确认事项 / 已确认事项」统一格式规范（单一事实源，正文见 runners 的 _PENDING_FORMAT_GUIDE）。

@@ -11,7 +11,8 @@ import { PendingItemCard } from "./PendingItemCard";
 import { SystemCombobox } from "./SystemCombobox";
 import { renderRich, cleanSysName } from "../lib/richText";
 import type {
-  InteractionLedger, LedgerCandidate, LedgerEntry, LedgerEntryStatus, LedgerVerdict, StageInfo,
+  InteractionLedger, LedgerCandidate, LedgerEntry, LedgerEntryStatus, LedgerUnregistered,
+  LedgerVerdict, StageInfo,
 } from "../lib/api";
 
 // 跨系统交互契约台账面板（虚拟阶段 interaction_ledger）。
@@ -117,7 +118,7 @@ function dedupeIfaceInDetail(detail: string, iface: string): string {
 export function InteractionLedgerPanel({
   data, busy, onConfirm, onReingest, onRebuild, onClear, onDeleteEntry,
   onConfirmEntry, onResolveEntry, onMergeEntry, onEditEntry, onRejudge, stages,
-  onPromoteCandidate, onDismissCandidate, onSetScope,
+  onPromoteCandidate, onDismissCandidate, onSetScope, onScanUnregistered,
 }: {
   data: InteractionLedger;
   busy?: boolean;
@@ -149,6 +150,11 @@ export function InteractionLedgerPanel({
   onDismissCandidate?: (candidateId: string) => Promise<boolean> | boolean;
   /** 人工改判「是否属于本需求范围」：链路判定只是提示，人可以改回来（auto = 交回链路） */
   onSetScope?: (entryId: string, scope: "in" | "out" | "auto") => Promise<boolean> | boolean;
+  /**
+   * 代码反查「台账漏写」的交互（只读提示）。要 walk 全部绑定仓库，冷启动数秒，
+   * 因此做成按需触发，不并进打开面板时的台账读取。
+   */
+  onScanUnregistered?: (force?: boolean) => Promise<LedgerUnregistered | null>;
 }) {
   // 校准/重建要读本机源码，控制面实例没有这个能力（服务端 501）。
   const { executionAvailable } = usePlane();
@@ -159,6 +165,10 @@ export function InteractionLedgerPanel({
   // 诊断（悬空 / 覆盖矩阵 / 疑似重复）：默认收起。这些是「调研是否漏了」的机器推测，
   // 不是契约本身；和主表平铺在一起时，用户要在一屏里同时消化事实与推测。
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  // 代码反查结果：null = 还没扫过（只显示按钮），扫过才展示统计与清单。
+  // 与台账数据分开存：它是一次显式动作的结果，刷新台账（入账 / 确认）不该把它清掉。
+  const [scan, setScan] = useState<LedgerUnregistered | null>(null);
+  const [scanning, setScanning] = useState(false);
   // 「与需求无关」的条目：默认折叠。它们不是错，只是不属于本次需求——
   // 平铺会把范围内的几条挤散，用户还得逐条判断哪条跟自己有关。
   const [showOutOfScope, setShowOutOfScope] = useState(false);
@@ -556,6 +566,100 @@ export function InteractionLedgerPanel({
           </div>
         )}
 
+        {/* 代码反查漏写：现有核验全是「写了 → 核它真不真」，漏写的没有任何机制发现
+            （一个方向里漏掉 1 条、写了 3 条时，系统对覆盖矩阵仍显示有契约）。
+            这里从代码事实（@FeignClient 的映射方法 / 同名 topic 的生产与消费两侧）
+            反查交互，与台账已记条目比对。只提示、不拦门禁——Feign 服务名
+            （order-service）与仓库名（t-order）对不上时无法判定，宁可不报。 */}
+        {onScanUnregistered && (
+          <div className="rounded-lg border border-border bg-card px-3 py-2">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="text-[12px] font-semibold text-foreground">
+                  代码反查：台账有没有漏记的交互
+                </div>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
+                  从各绑定库的 <span className="font-mono">@FeignClient</span> 映射方法与同名 topic
+                  的生产 / 消费两侧反查，再与已有条目比对。只提示，不拦门禁。
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={scanning || busy}
+                className="h-6 shrink-0 rounded-md px-1.5 text-[11px]"
+                onClick={async () => {
+                  setScanning(true);
+                  const r = await onScanUnregistered(true);
+                  setScanning(false);
+                  if (r) setScan(r);
+                }}
+              >
+                {scanning
+                  ? <><Loader2 className="mr-1 h-3 w-3 animate-spin" />反查中</>
+                  : <><RefreshCw className="mr-1 h-3 w-3" />{scan ? "重新反查" : "开始反查"}</>}
+              </Button>
+            </div>
+            {scan && (
+              <div className="mt-2 space-y-1.5">
+                <div className="text-[11px] leading-relaxed text-muted-foreground">
+                  已扫 {scan.scanned.length} 个库（{scan.scanned.join("、") || "无"}）
+                  {scan.skipped.length > 0
+                    && `；${scan.skipped.length} 个库没有本地目录、无法反查（${scan.skipped.join("、")}）`}
+                  {scan.unresolved_peer > 0
+                    && `；${scan.unresolved_peer} 条调用的服务名落不到绑定系统，未计入`}
+                </div>
+                {scan.items.length === 0 ? (
+                  <div className="rounded-md border border-dashed border-border px-2 py-1.5 text-[11px] text-muted-foreground">
+                    没有发现漏记的跨系统交互。
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-1.5 text-[12px] font-semibold text-amber-700">
+                      <TriangleAlert className="h-3.5 w-3.5" />
+                      发现 {scan.total} 条代码里存在、台账未记（或方向记反）的交互
+                      {scan.truncated > 0 && `，此处只展示前 ${scan.items.length} 条`}
+                    </div>
+                    {scan.items.map((it) => (
+                      <div
+                        key={`${it.kind}-${it.caller_id}-${it.callee_id}-${it.iface}`}
+                        className="rounded-md border border-amber-200/70 bg-amber-50/50 px-2 py-1.5 text-[11px] leading-relaxed"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={cn(
+                              "rounded border px-1 py-0.5 text-[11px]",
+                              it.status === "reversed"
+                                ? "border-rose-200 bg-rose-100 text-rose-700"
+                                : "border-amber-200 bg-amber-100 text-amber-800"
+                            )}
+                          >
+                            {it.status === "reversed" ? "方向记反" : "台账未记"}
+                          </span>
+                          <span className="font-medium text-foreground">
+                            {it.caller} → {it.callee}
+                          </span>
+                          <span className="font-mono text-foreground">{it.iface}</span>
+                        </div>
+                        <div className="mt-0.5 text-muted-foreground">{it.evidence}</div>
+                        <div className="mt-0.5 text-muted-foreground">
+                          {it.status === "reversed" ? (
+                            <>台账里 <span className="font-mono">{it.reverse_entry}</span> 的方向与此相反，
+                              在条目行内「修订」方向即可（不要新加一条）。</>
+                          ) : (
+                            <>补录方式：让 <b>{it.caller}</b> 的 research 补写这条交互后点「重新归并」；
+                              若代码里的端点是新增的，先确认契约要点（字段 / 时机 / 幂等）再补。</>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 系统对覆盖：多库场景下「哪两个系统之间一条契约都没有」必须可见——
             门禁只能拦「写错了」，拦不住「压根没写」，漏调研只能靠人看一眼。
             零契约的对照样列出，明确说明不拦门禁（哪两个系统真没交互无法先验判定）。 */}
@@ -771,6 +875,33 @@ export function InteractionLedgerPanel({
                       )}>
                         {renderRich(detailText)}
                       </div>
+                      {/* 契约维度（后端把自由文本拆成结构后下发）：让人一眼看到这条契约
+                          「字段 / 时机 / 幂等 / 补偿」分别说了什么；两侧说法不一致时单独告警——
+                          整体相似度只回答「像不像同一件事」，不回答「异步还是同步」。 */}
+                      {e.contract?.structured && (
+                        <div className="mt-1 flex max-w-[340px] flex-wrap gap-1">
+                          {Object.entries(e.contract.dims).map(([dim, vals]) => {
+                            const text = vals.join("；");
+                            return (
+                              <span
+                                key={dim}
+                                className="rounded border border-border bg-muted/50 px-1 py-0.5 text-[11px] text-muted-foreground"
+                                title={text}
+                              >
+                                {dim}：{text.length > 18 ? `${text.slice(0, 18)}…` : text}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {(e.contract?.divergent?.length ?? 0) > 0 && (
+                        <div className="mt-1 max-w-[340px] rounded border border-amber-200 bg-amber-50/60 px-1.5 py-1 text-[11px] leading-relaxed text-amber-900">
+                          ⚠ 两侧说法不一致：
+                          {e.contract!.divergent
+                            .map((d) => `${d.dim}（${d.values.join(" / ")}）`)
+                            .join("；")}
+                        </div>
+                      )}
                       {detailText.length > 120 && (
                         <button
                           type="button"

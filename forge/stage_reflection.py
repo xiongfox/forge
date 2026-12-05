@@ -33,8 +33,9 @@ from .cli_executors import get_executor, uses_gateway
 from typing import Dict, Any, List, Optional, AsyncIterator
 
 from .stage_constants import _PENDING_HEADING_RE, _CONFIRMED_HEADING_RE
-from .stage_config import LEDGER_STAGE_ID
+from .stage_config import HUMAN_CONFIRMED_ITEMS_KEY, LEDGER_STAGE_ID
 from .stage_sections import validate_required_sections
+from .pending_text import split_confirmed_by_source
 
 logger = logging.getLogger(__name__)
 
@@ -42,10 +43,11 @@ logger = logging.getLogger(__name__)
 # 是否注册了对应角色（缺省时 _system_prompt 返回空串，也能正常工作）。
 _REFLECTION_SYSTEM = (
     "你是一名严谨的软件产研验收评审员，擅长依据明确的验收标准，对一份阶段产出做"
-    "客观、逐条的反思检查。你的判断只依据给定的验收标准、阶段产出本身，以及产出中"
-    "文档作者**已明确闭环的「已确认结论**——后者是既定事实，应作为判定对应验收标准"
-    "已满足的**正向证据**，若验收标准已被某条已确认结论覆盖，应判 met=true 并引用该"
-    "确认项；你的判断不臆测缺失内容，也不因表述漂亮而放宽判定。你严格按要求的 JSON"
+    "客观、逐条的反思检查。你的判断只依据给定的验收标准、阶段产出本身，以及"
+    "**用户在阶段卡片上逐条确认过的结论**——后者是既定事实，可作为判定对应验收标准"
+    "已满足的**正向证据**，若验收标准已被某条确认结论覆盖，应判 met=true 并引用该"
+    "确认项；产出作者自己写下的「已确认事项」只是**自述**，不是事实，必须回正文核对。"
+    "你的判断不臆测缺失内容，也不因表述漂亮而放宽判定。你严格按要求的 JSON"
     "结构输出，不附加多余文字。"
     "若存在【客观验证结果】，那是系统实际执行命令得到的**事实证据**，必须作为判定依据："
     "例如构建/编译未通过时，「本地构建/编译通过」这一验收标准必须判定为 met=false；"
@@ -125,7 +127,8 @@ def reflection_empty_hint(data: Dict[str, Any]) -> str:
 # 生产级清单红线：禁止「生成者自评」。即便裁判模型与生成模型相同，也必须切断
 # 「作者自述 → 直接放行」的捷径——否则反思会退化为对产出文字的复述，失去验收价值。
 # 具体做法：把「作者自我评价」明确排除在证据之外，要求 met=true 必须有可定位依据；
-# 唯一豁免是文档的「已确认结论」（那是经过用户拍板的既定事实）。
+# 唯一豁免是【人工逐项确认的结论】——用户逐条点过确认的才算，作者自己在产出里写的
+# `- [x]` 同样属自述，不享受该豁免（否则作者一行自声明即可让自己的验收项通过）。
 _STRICT_EVIDENCE_DISCIPLINE = (
     "\n\n# 独立评审纪律（本次强制，违反即视为评审无效）\n"
     "- 你与产出作者**不共享上下文**：正文里的**自我评价**（如「已完成」「已覆盖」"
@@ -133,8 +136,9 @@ _STRICT_EVIDENCE_DISCIPLINE = (
     "- 每条 met=true 必须在 comment 中给出产出里**可定位**的具体依据"
     "（章节标题 / 表格行 / 清单条目 / 代码或命令输出）；无法定位到具体内容时，"
     "必须判 met=false，并在 comment 中注明「无法定位依据」；\n"
-    "- 唯一豁免：依据来自【已确认结论】时，可直接引用该确认项（那是用户已拍板的既定事实），"
-    "无需重复定位其正文；\n"
+    "- 唯一豁免：依据来自【人工逐项确认的结论】时，可直接引用该确认项（那是用户逐条"
+    "拍板的既定事实），无需重复定位其正文；【模型自声明的已确认事项】**不享受**该豁免，"
+    "它必须按上面的规则在正文里定位依据；\n"
     "- 不得因产出篇幅长、措辞专业、结构完整而放宽实质判定；判定只看「标准是否真被满足」。"
 )
 
@@ -144,7 +148,7 @@ def _reflection_system_prompt(strict_evidence: bool = True) -> str:
     return _REFLECTION_SYSTEM + (_STRICT_EVIDENCE_DISCIPLINE if strict_evidence else "")
 
 
-def _extract_sections(full: str, heading_re, max_chars: int = 1800) -> str:
+def _extract_sections(full: str, heading_re, max_chars: Optional[int] = 1800) -> str:
     """从阶段产出中抽取所有匹配 `heading_re` 的章节区块（标题行 + 其下内容，直到下一个
     Markdown 标题为止），供反思评审员聚焦文档**自声明的事实**。
 
@@ -187,7 +191,7 @@ def _extract_sections(full: str, heading_re, max_chars: int = 1800) -> str:
     if not blocks:
         return ""
     text = "\n\n".join(blocks).strip()
-    if len(text) > max_chars:
+    if max_chars and len(text) > max_chars:
         text = text[:max_chars] + "\n…(已截断)"
     return text
 
@@ -198,13 +202,12 @@ def _extract_pending_section(full: str, max_chars: int = 1800) -> str:
     return _extract_sections(full, _PENDING_HEADING_RE, max_chars)
 
 
-def _extract_confirmed_section(full: str, max_chars: int = 1800) -> str:
-    """抽取全部「已确认事项」区块（已闭环决策 / AI 主动声明的确认结论），供反思评审员
-    把这些**已闭环结论**作为判定对应验收标准已满足的**正向证据**。
+def _extract_confirmed_section(full: str, max_chars: Optional[int] = 1800) -> str:
+    """抽取全部「已确认事项」区块原文（**含模型自声明**）。
 
-    典型场景：设计阶段前端原型子阶段在「需求不涉及前端变动」时，会在独立的
-    「## 已确认事项」章节输出「需求不涉及到前端变动」等已闭环结论——反思评审员应据此
-    把与该排除范围相关的验收标准判为 met=true，而非因未产出被排除内容而判未满足。
+    只负责取文本，不判来源：`_build_reflection_prompt` 会再把结果交给
+    `pending_text.split_confirmed_by_source`，按「人工逐项确认 / 模型自声明」分栏。
+    直接把整章当正向证据是本模块 2026-11-30 修掉的漏洞（作者补一行 `- [x]` 即可自证）。
     """
     return _extract_sections(full, _CONFIRMED_HEADING_RE, max_chars)
 
@@ -424,12 +427,16 @@ class StageReflectionMixin:
         # 绑定系统数：用于「单系统豁免」——只绑 1 个系统时，「跨代码库数据交互 / 跨系统契约
         # 专章」类验收项前提不成立，不应判为缺失。DB 不可用时回 -1（未知，不做豁免避免误判）。
         cb_count = await self._count_bound_codebases(requirement_id)
+        # 人工逐项确认记录：跨系统取并集（同一需求同一阶段，各系统各自确认；文案层面的
+        # 归属已足够——误把 A 系统确认的条目当 B 系统的正向证据，代价远小于「作者自证」）。
+        human_items = await self._human_confirmed_items(requirement_id, stage.get("id"))
         # 裁判后端：默认沿用阶段自身（行为不变）；配置独立裁判则切换，并记录同源标记。
         rv_provider, rv_model, reviewer_meta = await self._resolve_reflection_reviewer(
             stage, requirement_id, provider, model)
         prompt = self._build_reflection_prompt(
             stage, full, acceptance, verifications, codebase_count=cb_count,
-            focus_criteria=focus_criteria, decision_note=decision_note)
+            focus_criteria=focus_criteria, decision_note=decision_note,
+            human_items=human_items)
         strict = True
         try:
             strict = self.reflection_strict_evidence()
@@ -532,6 +539,9 @@ class StageReflectionMixin:
         # 单系统豁免：绑定 <2 个系统时，把「跨代码库数据交互 / 跨系统契约专章」类验收项
         # 被误判未满足的项强制置为 met=true（N/A）。
         data = self._apply_single_system_exemption(data, acceptance, cb_count)
+        # 章节已通过的项不得再判未满足：与单系统豁免同一纪律（确定性结果优先），纠正
+        # 模型无视注入、凭印象报「缺章」的误判，避免已存在章节被反复打回且无法自愈。
+        data = self._apply_section_pass_exemption(stage, full, data)
         # 裁判身份随结论落库：前端据此提示「独立裁判 / 同模型自评」，用户可判断结论可信度。
         data["reviewer"] = reviewer_meta
         return data
@@ -546,6 +556,7 @@ class StageReflectionMixin:
         codebase_count: int = -1,
         focus_criteria: List[str] = None,
         decision_note: str = "",
+        human_items: Optional[List[str]] = None,
     ) -> str:
         stage_name = stage.get("name") or stage.get("id")
         # 局部重验（决策确认后）：只把上一轮「未达标」的标准交给评审员重新判定，
@@ -590,15 +601,27 @@ class StageReflectionMixin:
                 "对结构缺失项无需重复判定其存在性——这是由章节契约门禁负责的结构检查，"
                 "若结构项缺失，对应验收标准应直接判 met=false 并引用门禁给出的 guidance。\n\n"
             )
-        # 已确认结论（已闭环决策）：作为判定验收标准已满足的**正向证据**注入
-        confirmed_text = _extract_confirmed_section(full)
+        # 已确认事项按**来源**分栏（2026-11-30）：只有人工逐项确认过的条目算正向证据。
+        # 模型自己在产出里写的 `- [x]` 只是自我声明——若一并当既定事实，作者补一行
+        # 「- [x] 已完成代码分析」就能把硬性验收项判成 met=true（自己给自己判卷）。
+        confirmed_text, self_declared_text = split_confirmed_by_source(
+            _extract_confirmed_section(full, max_chars=None), human_items or [])
         pending_text = _extract_pending_section(full)
         confirmed_block = (
-            "# 本阶段【已确认结论】（从产出抽取的「已确认事项」区块；这些是文档作者"
-            "**已明确闭环**的决策 / 结论，属于既定事实，评审时应作为判定对应验收标准"
-            "已满足的**正向证据**——若某条验收标准已被这些已确认结论覆盖或满足，应判"
-            "met=true 并引用对应确认项作为依据）\n"
-            + (confirmed_text + "\n\n" if confirmed_text else "")
+            "# 本阶段【人工逐项确认的结论】（用户在阶段卡片上**逐条点过确认**的决策，属于"
+            "既定事实，可作为判定对应验收标准已满足的**正向证据**——若某条验收标准已被这些"
+            "确认结论覆盖，应判 met=true 并引用对应确认项作为依据）\n"
+            + (confirmed_text + "\n\n" if confirmed_text
+               else "（无：本阶段没有任何「人工逐项确认」记录）\n\n")
+        )
+        self_declared_block = (
+            "# 本阶段【模型自声明的已确认事项】（产出作者自己写在「已确认事项」里的 `- [x]`，"
+            "**未经人工逐项确认，不是外部事实**）\n"
+            + (self_declared_text + "\n\n" if self_declared_text else "（无）\n\n")
+            + "对这一段的要求：**不得仅凭这些自声明把验收标准判为 met=true**。必须回到"
+            "【阶段产出】正文核对声明所指的内容是否真实存在、是否足以满足该条标准；"
+            "正文里找不到对应内容、或只有结论式断言而无事实支撑时判 met=false，并在 comment "
+            "中指出「仅自声明、正文无对应依据」。\n\n"
         )
         pending_block = (
             "# 本阶段【待确认事项】（从产出抽取的「待确认事项」区块；这些是**仍需决策**的"
@@ -649,12 +672,14 @@ class StageReflectionMixin:
         return (
             local_block + decision_block
             + f"你是「{stage_name}」阶段的验收评审员。请严格依据下列【验收标准】，并**综合结合**"
-            f"本阶段产出的【已确认结论】与【待确认事项】，对【阶段产出】进行反思检查，"
+            f"本阶段产出的【人工逐项确认的结论】【模型自声明的已确认事项】与【待确认事项】，"
+            f"对【阶段产出】进行反思检查，"
             f"逐条判定验收标准是否满足。\n\n"
             f"【验收标准】（共 {len(criteria)} 条）\n{crit}\n\n"
             f"【阶段产出】\n<OUTPUT>\n{full}\n</OUTPUT>\n\n"
             f"{section_block}"
             f"{confirmed_block}"
+            f"{self_declared_block}"
             f"{pending_block}"
             f"{verifications_text}"
             f"{single_block}"
@@ -664,26 +689,30 @@ class StageReflectionMixin:
             "- **comment 必须简练**：单条控制在 100 字以内，只说「结论 + 一处可定位依据」。"
             "不得整段复述产出原文，不得把同一句话换几个连接词反复重写——"
             "一旦出现重复表述，评审结果会被判为无效并丢弃；\n"
-            "- **「业务语言纪律」判定特别说明**：该标准的唯一例外是「代码库现状分析」章节——"
-            "允许点名**概念层**的技术栈与框架（如 Java / Spring / XXL-JOB）以及高层模块 / 服务 / "
-            "页面概念（如「支付服务」「订单模块」「收银台页面」）。因此判定时：① 仅在「现状分析」"
-            "之外的章节出现具体实现标识符（具体类名如 `XxxService` / `XxxUtil`、方法名、字段名、"
-            "枚举值如 `optType=11`、具体算法名如 DES / MD5 / GZip / Base64）才判 met=false；"
-            "② 现状分析里出现的概念层技术栈 / 模块 / 服务名（如「支付服务」「Java/Spring」）"
-            "不得判为违规；③ 现状分析里若仍出现具体代码标识符（`YeshangCardPayService` / "
-            "`CompletableFuture` / `payment.attach` / `optType=11` / `DES` / `MD5` 等），"
-            "仍属违规，应判 met=false 并举例。请严格按此口径，不要因「现状分析允许技术栈」而"
-            "把真正的具体标识符也放过，也不要把概念层服务名误判为违规。\n"
-            "- **综合结合「已确认结论」做判定**：上面的【已确认结论】是文档作者已闭环的决策，"
-            "若某条验收标准已被这些已确认结论覆盖 / 满足（例如已确认「需求不涉及到前端变动」，"
-            "则与该前端相关验收项视为已闭环），应判 met=true 并**在 comment 中引用对应已确认项"
-            "作为依据**，不得因未再单独产出被确认掉的内容而判为未满足；\n"
-            "- 尊重文档自声明的范围边界：若【阶段产出】或「已确认结论」中**明确声明了某范围的"
-            "排除**（如「需求不涉及到前端变动」或正文出现「结论：需求不涉及到前端变动」），"
-            "则与该被排除范围**直接相关**的验收标准应判为 met=true（视为范围已明确、已闭环），"
-            "只针对文档实际承诺覆盖的范围做判定；\n"
+            "- **「业务语言纪律」判定特别说明**（下面四条须逐条对照，违反任一档都会误判）：\n"
+            "  ① 例外一「代码库现状分析」：允许点名**概念层**的技术栈与框架（如 Java / Spring / "
+            "XXL-JOB）以及高层模块 / 服务 / 页面概念（如「支付服务」「订单模块」「收银台页面」）；"
+            "但该章节里若出现具体代码标识符（`YeshangCardPayService` / `CompletableFuture` / "
+            "`payment.attach` / `optType=11` / `DES` / `MD5` 等），仍属违规，应判 met=false。\n"
+            "  ② 例外二「澄清留痕区」（待确认事项 / 已确认事项 / 确认结论）：这三块是决策留痕"
+            "而非方案正文，允许「业务表述 + 括号内技术锚点」的写法（如「美团提货券（券类型码 57）」"
+            "「优惠金额计算（字段 salePrice）」），**不得据此判违规**；只有整条纯标识符罗列、"
+            "完全没有业务表述时才判违规。方案正文（其余各章节）出现同类锚点不适用本例外。\n"
+            "  ③ **业务名词不是实现标识符**：「美团提货券」「售后回调」「拆单支付」「扫码核销」"
+            "这类券种 / 单据 / 业务动作名称本身就是业务语言，把它们判为违规是典型误判，"
+            "**严禁**写入违规清单。\n"
+            "  ④ 判 met=false 时，违规证据必须逐条写成「章节号 + 原文片段」，且该片段必须能在"
+            "【阶段产出】中逐字找到；只概括「多处违规」而给不出可定位片段的，视为无效判定。\n"
+            "- **综合结合「人工逐项确认的结论」做判定**：上面的【人工逐项确认的结论】是用户"
+            "逐条点过的决策，若某条验收标准已被这些确认结论覆盖 / 满足（例如已确认「需求不涉及"
+            "到前端变动」，则与该前端相关验收项视为已闭环），应判 met=true 并**在 comment 中"
+            "引用对应确认项作为依据**，不得因未再单独产出被确认掉的内容而判为未满足；\n"
+            "- 范围排除的判定：若「人工逐项确认的结论」里**已明确排除某范围**，与被排除范围"
+            "直接相关的验收标准判 met=true（范围已明确、已闭环）；若该排除**只出现在模型自声明"
+            "里**，你仍可据此判 met=true，但必须在 comment 中写出正文中支撑该结论的依据"
+            "（如代码分析报告显示前端无改动）；正文里找不出依据时判 met=false；\n"
             "- 待确认事项仅作上下文参考，不因为其存在而判验收未满足（除非该待确认项本身就对应"
-            "一条未被已确认结论覆盖、且确属缺失的验收标准）；\n"
+            "一条未被人工确认结论覆盖、且确属缺失的验收标准）；\n"
             "- 全部满足 → overall=pass；部分满足 → overall=partial；"
             "缺失主体 / 明显不满足 → overall=fail；\n"
             "- summary 用一句话概括整体结论；suggestions 给出最关键的改进建议（无则空数组）。\n\n"
@@ -705,6 +734,31 @@ class StageReflectionMixin:
             return len(binds or [])
         except Exception:
             return -1
+
+    async def _human_confirmed_items(self, requirement_id: str,
+                                     stage_id: str) -> List[str]:
+        """该阶段被**人工逐项确认**过的条目文案（跨系统取并集）。
+
+        唯一写入点是 `confirm_pending_item`（见 `stage_config.HUMAN_CONFIRMED_ITEMS_KEY`）。
+        读不到（DB 不可用 / 老数据没有该字段）时返回空列表 = 所有自声明都按「未经确认」
+        处理，这是安全方向：宁可让评审员多核一次正文，也不能让作者的自述冒充事实。
+        """
+        sid = str(stage_id or "")
+        if not sid:
+            return []
+        out: List[str] = []
+        try:
+            states = await self.state.list_states(requirement_id)
+        except Exception:
+            return []
+        for key, rec in (states or {}).items():
+            key_sid = str(key[0]) if isinstance(key, tuple) and key else str(key)
+            if key_sid != sid or not isinstance(rec, dict):
+                continue
+            for t in (rec.get(HUMAN_CONFIRMED_ITEMS_KEY) or []):
+                if str(t or "").strip():
+                    out.append(str(t))
+        return out
 
     def _apply_single_system_exemption(self, data: Dict[str, Any],
                                       acceptance: List[str],
@@ -744,6 +798,61 @@ class StageReflectionMixin:
             data["checked"] = len(items)
             data["overall"] = "pass" if not unmet else ("partial" if any(
                 i.get("met") for i in items) else "fail")
+        return data
+
+    def _apply_section_pass_exemption(self, stage: Dict[str, Any], full: str,
+                                     data: Dict[str, Any]) -> Dict[str, Any]:
+        """必备章节确定性校验已通过时，纠正 LLM 的「缺章」误判（与单系统豁免对称）。
+
+        为什么需要：`_build_reflection_prompt` 已把章节通过状态注入提示词，但模型仍可能
+        无视注入、凭印象判「整章缺失」，导致实际存在的章节被反复打回且无法自愈（缺章自愈
+        只处理真正 kind=missing 的项）。单系统豁免走的是同一条纪律——确定性结果优先于
+        LLM 主观判定——本方法补齐另一半。
+
+        判据唯一源：`validate_required_sections`（与确认门禁 `gate_service` 同源），
+        只纠正 met，不新增语义。命中靠章节 `match` 正则而非子串包含，避免「业务语言纪律」
+        这类长文本被「现状分析」「mermaid」等词误伤。`source` 记 `section_pass` 留痕，
+        与 `single_system_exempt` 同属「确定性纠正」而非 LLM 判定。
+        """
+        sections = (stage or {}).get("required_sections") or []
+        items = data.get("items") or []
+        if not sections or not items or not full:
+            return data
+        try:
+            ok_ids = {r["id"] for r in validate_required_sections(stage, full) if r.get("ok")}
+        except Exception:
+            return data  # 校验异常一律不改判定，与 stage_sections 的降级纪律一致
+        if not ok_ids:
+            return data
+        changed = False
+        for it in items:
+            if it.get("met"):
+                continue
+            crit = str(it.get("criterion") or "")
+            for sec in sections:
+                if sec.get("id") not in ok_ids:
+                    continue
+                match = sec.get("match")
+                if not match:
+                    continue
+                try:
+                    if not re.search(match, crit, re.IGNORECASE):
+                        continue
+                except re.error:
+                    continue  # 正则非法时不动判定，交由人工
+                it["met"] = True
+                prev = (it.get("comment") or "").strip()
+                it["comment"] = (prev + " " if prev else "") + \
+                    "（该章节确定性校验已通过，本条自动判为满足）"
+                it["source"] = "section_pass"
+                changed = True
+                break
+        if changed:
+            unmet = [i for i in items if not i.get("met")]
+            data["unmet"] = len(unmet)
+            data["checked"] = len(items)
+            data["overall"] = "pass" if not unmet else (
+                "partial" if any(i.get("met") for i in items) else "fail")
         return data
 
     # --------------------------------------------------------------- JSON 容错解析

@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .repo_state import local_dir
+from .repo_state import is_git_root, local_dir
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,13 @@ def _out(repo: str, *args: str) -> str:
 
 
 def is_git_repo(path: str) -> bool:
-    return bool(path) and Path(path).is_dir() and _git(path, "rev-parse", "--git-dir").returncode == 0
+    """目录**本身**是不是 git 仓库的根（不是「位于某个仓库之内」）。
+
+    判据与 `repo_state.local_state` 的 `not_git` 共用一份（`is_git_root`）。此前用的是
+    `git rev-parse --git-dir`，它在仓库任意子目录里都能成功，于是「绑定了一个子目录」
+    会被当成独立仓库：`git worktree add` 复制父仓库整棵树、`git status` 报父仓库的改动。
+    """
+    return is_git_root(path)
 
 
 def _manifest_path(requirement_id: str) -> Path:

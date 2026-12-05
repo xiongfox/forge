@@ -473,14 +473,34 @@ def admit_iface(iface: str, detail: str, bindings: Optional[List[Dict[str, Any]]
 
 
 
+def verify_code_ref(iface: str,
+                    bindings: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """唯一判据：接口声明引用的**类 / 方法**（或 REST 路径 / MQ topic）是否在绑定代码库真实存在。
+
+    三态（与 `verify_iface` 完全一致，本函数是它的语义化门面，供「前置准入」调用）：
+      - `exists=True`：核到了——类 + 方法（若写了）在代码里真实存在；
+      - `exists=False`：可查的库都查了、确证不存在——臆造，不得纳入评估；
+      - `exists=None`：查不了（形态识别不出 / 库未 clone / 实现方在绑定库外）——放行不判否。
+
+    为什么单独抽出来：research「先校验、通过才纳入评估」、`inspect_research_interaction`
+    门禁、确认时刻重判必须用同一个判据。否则解析时放行、门禁时打回（或反过来），
+    同一份产出在不同环节结论摇摆。类.方法核到方法级（`_symbol_ok` + `_method_declared`）：
+    调用处 `xxx.method(` 不算声明，因此 `IAfterSaleRpcService.lackCommit` 这类按语义编的
+    方法名会被判 False。
+    """
+    v = verify_iface(iface, bindings)
+    return {"exists": v.get("verdict"), "checked": v.get("checked"),
+            "kind": v.get("kind"), "key": v.get("key"), "reason": v.get("reason")}
+
+
 def iface_verdict(iface: str,
                   bindings: Optional[List[Dict[str, Any]]] = None) -> Optional[bool]:
-    """`verify_iface` 的精简值：True / False / None（无法判定）。
+    """`verify_code_ref` 的布尔精简值：True / False / None（无法判定）。
 
     存进条目字段 `iface_verified`——`None` 必须与 `False` 区分：前者是「没查」，
     后者是「查了没有」。混为一谈会让「未 clone 的仓库」把所有条目都打成杜撰。
     """
-    return verify_iface(iface, bindings).get("verdict")
+    return verify_code_ref(iface, bindings)["exists"]
 
 
 # 接口形态一致性规约（2026-11-20）：阶段产出写的接口，形态必须与写法自洽。

@@ -21,6 +21,13 @@ from .runner import pending_outbox, run_task, submit_result
 logger = logging.getLogger("forge_agent")
 
 _RETRY_SLEEP = 5.0
+# outbox 补发周期。并发多路 worker 时**不能**每轮各自补发：同一份 outbox 文件会被
+# 重复上传（服务端幂等接受，但白白放大请求量），故收拢成一条后台循环。
+_RESEND_INTERVAL = 30.0
+
+
+class _FatalNodeError(RuntimeError):
+    """节点级致命错误（令牌被吊销 / 节点被删）：整机停，不是「这一轮失败继续」。"""
 
 
 async def _resend_outbox(client: AgentClient) -> int:
@@ -47,8 +54,27 @@ async def _resend_outbox(client: AgentClient) -> int:
     return left
 
 
-async def _run_one(cfg: NodeConfig, wait: int) -> bool:
-    """心跳 → 认领 → 执行 → 提交。返回是否真的干了一件活。"""
+async def _resend_loop(cfg: NodeConfig) -> None:
+    """周期性重传 outbox 里未送达的结果（唯一补发入口，见 _RESEND_INTERVAL）。"""
+    while True:
+        try:
+            async with AgentClient(cfg.server, cfg.token, cfg.node_id) as client:
+                left = await _resend_outbox(client)
+            if left:
+                logger.warning("outbox 仍有 %d 条未送达，%ds 后重试", left, int(_RESEND_INTERVAL))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 补发失败不该打断执行
+            logger.warning("outbox 补发失败（继续）：%s", e)
+        await asyncio.sleep(_RESEND_INTERVAL)
+
+
+async def _run_one(cfg: NodeConfig, wait: int, *, resend: bool = True) -> bool:
+    """心跳 → 认领 → 执行 → 提交。返回是否真的干了一件活。
+
+    `resend=False` 供并发 worker 使用：补发由 `_resend_loop` 独占，
+    否则 N 路 worker 会同时对同一批 outbox 文件发起上传。
+    """
     async with AgentClient(cfg.server, cfg.token, cfg.node_id) as client:
         try:
             await client.heartbeat(client.capabilities(cfg.repos))
@@ -56,7 +82,8 @@ async def _run_one(cfg: NodeConfig, wait: int) -> bool:
             # 心跳失败不阻断执行：可能只是服务端短暂抖动，任务仍然可以领
             logger.warning("心跳失败（继续尝试拉任务）: %s", e)
 
-        await _resend_outbox(client)
+        if resend:
+            await _resend_outbox(client)
 
         task = await client.claim(wait=wait)
         if not task:
@@ -101,24 +128,43 @@ async def _run_task_by_id(cfg: NodeConfig, task_id: str) -> int:
         return 0
 
 
-async def _serve(cfg: NodeConfig, wait: int) -> int:
-    logger.info("forge-agent 启动（%s）", cfg.describe())
+async def _worker(cfg: NodeConfig, wait: int, idx: int) -> None:
+    """一路「认领 → 执行 → 提交」循环。多路并发 = 阶段级并行在本机真正落地。
+
+    单循环时 `await run_task` 会把整段执行占住，第二个任务只能等第一个跑完——
+    控制面放开「阶段级锁」之后，瓶颈就只剩这里。
+    """
     while True:
         try:
-            did = await _run_one(cfg, wait)
+            did = await _run_one(cfg, wait, resend=False)
         except AgentHttpError as e:
             if e.status in (401, 403):
                 logger.error("节点鉴权失败（令牌被吊销？）：%s", e)
-                return 1
-            logger.warning("与服务的交互失败：%s", e)
+                raise _FatalNodeError(str(e))
+            logger.warning("与服务的交互失败（worker %d）：%s", idx, e)
             did = False
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logger.error("本轮异常（继续）：%s", e, exc_info=logging.getLogger().isEnabledFor(logging.DEBUG))
+        except Exception as e:  # noqa: BLE001 - 单轮异常不应拖垮节点
+            logger.error("本轮异常（继续，worker %d）：%s", idx, e,
+                         exc_info=logging.getLogger().isEnabledFor(logging.DEBUG))
             did = False
         if not did:
+            # 空闲才退避；有活就立刻进入下一轮（长轮询本身已经在等了）
             await asyncio.sleep(_RETRY_SLEEP)
+
+
+async def _serve(cfg: NodeConfig, wait: int) -> int:
+    n = max(1, int(getattr(cfg, "max_parallel", 1) or 1))
+    logger.info("forge-agent 启动（%s，并发 %d）", cfg.describe(), n)
+    try:
+        await asyncio.gather(
+            _resend_loop(cfg),
+            *(_worker(cfg, wait, i) for i in range(n)),
+        )
+    except _FatalNodeError:
+        return 1
+    return 0
 
 
 def main(argv=None) -> int:
@@ -129,6 +175,8 @@ def main(argv=None) -> int:
     ap.add_argument("--task", help="只执行指定任务 id（需已被本节点认领）")
     ap.add_argument("--resend", action="store_true", help="只重传 outbox 中未送达的结果")
     ap.add_argument("--wait", type=int, default=None, help="拉任务的最长等待秒数（覆盖配置）")
+    ap.add_argument("--max-parallel", type=int, default=None,
+                    help="同时执行的任务数（覆盖配置 max_parallel；阶段级并行靠它）")
     ap.add_argument("-v", "--verbose", action="store_true", help="debug 日志")
     args = ap.parse_args(argv)
 
@@ -143,6 +191,8 @@ def main(argv=None) -> int:
         return 1
 
     wait = args.wait if args.wait is not None else cfg.poll_wait
+    if args.max_parallel is not None:
+        cfg.max_parallel = max(1, args.max_parallel)
 
     if args.resend:
         async def _only_resend():

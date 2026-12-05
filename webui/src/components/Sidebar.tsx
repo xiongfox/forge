@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users, Loader2, LayoutDashboard } from "lucide-react";
+import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users, Loader2, LayoutDashboard, Archive } from "lucide-react";
 import { cn, fmtDate, fmtShortDate } from "../lib/utils";
 import { Input, Button, Modal } from "./ui";
 import type { RequirementSummary, User } from "../lib/api";
@@ -38,7 +38,7 @@ type MenuEntry = { key: string; label: string; title: string; icon: ReactNode; d
 
 export function Sidebar({
   summaries, users, selectedId, pendingId, onSelect, onNew, onEdit, onReset, onCustomizePipeline, onOpenCodebases, collapsed, onToggle,
-  aiReadyIds, codebaseNamesById, overlay = false, onBackToOverview,
+  aiReadyIds, codebaseNamesById, overlay = false, onBackToOverview, onOpenRecycleBin,
 }: {
   summaries: RequirementSummary[];
   users?: User[];
@@ -63,6 +63,8 @@ export function Sidebar({
   overlay?: boolean;
   /** 回到工作台概览（首页看板）：只在选中需求时传入，未选中时不渲染入口 */
   onBackToOverview?: () => void;
+  /** 回收站：恢复被归档（软删）的需求；不传则不渲染入口 */
+  onOpenRecycleBin?: () => void;
 }) {
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -185,6 +187,13 @@ export function Sidebar({
             <Button size="icon" variant="ghost" onClick={onBackToOverview}
               title="返回工作台概览" aria-label="返回工作台概览">
               <LayoutDashboard className="h-4 w-4" />
+            </Button>
+          )}
+          {/* 回收站：归档是软删，必须有 UI 入口把需求找回来，否则等于数据丢失 */}
+          {onOpenRecycleBin && (
+            <Button size="icon" variant="ghost" onClick={onOpenRecycleBin}
+              title="回收站（恢复已归档需求）" aria-label="回收站">
+              <Archive className="h-4 w-4" />
             </Button>
           )}
           <Button size="icon" variant="ghost" className="text-brand" onClick={onNew} title="新建需求">

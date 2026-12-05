@@ -28,45 +28,47 @@ def admin_request() -> Request:
     })
 
 
-class FakeSession:
-    def __init__(self, stage, codebase_id, status="running"):
-        self.stage = stage
-        self.codebase_id = codebase_id
-        self.status = status
-        self.error = None
-        self.started_at = "2026-01-01T00:00:00"
-        self.finished_at = None
-        self.events = []
+class FakeTaskLauncher:
+    """替身：`sr.api_create_task`（建任务的唯一实现）。
 
+    并行组 / 扇出现在**只登记 Agent 任务**（控制面不执行），因此这里断言的是
+    「有没有按阶段各建一条任务、锁粒度对不对」，而不是本地 run_manager 有没有起会话。
+    """
 
-class FakeRunManager:
     def __init__(self):
-        self.started = []
-        self.sessions = {}
+        self.started = []          # [(stage, codebase_id)]
+        self.lock_scopes = []      # 每次建任务声明的锁粒度
+        self.running = {}          # (stage, cb) → task_id（模拟已在跑）
+        self.locked = set()        # stage 名 → 模拟被别人占着
 
-    async def start(self, requirement_id, stage, **params):
-        cb = params.get("codebase_id") or ""
-        cur = self.sessions.get((stage, cb))
-        if cur is not None and cur.status == "running":
-            return None, cur
+    async def __call__(self, request, body):
+        from fastapi import HTTPException
+        stage = body.get("stage") or ""
+        cb = body.get("codebase_id") or ""
+        self.lock_scopes.append(body.get("lock_scope") or "")
+        if stage in self.locked:
+            raise HTTPException(status_code=409, detail={
+                "code": "requirement_locked", "message": "被别人占着", "holder": {"x": 1}})
+        if (stage, cb) in self.running:
+            return {"task_id": self.running[(stage, cb)], "deduplicated": True}
         self.started.append((stage, cb))
-        sess = FakeSession(stage, cb)
-        self.sessions[(stage, cb)] = sess
-        return sess, None
+        self.running[(stage, cb)] = f"t-{stage}"
+        return {"task_id": f"t-{stage}", "deduplicated": False}
 
 
 @pytest.fixture
 def wired(monkeypatch):
     orch, pdb = make_orch()
-    rm = FakeRunManager()
+    launcher = FakeTaskLauncher()
     monkeypatch.setattr(pl, "db", pdb)
     monkeypatch.setattr(pl, "orchestrator", orch)
     monkeypatch.setattr(deps, "db", pdb)
     monkeypatch.setattr(sr, "orchestrator", orch)
     monkeypatch.setattr(sr, "state", orch.state)
     monkeypatch.setattr(sr, "db", pdb)
-    monkeypatch.setattr(sr, "run_manager", rm)
-    return orch, pdb, rm
+    # 建任务/去重/抢锁的唯一实现被替身接管：本文件只验证「起跑编排」这一层
+    monkeypatch.setattr(sr, "api_create_task", launcher)
+    return orch, pdb, launcher
 
 
 async def set_parallel(stage_id: str, parallel: bool = True):
@@ -169,6 +171,9 @@ async def test_group_run_starts_all_members_of_one_layer(wired):
     assert [s["stage"] for s in res["stages"] if s["status"] == "started"] == [
         "design", "build"]
     assert sorted(rm.started) == sorted([("design", ""), ("build", "")])
+    # 组内成员各自一条任务，且都按「阶段」粒度取锁（= 同需求可并行）
+    assert set(rm.lock_scopes) == {"stage"}
+    assert all(s.get("task_id") for s in res["stages"])
 
 
 async def test_group_run_rejects_stage_outside_any_layer(wired):
@@ -215,12 +220,26 @@ async def test_group_run_skips_already_running_member(wired):
     orch, _, rm = wired
     await set_parallel("build")
     await _confirm("research", "plan")
-    rm.sessions[("design", "")] = FakeSession("design", "")
+    rm.running[("design", "")] = "t-design"   # 该阶段已有在跑的任务
 
     res = await group_run(["design", "build"])
     assert [s["stage"] for s in res["stages"] if s["status"] == "already_running"] == [
         "design"]
     assert rm.started == [("build", "")]
+
+
+async def test_group_run_reports_locked_member_with_holder(wired):
+    """被别人占着 ≠ 已在跑：前者本机无从订阅，必须带回文案与持有者。"""
+    orch, _, rm = wired
+    await set_parallel("build")
+    await _confirm("research", "plan")
+    rm.locked.add("build")
+
+    res = await group_run(["design", "build"])
+    locked = [s for s in res["stages"] if s["status"] == "locked"]
+    assert [s["stage"] for s in locked] == ["build"]
+    assert locked[0]["message"] and locked[0]["locked_by"] == {"x": 1}
+    assert res["started"] == 1
 
 
 async def test_group_run_requires_two_stages(wired):

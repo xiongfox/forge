@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -20,6 +21,7 @@ from typing import (
 )
 from ..stage_constants import SHELL_CLIS
 from ..stage_context import StageContextMixin
+from ..facts.common import stamp_facts_injection
 from ..executor_guard import build_guard_kwargs
 from ..cli_executors import (
     DEFAULT_SHELL_CLI,
@@ -36,6 +38,7 @@ from .cli_parsers import (
 )
 
 from . import common
+from .watchdog import ExecWatchdog
 from .common import (
     CLI_FIXED_OVERHEAD_TOKENS,
     DEFAULT_CLI_MAX_OUTPUT_TOKENS,
@@ -45,6 +48,7 @@ from .common import (
     _bad_line_event,
     _build_cli_env,
     _escalate_kill,
+    _terminate_exec,
     _parse_claude_stream_event,
     _phase_scratch_dir,
     estimate_tokens,
@@ -53,10 +57,30 @@ from .cli_parsers import is_tool_permission_denial
 from .guidance import (
     _DOC_OUTPUT_RULES,
     _PENDING_FORMAT_GUIDE,
+    _SHELL_DOC_OUTPUT_RULES,
 )
 from .phase_graph import PhaseFatalError, run_phase_graph
 
 logger = logging.getLogger(__name__)
+
+# doc 类阶段执行器产出的「伪工具调用标记」检测（2026-11-24 事故防线）：
+# 模型把拟执行的探索写成 <Grep>/<Read> 文本标签（而非真实 tool_use 事件）时，
+# 产出必是「计划独白」而非交付文档。在 doc 分支收尾处拦截——宁可 run 判失败让
+# 用户重跑，也不能把空话落库标 success。只匹配 CLI 工具名形态，正文合法的
+# <br/> / HTML 标签不受影响。
+_PSEUDO_TOOL_TAG_RE = re.compile(
+    r"</?(?:Grep|Glob|Read|Edit|Write|Bash|TaskCreate|TaskUpdate|TodoWrite)\b[^>]*>"
+)
+# 伪授权求助话术检测（2026-11-26 事故防线）：CLI 非交互 default 权限拒工具时，
+# 模型把「请 bypass / 加 allow list」当最终答案吐出（用户实测贴文）。从源头加
+# --permission-mode bypassPermissions 后本 shouldn't 再发生，但保留产出侧检测兜底——
+# 这类文本只可能是 CLI 授权求助、业务调研报告正文不会写，命中即判产出无效。
+_PERMISSION_PLEA_RE = re.compile(
+    r"(permission\s+denials?|permissions\.allow|"
+    r"re-run\s+with\s+permissions\s+bypassed|codebuddy\s+-p\s+-y|"
+    r"dangerously-skip-permissions|permission-mode\s+bypass)",
+    re.IGNORECASE,
+)
 
 
 class RunnersShellMixin(StageContextMixin):
@@ -173,12 +197,20 @@ class RunnersShellMixin(StageContextMixin):
         # 提示词，却真占窗口，不扣就会把仓库素材注入到把窗口撑爆。开销按**执行器描述符**
         # 取（dsh 无工具 schema，6k 而非 Claude 的 17k），否则同一个模型、dsh 拿到的
         # 上下文比自研路径少一大截，产出质量自然偏低。
+        repo_budget = self._repo_budget(
+            cli_provider_name if cli_provider else provider, cli=True,
+            cli_overhead=ex.fixed_overhead_tokens)
+        # 代码事实清单：先算再渲染仓库段——清单非空时要关掉后者的「声明行号索引」，
+        # 免得同一份可抄行号在提示词里出现两遍（口径见 stage_repo._repo_summary 的 line_index）。
+        code_facts = await self.render_code_facts(
+            requirement_id, codebase_id=codebase_id, stage_id=stage.get("id") or "",
+            stage=stage, repo_budget=repo_budget)
+        # 注入水位线：确认门据此判断「这份产出当时有没有真清单可抄」（存量豁免）
+        stamp_facts_injection(self, code_facts, codebase_id)
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
             filter_ids=[codebase_id] if codebase_id else None,
-            repo_budget_chars=self._repo_budget(
-                cli_provider_name if cli_provider else provider, cli=True,
-                cli_overhead=ex.fixed_overhead_tokens))
+            repo_budget_chars=repo_budget, line_index=not code_facts)
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
 
         if is_build:
@@ -192,6 +224,23 @@ class RunnersShellMixin(StageContextMixin):
                    f"\n📝 提示词生效来源：{self._prompt_source_label(prompt_src)}"
                    "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
                    + self._prompt_health_notice(stage, "main")}
+            # ---- 构建依据按有效管道的 input_doc_types（由编排顺序推导）取最近一份
+            # 已确认上游产出，不写死内置阶段 id。取在它前面是因为：下面的上下文清单核对
+            # 要以它为输入，而「没有已确认设计」这种硬失败没必要先把提示词渲染一遍。
+            design = await self._build_upstream_design(requirement_id, stage, codebase_id)
+            if not design:
+                raise RuntimeError(
+                    "Build 阶段需要已确认的上游设计产出，但未取到。请确认前置阶段已定稿"
+                    "（或检查流程编排中是否停用了上游阶段）。")
+            # 设计声明要加载的文件 vs 此刻仓库真实状态：漂移只提示、不拦（判据与措辞
+            # 全在服务层，见 CodeFactsService.build_context_check）。
+            ctx_check = await self.check_build_context_files(
+                requirement_id, design_text=design, codebase_id=codebase_id,
+                stage_id=stage.get("id") or "", stage=stage)
+            if (ctx_check or {}).get("gone"):
+                yield {"type": "notice", "text": (
+                    f"\n⚠️ 设计《上下文文件引用清单》有 {len(ctx_check['gone'])} 条在当前仓库"
+                    "核不到，已随提示词下发核对结果（不阻断构建）\n")}
             stage_prompt = self._render(
                 prompt_tpl,
                 requirement_content=requirement_content,
@@ -205,16 +254,12 @@ class RunnersShellMixin(StageContextMixin):
                 # `{multi_codebase_guidance}` 字样（_render 对未知占位符保留原文）。
                 multi_codebase_guidance=await self._multi_codebase_guidance(
                     requirement_id, filter_ids=[codebase_id] if codebase_id else None),
+                # 已核验的代码引用白名单（改码时路径 / 行号以此为准，不再靠记忆）
+                code_facts=code_facts,
+                # 设计上下文清单的失效核对（无话可说时整段为空，不占提示词预算）
+                context_file_check=(ctx_check or {}).get("text") or "",
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
-            # ---- 构建：需要已确认 Design + 可用本地代码库，CLI 直接改码 ----
-            # 构建依据按有效管道的 input_doc_types（由编排顺序推导）取最近一份
-            # 已确认上游产出，不写死内置阶段 id。
-            design = await self._build_upstream_design(requirement_id, stage, codebase_id)
-            if not design:
-                raise RuntimeError(
-                    "Build 阶段需要已确认的上游设计产出，但未取到。请确认前置阶段已定稿"
-                    "（或检查流程编排中是否停用了上游阶段）。")
             binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
             valid = [cb for cb in binds
                      if cb.get("local_path") and Path(cb["local_path"]).exists()]
@@ -389,6 +434,8 @@ class RunnersShellMixin(StageContextMixin):
                     # design 子阶段提示词引用了 {multi_codebase_guidance}，此前漏传会原样漏出占位符
                     multi_codebase_guidance=await self._multi_codebase_guidance(
                         requirement_id, filter_ids=[codebase_id] if codebase_id else None),
+                    # 执行器 multi_doc（design/review/test）同样只给已核验的可引用清单
+                    code_facts=code_facts,
                     pending_format_guide=_PENDING_FORMAT_GUIDE,
                 )
                 # 注入本阶段引用的技能方法论（SKILL.md 正文），与自研 _run_multi_doc 一致。
@@ -475,6 +522,7 @@ class RunnersShellMixin(StageContextMixin):
                 # 此前该分支均未传，占位符会原样漏进交付文档（_render 保留未知占位符原文）。
                 realized=realized_text,
                 multi_codebase_guidance=guidance_text,
+                code_facts=code_facts,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # 执行器 doc 阶段同样注入关联技能方法论与可用技能清单（与 build / multi_doc 路径一致：
@@ -507,7 +555,36 @@ class RunnersShellMixin(StageContextMixin):
             up_confirmed = await self.get_upstream_confirmed_items(requirement_id, stage["id"], codebase_id)
             if up_confirmed:
                 stage_prompt += self._format_upstream_confirmed_reference(up_confirmed)
-            stage_prompt += "\n\n" + _DOC_OUTPUT_RULES
+            # ---- 只读探索模式（2026-11-24）----
+            # 旧行为：空 scratch 目录 + 不传工具 + 「本阶段没有给你工具」文案——三者互相矛盾
+            # （CLI 系统提示带工具 schema，模型只能把拟执行的探索写成伪工具标签、产出空话），
+            # 且绑定代码库根本不在工作区，模型没代码可读，research 必然臆造。
+            # 新行为：绑定代码库 symlink 进只读工作区 + readonly_tools 只读集 + 允许真实探索
+            # 的规则块；无可挂载库时回落旧行为（文案保持自洽）。
+            try:
+                binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
+            except Exception:
+                binds = []
+            if codebase_id:
+                binds = [cb for cb in binds if cb.get("id") == codebase_id] or binds
+            ro_workspace, mounted = self._prepare_readonly_workspace(
+                requirement_id, binds, codebase_id)
+            if ro_workspace and mounted and ex.readonly_tools:
+                # 提示词注入「挂载事实 + 目录名」，规则块换成允许只读探索的版本
+                stage_prompt += (
+                    "\n\n# 绑定代码库已挂载（只读）\n"
+                    "当前工作区下已挂载绑定代码库（以代码库名为目录名）："
+                    + "、".join(f"`./{n}/`" for n in mounted)
+                    + "\n请直接用 Read / Grep / Glob 探索这些目录里的真实代码来落实每一处"
+                    "引用（路径、类名、方法签名、行号），不要凭记忆或语义猜测。\n"
+                )
+                stage_prompt += "\n\n" + _SHELL_DOC_OUTPUT_RULES
+                allowed_tools = list(ex.readonly_tools)
+                work_dir = ro_workspace
+            else:
+                stage_prompt += "\n\n" + _DOC_OUTPUT_RULES
+                allowed_tools = []
+                work_dir = tempfile.mkdtemp(prefix="forge_shell_")
             # F1 闭环：修复性重跑时注入上一轮未达标项 + 上一轮产出（CLI 在既有稿上修订）
             if fix_feedback:
                 stage_prompt += "\n\n" + fix_feedback
@@ -515,11 +592,12 @@ class RunnersShellMixin(StageContextMixin):
             # 故把模板 / 需求 / 多库指引 / 台账 / 已实现 / 技能逐项记进日志，便于定位压缩点。
             logger.info(
                 "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
-                "多库指引 %d / 台账 %d / 已实现 %d / 技能 %d / 输出规范 %d",
+                "多库指引 %d / 台账 %d / 已实现 %d / 技能 %d / 输出规范 %d ｜ 只读探索=%s",
                 stage["id"], len(stage_prompt), estimate_tokens(stage_prompt),
                 len(prompt_tpl), len(requirement_content or ""),
                 len(guidance_text), len(ledger_text), len(realized_text),
-                len(skills_ctx), len(_DOC_OUTPUT_RULES))
+                len(skills_ctx), len(_SHELL_DOC_OUTPUT_RULES if allowed_tools else _DOC_OUTPUT_RULES),
+                bool(allowed_tools))
             if not stage_prompt.strip():
                 # 快速失败：空 prompt 传给 claude -p 只会得到
                 # "Input must be provided either through stdin or as a prompt argument"，
@@ -528,22 +606,41 @@ class RunnersShellMixin(StageContextMixin):
                     f"阶段 `{stage['id']}` 的提示词为空：请在 config/sdlc.yaml 的 prompt "
                     "或「阶段定制」中补充后再以执行器模式运行。"
                 )
-            scratch = tempfile.mkdtemp(prefix="forge_shell_")
             # 过程性提示改为 notice 事件：仅前端展示、不计入草稿正文（避免执行过程污染产出文档）
             yield {"type": "notice", "text":
-                   f"🐚 执行器执行（{shell_cli}）· 仅捕获最终文本产出（不改动任何文件），"
-                   "运行过程流不计入最终文档\n"}
+                   f"🐚 执行器执行（{shell_cli}）· "
+                   + ("只读探索模式：绑定代码库已挂载工作区（Read/Grep/Glob 可用），仅捕获最终文本产出\n"
+                      if allowed_tools else
+                      "仅捕获最终文本产出（不改动任何文件），运行过程流不计入最终文档\n")}
+            # 伪工具标签防线：模型若仍输出 <Grep>/<Read> 类文本标签（而非真实 tool_use），
+            # 产出必是「计划独白」——run 判失败让用户重跑，绝不把空话落库标 success。
+            buf: List[str] = []
             try:
-                async for chunk in self._run_shell_stream(shell_cli, scratch, stage_prompt,
-                                                          [], cli_provider, cli_model, edit_files=False,
+                async for chunk in self._run_shell_stream(shell_cli, work_dir, stage_prompt,
+                                                          allowed_tools, cli_provider, cli_model, edit_files=False,
                                                           requirement_id=requirement_id, stage=stage.get("id"),
                                                           codebase_id=codebase_id):
+                    if isinstance(chunk, str):
+                        buf.append(chunk)
                     yield chunk
+                _out = "".join(buf)
+                if _PSEUDO_TOOL_TAG_RE.search(_out):
+                    raise RuntimeError(
+                        "执行器产出包含未执行的伪工具调用标记（<Grep>/<Read> 等）：模型没有真正"
+                        "探索代码库，本轮产出已判无效。"
+                        + ("只读工作区与工具已就绪仍出现该形态，请检查模型能力或重跑；"
+                           if allowed_tools else
+                           "绑定代码库未挂载（无可用的本地路径），只能依赖提示词内注入的摘要，"
+                           "请确认绑定代码库的 local_path 后重跑；")
+                        + "可重跑本阶段。")
+                if _PERMISSION_PLEA_RE.search(_out):
+                    raise RuntimeError(
+                        "执行器产出是「请求工具授权」的说明而非调研文档：CLI 拒绝了工具调用，"
+                        "模型把授权求助当最终答案输出，本轮产出已判无效。"
+                        "只读探索模式应以 --permission-mode bypassPermissions 免确认运行；"
+                        "若仍出现，请确认执行器支持该参数或改用支持只读工具集的执行器后重跑。")
             finally:
-                try:
-                    shutil.rmtree(scratch)
-                except Exception:
-                    pass
+                shutil.rmtree(work_dir, ignore_errors=True)
 
     @staticmethod
     def _normalize_cli_model(cli: str, model: str) -> str:
@@ -579,7 +676,8 @@ class RunnersShellMixin(StageContextMixin):
                            edit_files: bool = False,
                            disable_tools: bool = False,
                            final_file: str = None,
-                           gateway_ctx: dict = None) -> List[str]:
+                           gateway_ctx: dict = None,
+                           permission_mode: str = None) -> List[str]:
         """构造执行器 CLI 的启动命令（差异全部由执行器描述符表达）。
 
         各 CLI 的非交互形态并不统一：claude / codebuddy 用 `-p PROMPT`，
@@ -597,7 +695,8 @@ class RunnersShellMixin(StageContextMixin):
         argv = ex.build_argv(exe, prompt, model=model or None,
                              allowed_tools=allowed_tools, edit_files=edit_files,
                              disable_tools=disable_tools,
-                             final_file=final_file, gateway_ctx=gateway_ctx)
+                             final_file=final_file, gateway_ctx=gateway_ctx,
+                             permission_mode=permission_mode)
         extra = ex.configured_extra_args()
         if extra:
             # config/executors.yaml 的追加参数：位置参数型执行器必须插在提示词之前，
@@ -757,12 +856,25 @@ class RunnersShellMixin(StageContextMixin):
                     with os.fdopen(fd, "w", encoding="utf-8") as pf:
                         pf.write(build_dsh_gateway_patch(base, model, key_var))
                     gw_ctx["patch_path"] = patch_file
+        # 只读探索模式（2026-11-26）：非交互 -p 下 CLI 的 default 权限会拒工具调用，
+        # 模型把「请授权」当最终答案吐出。仅当确实给了只读白名单且非 build 阶段时，
+        # 用描述符声明的 permission_mode 免确认（白名单仍锁死读类，写工具不放开）。
+        _readonly_mode = (allowed_tools and not edit_files) or None
+        perm_mode = ex.readonly_permission_mode if _readonly_mode else None
         cmd = self._build_cli_command(cli, dev_doc, argv_model, allowed_tools,
                                       edit_files=edit_files,
-                                      disable_tools=not edit_files,  # 文档阶段只读，CLI 不得写文件
+                                      # 文档阶段只读，CLI 不得写文件——但**显式传入只读集**
+                                      # （readonly_tools，2026-11-24 只读探索模式）时不全禁：
+                                      # `--tools ""` 与 `--allowedTools Read,...` 同时出现时
+                                      # 禁用语义会覆盖授权，模型被迫把探索写成伪工具标签。
+                                      disable_tools=not edit_files and not allowed_tools,
                                       final_file=final_file,
-                                      gateway_ctx=gw_ctx or None)
+                                      gateway_ctx=gw_ctx or None,
+                                      permission_mode=perm_mode)
         _guard_profile = None  # Seatbelt 策略临时文件路径；未启用沙箱时为 None
+        # 看门狗在子进程起来之后才创建；提前占位，供 finally / 收尾段安全引用
+        _wd = None
+        _wd_state = None
         try:
             # stdin 必须显式置 DEVNULL：不传时子进程继承后端进程的 stdin， traecli
             # （Codex 系）检测到「有 stdin 但不是 tty」就打印
@@ -776,6 +888,10 @@ class RunnersShellMixin(StageContextMixin):
             proc = await asyncio.create_subprocess_exec(
                 *_guard["argv"], cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                # 自成会话首进程（pgid == pid）：CLI 会 fork 出 bash/git/node 干活，
+                # 不独立成组的话「停止 / 超时」只能杀到直接子进程，孙进程继续写工作区、
+                # 继续烧 token。与 start_new_session 配套的整组信号见 common._signal_exec_group。
+                start_new_session=True,
                 preexec_fn=_guard["preexec_fn"])
 
             # F7 取消钩子：把子进程登记进模块级注册表，供「停止」端点查表发 SIGTERM；
@@ -787,34 +903,47 @@ class RunnersShellMixin(StageContextMixin):
                 _EXEC_PROCS[_exec_key] = proc
                 _EXEC_CANCEL.pop(_exec_key, None)
 
-            # F7: wall-clock 超时看门狗——失控 agent 子进程在超时后强制终止，
-            # 避免关页 / 异常后仍在后台无限运行、持续烧 token（执行器路径此前缺失此保护，
-            # 与自研路径的 read_timeout 不对称）。超时时长可由 FORGE_EXECUTOR_TIMEOUT
-            # （秒，默认 1800）覆盖。
+            # F7: 看门狗——两条独立判据，缺一不可：
+            #
+            # ① wall-clock（`FORGE_EXECUTOR_TIMEOUT`，默认 1800s）：失控 agent 子进程在总时长
+            #    上限后强制终止，避免关页 / 异常后仍在后台无限运行、持续烧 token。
+            # ② 静默（`FORGE_EXECUTOR_IDLE_TIMEOUT`，默认 600s）：**无 stdout 输出**超过阈值即终止。
+            #    这是与总时长不同的失效形态，也是本路径相对自研路径的既有缺口：自研走 httpx，
+            #    read timeout 天然是「两次读到数据的最长间隔」；执行器走子进程直读，此前只有
+            #    总时长兜底，于是「卡住但没死」（等 stdin / 等网络 / 工具调用无返回）要空等满
+            #    1800s，期间持续计费且没有任何可读诊断。默认值取 600s 而非自研的 180s：执行器
+            #    内部还可能串工具调用与长思考，阈值过紧会把正常长尾误杀。
+            #
+            # 两种终止都只做「SIGTERM → 宽限 → SIGKILL」，并把原因留在看门狗实例上，由收尾段
+            # 转成 fatal 事件（reason=timeout，reason_detail 说明是静默还是总时长）——
+            # 否则正文非空时会被上层当成功保存，重演「假成功」。
             _exec_timeout = float(os.environ.get("FORGE_EXECUTOR_TIMEOUT") or 1800)
-            _timed_out = {"flag": False}
+            _idle_timeout = float(os.environ.get("FORGE_EXECUTOR_IDLE_TIMEOUT") or 600)
 
-            async def _watchdog():
+            async def _on_watchdog_stop(why: str):
+                logger.warning(
+                    f"执行器 {cli} 被看门狗终止：{why}（"
+                    + (f"总时长 {_exec_timeout:.0f}s" if why == "timeout"
+                       else f"{_idle_timeout:.0f}s 无任何输出") + "）")
                 try:
-                    await asyncio.sleep(_exec_timeout)
+                    # B2: 先 SIGTERM 优雅退出，宽限 KILL_GRACE_SECONDS 后升级 SIGKILL，
+                    # 避免子进程忽略 SIGTERM 后仍在后台无限运行、持续烧 token。
+                    # 信号发**整组**（不是 proc.terminate）：CLI 起的工具子进程会继承
+                    # 工作区写入权，只杀父进程会让它们变成孤儿继续跑。
+                    # ⚠️ 经 common 模块属性读取（而非 import 快照）：常量只有一个真实持有者，
+                    # 运行时调整 / 测试缩短宽限才能全局生效。
+                    _terminate_exec(proc)
+                    await asyncio.sleep(common.KILL_GRACE_SECONDS)
                 except asyncio.CancelledError:
-                    return
+                    raise
                 if proc.returncode is None:
-                    _timed_out["flag"] = True
-                    logger.warning(f"执行器 {cli} 超过 {_exec_timeout:.0f}s，强制终止子进程。")
-                    try:
-                        # B2: 先 SIGTERM 优雅退出，宽限 KILL_GRACE_SECONDS 后升级 SIGKILL，
-                        # 避免子进程忽略 SIGTERM 后仍在后台无限运行、持续烧 token。
-                        # ⚠️ 经 common 模块属性读取（而非 import 快照）：常量只有一个真实持有者，
-                        # 运行时调整 / 测试缩短宽限才能全局生效。
-                        proc.terminate()
-                        await asyncio.sleep(common.KILL_GRACE_SECONDS)
-                    except asyncio.CancelledError:
-                        return
-                    if proc.returncode is None:
-                        _escalate_kill(proc)
+                    _escalate_kill(proc)
 
-            _wd = asyncio.ensure_future(_watchdog())
+            _wd_state = ExecWatchdog(
+                exec_timeout=_exec_timeout, idle_timeout=_idle_timeout,
+                is_alive=lambda: proc.returncode is None,
+                on_stop=_on_watchdog_stop)
+            _wd = asyncio.ensure_future(_wd_state.run())
             if cli == "claude":
                 # Claude：stream-json 逐行 JSON 事件，解析 assistant 文本与 tool_use
                 buf = b""
@@ -843,6 +972,10 @@ class RunnersShellMixin(StageContextMixin):
                     if not chunk:
                         break
                     total_bytes += len(chunk)
+                    # 静默看门狗的活性信号：拿到任何 stdout 字节就算「在动」。
+                    # 只认 stdout 不认 stderr：stderr 由子进程独立缓冲、本路径结束时才读，
+                    # 拿它当活性信号会在「日志走 stderr」的 CLI 上把正常长跑误杀。
+                    _wd_state.touch()
                     if first_chunk_ts is None:
                         first_chunk_ts = time.monotonic()
                         logger.info(f"[{cli}] 收到首包 stdout（doc_mode={doc_mode}），开始解析流")
@@ -936,6 +1069,7 @@ class RunnersShellMixin(StageContextMixin):
                         raise
                     if not chunk:
                         break
+                    _wd_state.touch()
                     buf += chunk
                     *lines, buf = buf.split(b"\n")
                     for raw in lines:
@@ -1025,7 +1159,9 @@ class RunnersShellMixin(StageContextMixin):
                                    f"`{ex.bins[0]}` 完成登录（headless 模式无法弹出登录界面）。\n")
             # F7 取消钩子收尾：若子进程是用户「停止」终止的，抛 ExecutorCancelled，
             # 由 stage_run_manager._run 捕获并标记阶段为 error（提示已取消，可重跑）。
-            if _exec_key and _EXEC_CANCEL.get(_exec_key):
+            # `not _wd_state.reason`：看门狗主动终止的进程不能记成「用户取消」——那是两种归因，
+            # 混在一起会让「卡死 10 分钟」在统计里显示为用户主动放弃。
+            if _exec_key and _EXEC_CANCEL.get(_exec_key) and not (_wd_state and _wd_state.reason):
                 raise ExecutorCancelled(
                     f"执行器 {cli} 已被用户取消（子进程已终止）。可重新运行本阶段。")
         except FileNotFoundError:
@@ -1042,7 +1178,9 @@ class RunnersShellMixin(StageContextMixin):
             logger.error(f"{cli} 执行失败: {e}", exc_info=True)
             raise RuntimeError(f"{cli} 执行异常: {e}")
         finally:
-            _wd.cancel()
+            # 看门狗可能还没建起来就异常退出（如 CLI 未安装），不能无条件 cancel。
+            if _wd is not None:
+                _wd.cancel()
             if final_file:
                 try:
                     os.unlink(final_file)
@@ -1063,12 +1201,30 @@ class RunnersShellMixin(StageContextMixin):
             if _exec_key:
                 _EXEC_PROCS.pop(_exec_key, None)
                 _EXEC_CANCEL.pop(_exec_key, None)
-        if _timed_out["flag"]:
-            yield (
-                f"\n⚠️ 执行器已因超过 {_exec_timeout:.0f}s 超时而被强制终止"
-                "（避免无限运行烧 token）。如需更长运行时间，调大环境变量 "
-                "FORGE_EXECUTOR_TIMEOUT（秒）后重跑。\n"
-            )
+        if _wd_state is not None and _wd_state.reason:
+            # 两类终止分别给可执行的排查建议：静默多半是「等输入 / 等网络 / 工具无返回」，
+            # 总时长多半是「任务本身太大」。混成一句「超时了」会让人不知道调哪个变量。
+            if _wd_state.reason == "stalled":
+                notice = (
+                    f"\n⚠️ 执行器 {cli} 连续 {_idle_timeout:.0f}s 没有任何输出，已按「静默卡死」"
+                    "强制终止（避免无限运行烧 token）。常见原因：等待交互输入、网络请求挂起、"
+                    "工具调用无返回。如需更宽松的阈值，调大环境变量 "
+                    "FORGE_EXECUTOR_IDLE_TIMEOUT（秒）后重跑。\n"
+                )
+                detail = f"执行器 {cli} 连续 {_idle_timeout:.0f}s 无 stdout 输出，已终止"
+            else:
+                notice = (
+                    f"\n⚠️ 执行器已因超过 {_exec_timeout:.0f}s 超时而被强制终止"
+                    "（避免无限运行烧 token）。如需更长运行时间，调大环境变量 "
+                    "FORGE_EXECUTOR_TIMEOUT（秒）后重跑。\n"
+                )
+                detail = f"执行器 {cli} 超过总时长 {_exec_timeout:.0f}s，已终止"
+            yield notice
+            # 只给前端看文案不够：正文可能非空（卡死前已产出半截），不显式判 fatal 就会被
+            # 上层当成功保存，正是「假成功」的成因。reason 复用闭集成员 timeout，
+            # 具体是静默还是总时长写进 reason_detail，不新增 failure_reason 取值。
+            yield {"type": "error", "fatal": True, "reason": "timeout",
+                   "text": notice, "reason_detail": detail}
         # 交给本次 run 的运行态（供测试断言「正文提取正确」等）；属 RunState 而非
         # 实例属性——两个需求并发跑 shell 执行器时不会互相覆盖。
         self.ctx.run.last_build_result = full

@@ -7,9 +7,12 @@
   4. 样本 < 5 必须标 low_sample——三条运行的 66% 不是结论。
 """
 
+from datetime import datetime, timedelta
+
 from forge.effect_metrics import (
     MIN_SAMPLE,
     assemble,
+    baseline_comparison,
     contract_metrics,
     run_metrics,
     stage_metrics,
@@ -95,3 +98,58 @@ def test_assemble_lists_low_sample_metrics_in_notes():
     }
     assert any("样本不足" in n for n in report["notes"])
     assert report["scope"] == {}
+
+
+# ---- 基线对比：只能拿同批运行算增量，不能拿两个累计快照相减 ----------------
+
+def _stats(intercepted, executed, ok, rate=None):
+    return {
+        "intercepted": intercepted, "executed": executed,
+        "rerun_after_intercept_ok": ok,
+        "rerun_after_intercept_rate": rate if rate is not None else (
+            round(ok / intercepted, 4) if intercepted else None),
+    }
+
+
+def test_run_metrics_prefers_raw_hit_count_over_rounded_rate():
+    # 累计值被 round 后无法精确相减；原始计数在场时以它为准
+    m = run_metrics(_stats(3, 7, 1, rate=0.6667))["gate_hit"]
+    assert m["numerator"] == 1 and m["denominator"] == 3
+    assert m["value"] == round(1 / 3, 4)
+
+
+def test_no_baseline_says_cannot_prove_effect():
+    c = baseline_comparison(None, _stats(4, 100, 1), {})
+    assert c["available"] is False
+    assert "基线" in c["reason"]
+
+
+def test_baseline_comparison_uses_since_stats_not_cumulative_difference():
+    old_at = (datetime.now() - timedelta(hours=2)).isoformat()
+    baseline = {"captured_at": old_at, "stats": _stats(4, 100, 1),
+                "scope": {"requirement_id": None}}
+    current = _stats(6, 110, 1)      # 累计：拦截 6，命中 1
+    since = _stats(2, 10, 1)         # 基线以来：拦 2，命中 1（跨基线重跑不会被算成孤儿分子）
+    c = baseline_comparison(baseline, current, since)
+    assert c["available"] is True and c["baseline_at"] == old_at
+    assert c["cumulative_at_baseline"]["gate_hit"]["numerator"] == 1
+    assert c["cumulative_now"]["gate_hit"]["denominator"] == 6
+    assert c["since_baseline"]["gate_hit"]["numerator"] == 1
+    assert c["since_baseline"]["gate_hit"]["denominator"] == 2
+    assert c["since_baseline"]["gate_intercept"]["value"] == round(2 / 12, 4)
+    assert c["window_immature"] is False
+
+
+def test_since_with_no_new_intercept_is_none_not_zero():
+    baseline = {"captured_at": "2026-01-01T00:00:00", "stats": _stats(4, 100, 1)}
+    c = baseline_comparison(baseline, _stats(4, 100, 1), _stats(0, 2, 0))
+    assert c["since_baseline"]["gate_hit"]["value"] is None
+    assert c["since_baseline"]["gate_hit"]["denominator"] == 0
+    assert c["since_baseline"]["gate_hit"]["low_sample"] is True
+
+
+def test_recent_baseline_flags_immature_window():
+    baseline = {"captured_at": datetime.now().isoformat(), "stats": _stats(4, 100, 1)}
+    c = baseline_comparison(baseline, _stats(4, 100, 1), _stats(1, 0, 0))
+    assert c["window_immature"] is True
+    assert any("30 分钟" in n for n in c["notes"])

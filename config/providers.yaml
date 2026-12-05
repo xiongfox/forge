@@ -127,11 +127,11 @@ providers:
     category: lan
     type: openai
     provider_url: "${FORGE_LAN_GATEWAY_URL:-<UPSTREAM_GATEWAY_HOST>}"
-    # 地址与密钥只经环境变量注入（.env / 部署侧 secret），**不写字面量**——
-    # 本文件会随开源基线同步，故真实内网地址与密钥一律走插值（见 .env.example）。
-    # 密钥解析为空表示部署环境未注入 VLLM_API_KEY：llm_client 启动时会告警，
+    # 密钥只经环境变量注入（.env / 部署侧 secret），**不得写字面量**——
+    # 本文件会随开源基线同步，且历史提交曾泄露过该密钥前缀，故一律走插值。
+    # 解析为空表示部署环境未注入 VLLM_API_KEY：llm_client 启动时会告警，
     # UI 供应商页 has_api_key=false，请求会因上游 401 失败而非静默降级。
-    api_key: "${VLLM_API_KEY:-}"
+    api_key: "${VLLM_API_KEY}"
     default_model: "chat"
     models:
       - "chat"

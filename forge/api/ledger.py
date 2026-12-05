@@ -37,6 +37,7 @@ from ..ledger import (
     binding_display_name,
     ledger_auto_ingest_allowed, ledger_pending_cards, ledger_confirmed_cards,
     decorate_entry, suspect_duplicates, system_pair_coverage, summarize_verdicts,
+    unregistered_interactions,
 )
 from ..repo_state import unreliable_bindings
 from ..ledger.chain import summarize_chains
@@ -184,6 +185,32 @@ async def get_interaction_ledger(requirement_id: str,
         },
         "ingest": summary,
     }
+
+
+@router.get("/api/requirements/{requirement_id}/interaction-ledger/unregistered")
+async def get_unregistered_interactions(requirement_id: str,
+                                        force: bool = Query(False),
+                                        request: Request = None):
+    """代码里有、台账没记的跨系统交互（只读、只提示、不拦门禁）。
+
+    单独一个端点，而不是并进主接口：反查要把每个绑定仓库 walk 一遍，冷启动几秒；
+    主面板每次打开都会调，不能为了一个「可能漏写」的提示把面板拖慢。这里按仓库缓存
+    600s，`force=true` 强制重扫（用户刚补完代码 / 切换分支时用）。
+
+    为什么不做成门禁：交叉验证的可靠前提是「对端能解析成另一个绑定系统」。Feign 的
+    `name` 常常是注册中心里的服务名（`order-service`），与仓库名（`t-order`）对不上，
+    强行拦会把大量正常调用判成「漏写」。所以只提示，补录仍走人的确认。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="未启用跨系统交互契约台账"
+                   "（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    st = await orchestrator.get_ledger_state(requirement_id) or {}
+    entries = orchestrator.entries_with_status(st)
+    bindings = await orchestrator.ledger_bindings(requirement_id)
+    return unregistered_interactions(bindings, entries, force=force)
 
 
 @router.post("/api/requirements/{requirement_id}/interaction-ledger/ingest")

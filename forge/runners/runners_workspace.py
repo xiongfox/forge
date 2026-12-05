@@ -92,6 +92,47 @@ class RunnersWorkspaceMixin:
         (workspace_dir / "CLAUDE.md").write_text("\n".join(lines), encoding="utf-8")
         return str(workspace_dir), link_mapping
 
+    def _prepare_readonly_workspace(self, requirement_id: str, codebases: List[dict],
+                                    codebase_id: str = None):
+        """doc 类阶段（research/plan）的**只读探索**工作区：绑定代码库 symlink 进临时目录。
+
+        背景（2026-11-24 事故）：doc 分支此前以空 scratch 目录运行执行器 CLI——绑定代码库
+        根本不在工作区，模型想读也读不到，只能把拟执行的探索写成伪工具标签（产出空话）。
+        本方法把绑定库以真实目录名 symlink 进临时工作区，配合描述符 readonly_tools 让
+        Read/Grep/Glob 真实可用；目录命名规则与 build 统一工作区一致（真实目录名 slug），
+        research 证据里的相对路径在两个阶段语义相同。
+
+        返回 (workspace_path, mounted_names)；无可挂载库时返回 (None, [])——调用方回落
+        旧行为（scratch + 禁工具文案），不阻断执行。
+        """
+        valid = [cb for cb in (codebases or [])
+                 if isinstance(cb, dict) and cb.get("local_path") and Path(cb["local_path"]).exists()]
+        if not valid:
+            return None, []
+        workspace_dir = Path(tempfile.mkdtemp(prefix="forge_ro_"))
+        mounted = []
+        used = set()
+        for cb in valid:
+            cwd = cb["local_path"]
+            real = cb.get("real_local_path") or ""
+            raw = Path(real or cwd).name or cb.get("name", "repo")
+            slug = re.sub(r"[^a-zA-Z0-9_-]", "_", raw).strip("_") or "repo"
+            orig = slug
+            i = 1
+            while slug in used:
+                slug = f"{orig}_{i}"
+                i += 1
+            used.add(slug)
+            try:
+                (workspace_dir / slug).symlink_to(cwd)
+                mounted.append(slug)
+            except OSError as e:
+                logger.warning("只读工作区挂载失败 %s -> %s：%s", slug, cwd, e)
+        if not mounted:
+            shutil.rmtree(workspace_dir, ignore_errors=True)
+            return None, []
+        return str(workspace_dir), mounted
+
     async def _prepare_build_sandbox(self, requirement_id: str, codebases: List[dict],
                                      codebase_id: str = None):
         """为构建准备 git worktree 隔离副本。

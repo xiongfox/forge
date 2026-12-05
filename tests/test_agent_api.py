@@ -275,6 +275,49 @@ async def test_create_task_ok_shape(wired):
     assert rec.get("config_version") is None
 
 
+async def test_two_stages_of_one_requirement_get_their_own_locks(wired):
+    """**阶段级并行的前提**：同需求不同阶段各持一把锁，不该被整需求锁串起来。
+
+    回归点：默认 `lock_scope` 曾是 `requirement`，第二个阶段一建就 409；而 `sse.ts`
+    只把「非 lock 类 409」当「已在跑」，于是探测不到任务、静默返回——表现就是
+    「点了并行但什么都没跑」。
+    """
+    a = await agent_api.api_create_task(
+        _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "review"})
+    b = await agent_api.api_create_task(
+        _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "test"})
+    assert a["task_id"] != b["task_id"]
+    assert not a.get("deduplicated") and not b.get("deduplicated")
+    assert a["status"] == b["status"] == "pending"
+    # 两把锁分别按阶段登记（`codebase_id` 为空时键是 `<stage>|`）
+    assert {k[1] for k in wired.locks} == {"review|", "test|"}
+    assert [t.get("lock_scope_key") for t in wired.tasks.values()] == ["review|", "test|"]
+
+
+async def test_same_stage_twice_is_deduplicated_not_locked(wired):
+    """同一阶段重复点运行：返回在跑的那条（去重在抢锁之前，不该报 409）。"""
+    a = await agent_api.api_create_task(
+        _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "review"})
+    b = await agent_api.api_create_task(
+        _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "review"})
+    assert b["deduplicated"] is True
+    assert b["task_id"] == a["task_id"]
+    assert len(wired.tasks) == 1
+
+
+async def test_explicit_requirement_scope_still_serializes(wired):
+    """显式声明整需求粒度时仍串行：逃生口要留，否则共享产物的任务无法互斥。"""
+    await agent_api.api_create_task(
+        _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "review",
+                       "lock_scope": "requirement"})
+    with pytest.raises(HTTPException) as e:
+        await agent_api.api_create_task(
+            _req(MEMBER), {"type": "stage_run", "requirement_id": REQ, "stage": "test",
+                           "lock_scope": "requirement"})
+    assert e.value.status_code == 409
+    assert e.value.detail["code"] == "requirement_locked"
+
+
 # ---------------------------------------------------------------------------
 # 拉任务 / 快照归属
 # ---------------------------------------------------------------------------

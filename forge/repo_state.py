@@ -67,6 +67,24 @@ def _git_dir(local_path: str) -> Optional[str]:
     return None
 
 
+def is_git_root(local_path: Any) -> bool:
+    """目录**本身**是不是某个 git 仓库的根（不是「位于仓库之内」）。
+
+    口径与 `local_state` 的 `not_git` 完全一致：只看目录内是否**直接**有 `.git`
+    （目录，或 worktree / submodule 的 `.git` 文件），绝不向上查找。
+
+    为什么不能用 `git rev-parse --git-dir`：它在仓库的任意子目录里都会成功。于是一个
+    「不是仓库、只是恰好放在某个仓库下面」的绑定目录会被当成独立仓库——`git status`
+    报出的是**父仓库的全部改动**（2026-12-01 实测：普通空目录绑进来，构建变更清点出
+    父仓库 702 个文件），`git worktree add` 复制的也是父仓库整棵树。变更归属与隔离
+    边界同时错位，界面上却仍显示「本地就绪」。
+
+    `build_sandbox` 与 `runners_verify` 都走这一条判据，避免同一事实出现两种结论。
+    """
+    d = local_dir(local_path)
+    return bool(d) and _git_dir(str(d)) is not None
+
+
 def _common_dir(git_dir: str) -> str:
     """worktree 的 HEAD 与 refs 分居两处：commondir 指向真正存放 refs 的主仓。"""
     marker = os.path.join(git_dir, "commondir")

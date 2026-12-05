@@ -10,6 +10,7 @@ from typing import (
     Optional,
 )
 from ..code_review import REVIEW_STAGE_ID
+from ..stage_config import HUMAN_CONFIRMED_ITEMS_KEY
 from ..stage_constants import (
     _PENDING_SECTION_RE,
     _PENDING_HEADING_RE,
@@ -23,6 +24,7 @@ from ..stage_constants import (
     _PENDING_DECISION_RE,
     _CONFIRMED_HEADING_RE,
     input_required,
+    match_decision_text,
 )
 from ..ledger import (
     ledger_entry_id_in_text,
@@ -30,6 +32,40 @@ from ..ledger import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 「整条只是调研范围声明」的判据。
+#
+# 为什么要把这类条目从待确认清单里摘掉：它不是决策点——用户点「确认」确认不出任何结论，
+# 而它会在需求级聚合里长期挂着。按系统推进时每份产出都会写一条「本次未包含对端系统」，
+# 即使对端系统**已绑定、甚至已有自己的那份产出**，这条依然在（实测：需求同时绑定订单与
+# 售后服务，订单那份写「本次调研未包含售后服务系统代码，相关接口契约…需在对端系统调研后
+# 确认」，用户看到的是「明明绑定了售后，系统却说没调研」）。
+#
+# 注意与 `ledger/sanitize.py:has_scope_marker` 的区别：那里判「句子**中**含范围标注」，
+# 用于清洗契约正文里的调研过程元信息；这里判「**整条**只有范围声明」，用于不把它当作
+# 待确认项。两者的正则不能互相替代，故各留一处，但认的是同一组措辞。
+_SCOPE_ONLY_HEAD_RE = re.compile(
+    r"^\s*(?:本次|本轮|此次)?\s*(?:调研|扫描|分析)?\s*"
+    r"(?:未包含|未注入|未调研|未覆盖|仅包含|只包含|仅注入|只注入)",
+)
+# 另一种语序：主语是被漏掉的系统，不是「本次调研」——
+# 「订单系统代码未注入，其相关能力（推送 / 回推 / 取消）均标注为 ⚠️ 未验证」。
+_SCOPE_ONLY_INLINE_RE = re.compile(
+    r"[\u4e00-\u9fa5A-Za-z]{1,12}(?:系统)?\s*代码\s*(?:本次|本轮)?\s*未(?:注入|包含|调研|覆盖)",
+)
+# 含结论 / 行动诉求的条目即使开头像范围声明也不丢：它可能在说「没看到对端代码，
+# 因此需要新增接口」——这种确实要人拍板，静默丢弃等于把缺口藏了。
+_SCOPE_ONLY_KEEP_RE = re.compile(r"缺口|缺失|需新增|需改造|需实现|未实现|需删除|需迁移")
+
+
+def is_scope_only_item(text: str) -> bool:
+    """整条是否只是「本次未调研某系统」这类范围声明（不含任何决策诉求）。"""
+    s = (text or "").strip()
+    if not s:
+        return False
+    if _SCOPE_ONLY_KEEP_RE.search(s):
+        return False
+    return bool(_SCOPE_ONLY_HEAD_RE.match(s) or _SCOPE_ONLY_INLINE_RE.search(s))
 
 class PendingExtractMixin:
     """待确认 / 已确认事项提取与读取。"""
@@ -67,8 +103,8 @@ class PendingExtractMixin:
             return {"skipped": "error", "error": str(e)}
 
     @staticmethod
-    def extract_pending_items(text: str) -> List[Dict[str, Any]]:
-        """从阶段产出文档中提取「待确认事项」章节下未勾选的条目。
+    def extract_pending_items(text: str, include_checked: bool = False) -> List[Dict[str, Any]]:
+        """从阶段产出文档中提取「待确认事项」章节下的决策条目。
 
         约定（由提示词强制）：阶段若改动原有业务逻辑，须在文档末尾增加 `## 待确认事项`
         章节，未确认项用 `- [ ] 描述` 列出；其后紧跟的子行给出决策辅助信息，可选组合：
@@ -80,9 +116,15 @@ class PendingExtractMixin:
                           置灰，用户既确认不掉该项也过不了阶段门禁；
           - `- 影响：...`   说明范围 / 工作量 / 风险；
           - `- 确认：...`   用户此前在「需输入」类事项中实际填入的内容（已闭环项的记录，供审阅）。
-        已确认项用 `- [x]`。本函数只抓取未勾选项，返回去重、保持顺序的
-        `[{text, suggestion, impact, needs_input, input_hint, confirmation}, ...]`，
-        作为下游阶段运行前的拦截依据与看板确认入口数据。
+        已确认项用 `- [x]`。
+
+        `include_checked=False`（默认，历史口径）：只返回未勾选项——门禁曾据此判定
+        「`- [x]` = 已确认」。**该假设已被证伪**（2026-12-01 诊断：模型会自行预勾选，
+        `human_confirmed_items` 为空也有整章 `[x]`），门禁改用 `derive_pending_items`。
+        `include_checked=True`：连同已勾选项一并返回（`checked=True` 标记），供门禁
+        把「模型预勾选」也当成待人工复核的条目。
+        返回去重、保持顺序的 `[{text, checked, suggestion, impact, needs_input,
+        input_hint, confirmation}, ...]`。
         """
         if not text:
             return []
@@ -90,11 +132,21 @@ class PendingExtractMixin:
         capture = False
         capture_level = 0
         cur: Optional[Dict[str, Any]] = None
-        cur_checked = False  # 当前 cur 是否为已勾选（- [x]）项，用于关闭上一条时决定是否进入待确认清单
+        cur_checked = False  # 当前 cur 是否为已勾选（- [x]）项
 
         def _new_item(txt: str) -> Dict[str, Any]:
-            return {"text": txt, "suggestion": "", "impact": "",
+            return {"text": txt, "checked": False, "suggestion": "", "impact": "",
                     "needs_input": False, "input_hint": "", "confirmation": ""}
+
+        def _flush() -> None:
+            nonlocal cur, cur_checked
+            if cur is not None:
+                # include_checked=False 保持历史口径（只收未勾选）；
+                # True 时勾选状态由 checked 字段表达，由调用方决定是否视为待确认。
+                if cur["text"] and (include_checked or not cur["checked"]):
+                    items.append(cur)
+                cur = None
+                cur_checked = False
 
         for line in text.splitlines():
             m = _PENDING_SECTION_RE.match(line)
@@ -102,6 +154,7 @@ class PendingExtractMixin:
                 level = len(m.group(1))
                 title = m.group(2).strip()
                 if _PENDING_HEADING_RE.search(title):
+                    _flush()
                     capture = True
                     capture_level = level
                     continue
@@ -109,11 +162,8 @@ class PendingExtractMixin:
                 # 必须先把 cur 收尾入列再清空：multi_doc 草稿里各「## 子阶段：X」边界会走到这里，
                 # 若直接丢 cur，上一子阶段「待确认事项」的最后一条会被静默吞掉（子阶段待确认项缺失）。
                 if capture and level <= capture_level:
+                    _flush()
                     capture = False
-                    if cur and not cur_checked:
-                        items.append(cur)
-                    cur = None
-                    cur_checked = False
                 continue
             if not capture:
                 continue
@@ -122,11 +172,11 @@ class PendingExtractMixin:
             if u or ck:
                 # 关键修复：`- [x]` 主项行也必须关闭上一条 cur，否则其 `- 建议：`/`- 影响：` 子行
                 # 会被错误吸附到上一条未勾选事项上，造成「待确认事项与建议错位」（如未勾选项
-                # 借走了下一条已勾选项的 建议 / 影响）。仅未勾选项进入待确认清单。
-                if cur and not cur_checked:
-                    items.append(cur)
+                # 借走了下一条已勾选项的 建议 / 影响）。
+                _flush()
                 cur = _new_item((u or ck).group(1).strip())
                 cur_checked = bool(ck)
+                cur["checked"] = cur_checked
                 continue
             if cur is not None:
                 s = _PENDING_SUGGEST_RE.match(line)
@@ -150,12 +200,9 @@ class PendingExtractMixin:
                     continue
             t = _PENDING_TODO_RE.match(line)
             if t:
-                if cur and not cur_checked:
-                    items.append(cur)
+                _flush()
                 cur = _new_item(t.group(1).strip())
-                cur_checked = False
-        if cur and not cur_checked:
-            items.append(cur)
+        _flush()
         # 去重（保持顺序，按 text 判重）
         seen: set = set()
         deduped: List[Dict[str, str]] = []
@@ -197,7 +244,8 @@ class PendingExtractMixin:
                     "decision": ""}
 
         def _flush() -> None:
-            nonlocal cur, cur_checked, in_confirmed
+            # in_confirmed 只读不改，不需要 nonlocal（它在外层循环里被赋值）
+            nonlocal cur, cur_checked
             if cur is not None:
                 # 已确认章节：所有主项均算已确认；待确认章节：仅 [x] 算（历史兼容）
                 if (in_confirmed or cur_checked) and cur["text"] and cur["text"] not in seen:
@@ -295,7 +343,10 @@ class PendingExtractMixin:
             content = await self.state.get_confirmed_input(requirement_id, up, codebase_id)
             if not content:
                 continue
-            items = self.extract_pending_items(content)
+            # 与本阶段门禁同一判据：只认人工确认痕（上游模型自勾选同样不算确认）
+            up_state = await self.state.get_state(requirement_id, up, codebase_id) or {}
+            items = self.derive_pending_items(
+                content, up_state.get(HUMAN_CONFIRMED_ITEMS_KEY))
             if not items:
                 continue
             st = self.get_stage(up)
@@ -313,15 +364,165 @@ class PendingExtractMixin:
                 })
         return result
 
+    @staticmethod
+    def derive_pending_items(content: str,
+                             human_confirmed: List[str] = None) -> List[Dict[str, Any]]:
+        """门禁与看板共用的待确认事项判据：**只认人工确认痕，不信任文档勾选状态**。
+
+        为什么需要（2026-12-01 诊断）：旧口径「`- [ ]` = 待确认、`- [x]` = 已确认」给了
+        模型两条静默绕过门禁的路——①在「待确认事项」章节直接预勾选 `- [x]`；
+        ②把未拍板的决策直接写进「已确认事项」章节（实测样本：18 个决策项全部
+        由模型自写 `[x]`，`human_confirmed_items` 为空，阶段照样确认通过）。
+        红线「自述不是证据」在此落地：确认状态以 `stage_states.human_confirmed_items`
+        （唯一写入点 `confirm_pending_item`）为准，文档里的勾选框只是展示。
+
+        三类来源合并（按 text 去重）：
+        1) 「待确认事项」章节未勾选 `- [ ]`（原有口径）；
+        2) 「待确认事项」章节模型预勾选 `- [x]`（`checked=True`）；
+        3) 「已确认事项」章节中无人工确认痕的条目（`source_section="confirmed"`，
+           模型直接写成"已确认" = 更隐蔽的自勾选）。
+        每条先按文案模糊匹配（`match_decision_text`，与确认动作同口径）减去
+        `human_confirmed_items`——人工确认过的条目不重复出现。
+
+        另：纯「调研范围声明」（`is_scope_only_item`，如「本次调研未包含某系统代码」）
+        一律不返回——它不是决策点，而按系统推进时每份产出都会写一条，需求级聚合后会
+        长期挂在看板上（实测让人误以为绑定丢了）。
+        返回条目带 `checked` / `source_section`，UI 据此提示「模型自述已确认，需人工复核」。
+        """
+        if not content:
+            return []
+        human = [str(t or "").strip() for t in (human_confirmed or []) if str(t or "").strip()]
+
+        def _human_confirmed(text: str) -> bool:
+            if not human:
+                return False
+            try:
+                return match_decision_text(text, human) is not None
+            except Exception:
+                return text in human
+
+        out: List[Dict[str, Any]] = []
+        seen: set = set()
+        for it in PendingExtractMixin.extract_pending_items(content, include_checked=True):
+            t = (it.get("text") or "").strip()
+            if not t or t in seen or _human_confirmed(t) or is_scope_only_item(t):
+                continue
+            seen.add(t)
+            it["source_section"] = "pending"
+            out.append(it)
+        for it in PendingExtractMixin.extract_confirmed_items(content):
+            t = (it.get("text") or "").strip()
+            if not t or t in seen or _human_confirmed(t) or is_scope_only_item(t):
+                continue
+            seen.add(t)
+            out.append({
+                "text": t,
+                "checked": True,
+                "source_section": "confirmed",
+                "suggestion": it.get("suggestion", ""),
+                "impact": it.get("impact", ""),
+                "needs_input": it.get("needs_input", False),
+                "input_hint": it.get("input_hint", ""),
+                "confirmation": it.get("confirmation", ""),
+                "decision": it.get("decision", ""),
+            })
+        return out
+
+    def stage_pending_scope(self, stage_id: str) -> str:
+        """阶段待确认事项的归属范围：`requirement`（需求级）或 `codebase`（默认，绑定级）。
+
+        归属声明在 sdlc.yaml 阶段定义的 `pending_scope` 字段（如 research）：
+        research 的「决策未拍板」是需求级语义——换一个代码库绑定不应绕过门禁
+        （2026-12-01 诊断：11-20 两次分钟级成功重跑都是拦 A 绑定后跑 B 绑定）。
+        未声明或阶段未知一律回落 `codebase`：多绑定互不干扰是既有显式设计
+        （见 `_pending_from_inputs`），不能因为聚合方便就全阶段改归属。
+        """
+        try:
+            return (self.get_stage(stage_id) or {}).get("pending_scope") or "codebase"
+        except Exception:
+            return "codebase"
+
+    async def get_own_content_pending(self, requirement_id: str, stage_id: str,
+                                      codebase_id: str = None) -> List[Dict[str, Any]]:
+        """本阶段**产出文档**中的待确认事项（不含 review 范围 4 要素，见 `get_own_pending`）。
+
+        `pending_scope=codebase`（默认）：只看当前绑定（含共享记录回落）的产出，
+        行为与历史完全一致，条目不带来源标注。
+
+        `pending_scope=requirement`（需求级归属）：聚合同需求**所有绑定**的同阶段
+        产出，并把人工确认痕合并成一个跨绑定确认池——决策是需求级语义，
+        在任一绑定上人工确认过即算确认（否则会出现「在 A 上确认了、B 上还拦着
+        同一条」的重复确认）。其它绑定来的条目带 `codebase_id` / `codebase_name`
+        来源标注，当前绑定的条目不标注（UI 不给它加「来自其它绑定」徽章）。
+
+        判据与单绑定口径一致（`derive_pending_items`：只认人工确认痕）；
+        读不到绑定列表（文件后端 / DB 不可达）时安全回落为只看当前绑定。
+        """
+        own = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
+        cur = codebase_id or ""
+        if self.stage_pending_scope(stage_id) != "requirement":
+            return self.derive_pending_items(
+                own.get("draft_content") or own.get("confirmed_content") or "",
+                own.get(HUMAN_CONFIRMED_ITEMS_KEY))
+
+        # ---- 需求级聚合 ----
+        try:
+            binds = await self.forge_db.list_codebase_bindings(requirement_id) or []
+        except Exception as e:
+            logger.warning(f"读取代码库绑定失败，需求级待确认回落为只看当前绑定"
+                           f"（req={requirement_id}）: {e}")
+            binds = []
+        states: List[Dict[str, Any]] = [own]
+        for b in binds:
+            bid = b.get("id") or ""
+            if not bid or bid == cur:
+                continue
+            states.append(await self.state.get_state(requirement_id, stage_id, bid) or {})
+        # 确认痕合并池：任一绑定上的人工确认都算数（需求级决策只拍板一次）。
+        human_pool: List[str] = []
+        for st in states:
+            for t in (st.get(HUMAN_CONFIRMED_ITEMS_KEY) or []):
+                t = str(t or "").strip()
+                if t:
+                    human_pool.append(t)
+        items: List[Dict[str, Any]] = []
+        seen: set = set()
+        # 当前绑定的状态在最前：同文案条目以当前绑定版本为准（不带来源徽章）。
+        own_meta: Dict[str, str] = {}
+        foreign_meta: List[Dict[str, str]] = []
+        for b in binds:
+            bid = b.get("id") or ""
+            if bid and bid != cur:
+                foreign_meta.append({"id": bid, "name": b.get("name") or ""})
+        for idx, st in enumerate(states):
+            content = st.get("draft_content") or st.get("confirmed_content") or ""
+            if not content:
+                continue
+            for it in self.derive_pending_items(content, human_pool):
+                t = it["text"]
+                if t in seen:
+                    continue
+                seen.add(t)
+                if idx > 0:
+                    meta = foreign_meta[idx - 1] if idx - 1 < len(foreign_meta) else {}
+                    it["codebase_id"] = meta.get("id") or ""
+                    it["codebase_name"] = meta.get("name") or ""
+                items.append(it)
+        return items
+
     async def get_own_pending(self, requirement_id: str, stage_id: str,
                               codebase_id: str = None) -> List[Dict[str, Any]]:
         """**本系统**本阶段**自身**仍未确认的待确认事项（确认 / 运行本阶段前的门禁）。
 
-        所有阶段统一启用「自身待确认门禁」：阶段产出文档中的 `- [ ]` 决策项须先逐项
-        确认（勾除 / 拍板）后，才能「运行 / 重新运行 / 确认 / 重新确认」——否则等于把
-        尚未决断的决策直接固化进下游。
+        所有阶段统一启用「自身待确认门禁」：产出文档中的决策项（含模型预勾选与
+        自写进「已确认事项」的条目，见 `derive_pending_items`）须先逐项人工确认后，
+        才能「运行 / 重新运行 / 确认 / 重新确认」——否则等于把尚未决断的决策直接固化进下游。
+        阶段声明的 `pending_scope` 决定产出扫描范围（见 `get_own_content_pending`）：
+        `requirement`（research）聚合全部绑定、确认痕合并池——换绑定绕不过门禁；
+        默认 `codebase` 只看当前绑定。
         其中 review 阶段额外包含「评审范围 4 要素」（代码分支 / 本地代码库地址 /
-        代码时间范围 / 提交记录匹配关键字）。
+        代码时间范围 / 提交记录匹配关键字）——范围要素始终绑定级（评审对象就是
+        该绑定的代码），不受 pending_scope 影响。
         首次运行无产出 → 无待确认项 → 自然放行。
         """
         items: List[Dict[str, Any]] = []
@@ -332,11 +533,9 @@ class PendingExtractMixin:
             except Exception as e:
                 logger.warning(f"解析评审范围待确认事项失败: {e}")
         scope_texts = {it["text"] for it in items}
-        st = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
-        content = st.get("draft_content") or st.get("confirmed_content") or ""
-        if content:
-            items.extend([it for it in self.extract_pending_items(content)
-                          if it["text"] not in scope_texts])
+        items.extend([it for it in await self.get_own_content_pending(
+            requirement_id, stage_id, codebase_id)
+            if it["text"] not in scope_texts])
         return await self._filter_stale_ledger_items(requirement_id, items)
 
     async def _filter_stale_ledger_items(self, requirement_id: str,

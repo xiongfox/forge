@@ -16,7 +16,9 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY,
     FIX_MODE_KEY,
     CONFIRM_EXEMPTIONS_KEY,
+    FACTS_STAMP_KEY,
     SECTION_FILL_KEY,
+    GATE_FEEDBACK_KEY,
 )
 
 from .common import (
@@ -62,6 +64,7 @@ class StageStateStore:
                          test_check: Dict[str, Any] = None,
                          codebase_id: str = None,
                          iteration: int = None, fix_mode: str = None,
+                         facts_stamp: Dict[str, Any] = None,
                          section_fill_applied: bool = False):
         """保存阶段草稿。除既有字段外，新增反思闭环相关字段透传：
 
@@ -106,6 +109,11 @@ class StageStateStore:
         # 传空字典也写（区分「已检测但无变更」与「未检测」）。
         if changed_files is not None:
             state["changed_files"] = changed_files
+        # 代码事实清单的注入水位线（`{"sig","chars","at"}`，空字典 = 本次没注入）。
+        # 确认门判「正文里的代码引用是不是编的」之前先看它：没有水位线说明这份产出
+        # 写作时根本没有可抄的真引用，判假等于事后追责。人工编辑回写不传 → 保留旧值。
+        if facts_stamp is not None:
+            state[FACTS_STAMP_KEY] = facts_stamp
         # 运行后「验收反思」：产出草稿后依据本阶段验收标准逐条评审的结构化结论。
         # 每次运行 / 重跑都会重新生成并覆盖（反思失败 / 未配置验收标准时为 None，
         # 此时清除上一轮的反思，避免展示与当前产出不符的旧结论）。
@@ -198,6 +206,23 @@ class StageStateStore:
         state.pop(REFLECTION_STALE_KEY, None)
         await self._persist(requirement_id, stage_id, state, codebase_id=codebase_id)
         return state
+
+    # ---- 确认门驳回反馈（闭环）：确认被结构类门禁拦下时落驳回意见，供下次运行注入 ----
+    async def set_gate_feedback(self, requirement_id: str, stage_id: str,
+                               feedback: Optional[Dict[str, Any]],
+                               codebase_id: str = None) -> None:
+        """写入 / 清除本阶段「确认门驳回反馈」。
+
+        feedback=None（或空 dict）即清除：新草稿落库后由 run_stage 调用清空，
+        避免「反馈一直挂着、每次重跑都注入过期意见」。多代码库下按系统独立读写。
+        """
+        state = await self.get_state(requirement_id, stage_id, codebase_id) or {}
+        if feedback:
+            state[GATE_FEEDBACK_KEY] = feedback
+        else:
+            state.pop(GATE_FEEDBACK_KEY, None)
+        state["updated_at"] = datetime.now().isoformat()
+        await self._persist(requirement_id, stage_id, state, codebase_id=codebase_id)
 
     async def mark_reflection_stale(self, requirement_id: str, stage_id: str) -> int:
         """判定基准变更（验收标准被定制 / 恢复默认）后，标记该阶段各系统既有反思过期。

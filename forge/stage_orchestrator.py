@@ -13,7 +13,8 @@ forge · 阶段编排器（Stage Orchestrator）—— 协调器 / 门面
 
 - 顶层 Mixin：`stage_config` / `stage_gate` / `stage_prompts` / `stage_content` /
   `stage_repo` / `stage_research` / `stage_review` / `stage_reflection` / `stage_pipeline`；
-- 子包组合根：`pending`（待确认）、`runners`（运行引擎）、`ledger`（契约台账）；
+- 子包组合根：`pending`（待确认）、`runners`（运行引擎）、`ledger`（契约台账）、
+  `facts`（代码事实清单）；
 - 状态容器：`StageContextMixin`（`self.ctx`，运行态 / 配置缓存 / 写锁的唯一归口）。
 
 无状态纯文本处理在 `pending_text`（存储层与 API 层可直接调用，避免反向依赖业务 Mixin）。
@@ -23,8 +24,9 @@ forge · 阶段编排器（Stage Orchestrator）—— 协调器 / 门面
 
 import asyncio
 import logging
+import re
 from pathlib import Path
-from typing import Dict, Any, AsyncIterator, List
+from typing import Dict, Any, AsyncIterator, List, Optional
 
 from .llm_client import LLMClient
 from .stage_store import StageStateStore, ForgeDB
@@ -34,7 +36,7 @@ from .code_review import (
     REVIEW_STAGE_ID,
 )
 from .stage_constants import _acc_usage
-from .stage_config import StageConfigMixin, RESEARCH_STAGE_ID, BUILD_STAGE_ID, TEST_STAGE_ID, ITERATION_KEY, REFLECTION_STALLED_KEY, SECTION_FILL_KEY
+from .stage_config import StageConfigMixin, RESEARCH_STAGE_ID, BUILD_STAGE_ID, TEST_STAGE_ID, ITERATION_KEY, REFLECTION_STALLED_KEY, SECTION_FILL_KEY, GATE_FEEDBACK_KEY
 from .stage_gate import StageGateMixin, UpstreamPendingError
 from .stage_prompts import StagePromptsMixin
 from .stage_content import StageContentMixin
@@ -46,14 +48,66 @@ from .stage_review import StageReviewMixin
 from .runners import StageRunnersMixin
 from .stage_reflection import StageReflectionMixin
 from .ledger import StageLedgerMixin
+from .facts import CodeFactsMixin
 from .stage_pipeline import StagePipelineMixin
 from .stage_context import StageContextMixin
 from .repo_state import unreliable_bindings
+from .ledger.evidence import evidence_line, locate_ref_lines, ref_snippet
 
 logger = logging.getLogger(__name__)
 
 # 供内部 / 其它模块按原路径引用的阶段 id 常量（亦可从 stage_config 直接导入）。
 __all__ = ["StageOrchestrator", "UpstreamPendingError", "RESEARCH_STAGE_ID", "BUILD_STAGE_ID"]
+
+# 门禁意见里的一处待修项：`「交互名」→ 路径`（可带尾部括号说明）。
+# 与前端 `GateFixDialog.parseGateIssue` 同一句式（后端生成、前端解析），
+# 任一侧改了句式，这一侧只会退化成「不拆条」，不会报错。
+_FEEDBACK_ITEM_RE = re.compile(
+    r"「([^」]{1,120})」\s*(?:→|->)\s*([^\s，,；;。、（）()]+)"
+    # 尾部括号说明允许嵌套一层：门禁会写「（行 1 附近无引用符号（X））」，
+    # 只认到第一个右括号会截成半个括号，注入里看着像排版错误。
+    r"(?:\s*[（(]((?:[^（()）]|[（(][^）)]*[）)]){1,80})[）)])?")
+# 路径尾部的行号 / 符号注记：`a/B.java:14`、`a/B.java:1`，匹配定位表时要去掉。
+_PATH_LINE_TAIL_RE = re.compile(r":\d{1,6}(?:\([^)]*\))?$")
+
+
+def _feedback_checklist(issues: List[str],
+                        located: Optional[List[Dict[str, Any]]] = None
+                        ) -> List[Dict[str, Any]]:
+    """把驳回意见拆成「逐项待修清单」。
+
+    一条 issue 常把「判定规则 + 若干问题 + 证据行」揉成一整段，模型读到的是「1. 一大段」，
+    很自然只处理其中第一处；门禁下一轮仍报同类问题，用户看到的就是「重跑只带上了第一条」。
+    这里按同一句式把每处问题抽成一项（去重），并挂上系统已定位到的证据行，让「所有反馈」
+    成为可枚举、可勾选的清单。
+    """
+    if not issues:
+        return []
+    # 证据索引：规范化路径 → 证据串（同一文件多符号时取第一条，够模型照抄）
+    ev_by_path: Dict[str, str] = {}
+    for item in (located or []):
+        f = str(item.get("file") or "")
+        refs = item.get("refs") or []
+        if not f or not refs:
+            continue
+        r = refs[0]
+        ev_by_path[f] = evidence_line(f, r.get("symbol"), r.get("line"))
+        ev_by_path[Path(f).name] = ev_by_path[f]
+
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for s in issues:
+        for m in _FEEDBACK_ITEM_RE.finditer(s or ""):
+            iface, raw_path, note = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "").strip()
+            key = (iface, _PATH_LINE_TAIL_RE.sub("", raw_path))
+            if key in seen:
+                continue
+            seen.add(key)
+            path = key[1]
+            ev = (ev_by_path.get(path) or ev_by_path.get(Path(path).name)
+                  or next((v for k, v in ev_by_path.items() if path.endswith(k)), ""))
+            out.append({"iface": iface, "path": path, "note": note, "evidence": ev})
+    return out
 
 
 class StageOrchestrator(
@@ -68,6 +122,7 @@ class StageOrchestrator(
     StageRunnersMixin,
     StageReflectionMixin,
     StageLedgerMixin,
+    CodeFactsMixin,
     StagePipelineMixin,
     # 放最后（最低优先级）：只为提供 `self.ctx`，不覆盖任何既有方法。
     StageContextMixin,
@@ -300,6 +355,91 @@ class StageOrchestrator(
             return original  # 补写未产出任何缺章 → 不改动原文
         return original.rstrip() + "\n\n" + "\n\n".join(extracted)
 
+    # ============ 确认门驳回反馈闭环 ============
+    def _build_gate_feedback_block(self, fb: Dict[str, Any], prev_draft: str,
+                                   max_prev: int = 8000,
+                                   bindings: Optional[List[Dict[str, Any]]] = None) -> str:
+        """构造「确认门驳回反馈」提示词块：上次确认被结构类门禁拦下的意见 + 上一轮产出。
+
+        与 reflection_fix / section_fill 同一范式：上一轮产出以 <PREVIOUS_OUTPUT> 包裹注入，
+        让模型在既有稿上**定向修订**而非空白重写（空白重写大概率再撞一次同样的门）。
+        fb 无可用意见时返回空串（不注入空反馈）。
+
+        **真实行号定位表**（2026-12-02）：驳回意见里「缺行号」类问题的真正堵点是模型
+        拿不到行号——它只能抄注入的源码片段，而驳回点名的文件常没进片段。所以这里按
+        意见里的路径 / 接口方法名在绑定库定位真实行，直接给一张「照着抄」的表。
+        """
+        issues: List[str] = [s for s in (fb.get("issues") or []) if s]
+        sections = [s for s in (fb.get("sections") or []) if s]
+        items = [t for t in (fb.get("items") or []) if t]
+        if not (issues or sections or items):
+            return ""
+        # 待修「项」数：一条意见里常并列多个交互（「A」→ x；「B」→ y），只按意见条数
+        # 说话会把 5 处问题说成 1 条，模型也就只顺手改第一处。
+        located = locate_ref_lines("\n".join(issues), bindings or [])
+        checklist = _feedback_checklist(issues, located)
+        # 一条意见里拆不出条目时（句式不同 / 章节类），仍按「一条意见一项」计，
+        # 不能把整类意见从计数里漏掉。
+        n_total = max(len(checklist), len(issues)) + len(sections) + len(items)
+        lines = [
+            f"# 人工确认门驳回反馈（本次为定向修订任务，共 {n_total} 项待修）",
+            "上一轮产出在人工确认门被以下问题拦下、未能确认。请**在既有产出上定向修订**，",
+            f"逐条解决下列 {n_total} 项问题后重新交付：**不要空白重写、不要丢弃已通过的部分**；"
+            "**也不要只改第一项**——门禁按全部问题一起裁决，漏改任何一项本轮仍会被同一门禁拦下。",
+            "修订只针对被驳回的问题，其余章节保持原样：",
+        ]
+        n = 0
+        for s in issues:
+            n += 1
+            lines.append(f"{n}. {s}")
+        for s in sections:
+            n += 1
+            kind = s.get("kind")
+            prefix = "缺失章节（标题都不存在，须整章补写）" if kind == "missing" \
+                else "章节存在但形态不符（须按契约改写该章内容形态）"
+            lines.append(f"{n}. {prefix}【{s.get('section_id')}】—— {s.get('guidance', '')}")
+        for t in items:
+            n += 1
+            lines.append(f"{n}. {t}")
+        # 逐项待修清单：一条意见里并列多处问题时，把它们拆成可勾选的行。
+        # 为什么必须拆：模型面对「1. 以下交互…A…；B…；C…」时容易只处理 A，
+        # 于是每轮重跑都只修一条、门禁每轮都报同一类问题——表现为「反馈只带上了第一条」。
+        if len(checklist) > 1:
+            lines.append("")
+            lines.append(f"# 逐项待修清单（共 {len(checklist)} 项，**逐项勾掉，漏一项本轮等于没改**）")
+            for i, it in enumerate(checklist, 1):
+                tail = f"  → 照抄：`{it['evidence']}`" if it.get("evidence") else ""
+                note = f"（{it['note']}）" if it.get("note") else ""
+                lines.append(f"- [ ] {i}. 「{it['iface']}」→ `{it['path']}`{note}{tail}")
+        # 真实行号定位表：门禁既然能判出「缺行号 / 行号不对」，就一并把正确行号算出来，
+        # 否则模型只能再省略一次行号，重跑必然复现同一个拦截。
+        if located:
+            lines.append("")
+            lines.append("# 真实行号定位表（系统已从绑定代码库读源码算出，**整行照抄**）")
+            lines.append("下面每一行都是最终形态，可直接粘进你产出的「证据」字段；"
+                         "这些行号来自系统实际读取的源码文件，等同于你亲眼看到，"
+                         "**不要再因为「片段里没出现过」而省略行号**：")
+            for item in located:
+                for r in item["refs"]:
+                    lines.append(f"- `{evidence_line(item['file'], r['symbol'], r['line'])}`")
+                    for s in ref_snippet(item["file"], r["line"], bindings, ctx=1):
+                        lines.append(f"      {s}")
+            lines.append("用法：在上一轮产出里找到那条交互的「证据 / 代码引用」位置，"
+                         "把旧路径整段**替换**为对应这一行——相对路径、行号、括号里的符号"
+                         "都要原样保留（接口文件写方法名，DTO / 实体写类名）。")
+            lines.append("若某个符号不在表里（说明该文件没有这个方法），就不要为它编行号——"
+                         "只写接口类名并标「方法签名待代码核对」。")
+        prev = (prev_draft or "").strip()
+        if prev:
+            if len(prev) > max_prev:
+                prev = prev[:max_prev] + "\n…(已截断)"
+            lines.append("")
+            lines.append("# 上一轮产出（在其基础上修订，勿从零重写）")
+            lines.append("<PREVIOUS_OUTPUT>")
+            lines.append(prev)
+            lines.append("</PREVIOUS_OUTPUT>")
+        return "\n".join(lines)
+
     # ============ 运行前代理探活（F8）============
     def _probe_proxy(self) -> bool:
         """探测本地 LiteLLM 代理是否在线（/health/liveliness，免鉴权）。
@@ -416,6 +556,33 @@ class StageOrchestrator(
             yield {"type": "banner", "text": (
                 "🩹 缺章自愈：正在基于既有产出**仅补写**以下缺失章节（不得改动其余内容）…\n"
                 + "\n".join(f"- {m['id']}" for m in missing))}
+        else:
+            # 确认门驳回反馈闭环（默认运行路径自动注入）：上次确认被结构类门禁
+            # （章节契约 / 交互格式 / 结论值）拦下时，api/confirm 已把驳回意见落在本阶段
+            # 状态（GATE_FEEDBACK_KEY）。这里读出并注入提示词——模型在上一轮产出上定向
+            # 修订，而不是空白重写后再撞一次同样的门。无论用户点的是普通「重新运行」
+            # 还是带反馈重跑（fix_mode=gate_fix），只要反馈在，就注入。
+            prev_fb = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
+            fb = prev_fb.get(GATE_FEEDBACK_KEY) or None
+            if fb:
+                fb_prev_draft = prev_fb.get("draft_content") or prev_fb.get("confirmed_content") or ""
+                # 绑定库列表：用于把驳回意见点名的文件定位成真实行号（否则模型无处抄行号）
+                try:
+                    fb_binds = await self.forge_db.list_codebase_bindings(requirement_id) or []
+                except Exception as _bind_err:
+                    logger.warning(f"[gate-feedback] 取绑定库失败，跳过行号定位: {_bind_err!r}")
+                    fb_binds = []
+                fix_feedback = self._build_gate_feedback_block(
+                    fb, fb_prev_draft, bindings=fb_binds)
+                if fix_feedback:
+                    # 按「待修项」计数而非「意见条数」：一条意见常包含多处问题，
+                    # 说「1 条」会让人以为只有一处要改（用户看到的正是这个偏差）。
+                    n_fb = len(_feedback_checklist(fb.get("issues") or []))
+                    n_fb += len(fb.get("sections") or []) + len(fb.get("items") or [])
+                    n_fb = max(n_fb, len(fb.get("issues") or []))
+                    yield {"type": "banner", "text": (
+                        f"🔁 确认门驳回反馈闭环：上一轮产出被确认门拦下，已把 {n_fb} 项驳回意见"
+                        "（含系统定位的真实行号）全部注入本次提示词，正在基于上一轮产出定向修订…")}
         # 待确认事项门禁：扫描**同系统**上游已确认产出，若存在未勾选的「待确认事项」，
         # 拒绝执行本阶段，并把待确认项透传给前端弹窗（结构化事件）。
         pending = await self._pending_from_inputs(requirement_id, stage, codebase_id)
@@ -440,14 +607,20 @@ class StageOrchestrator(
         # 是否全部确认」这一个条件约束。
         own_pending = await self.get_own_pending(requirement_id, stage_id, codebase_id)
         if own_pending:
+            foreign = sum(1 for it in own_pending if it.get("codebase_id"))
+            foreign_note = (
+                f"（其中 {foreign} 项来自其它代码库绑定——该阶段待确认决策按需求级归属，"
+                "换绑定运行无法绕过，须回到来源绑定或在此直接确认）"
+                if foreign else ""
+            )
             yield {
                 "type": "own_pending_blocked",
                 "stage": stage_id,
                 "count": len(own_pending),
                 "message": (
-                    f"⛔ 待确认事项门禁：{stage.get('name', stage_id)} 产出尚有 {len(own_pending)} 项未确认决策，"
-                    "须先在卡片逐项确认 / 勾除（将 `- [ ]` 改为 `- [x]`）后，"
-                    "再运行或重新运行本阶段。"
+                    f"⛔ 待确认事项门禁：{stage.get('name', stage_id)} 产出尚有 {len(own_pending)} 项"
+                    "未经人工确认的决策（含模型预勾选或自述已确认的条目，须人工复核），"
+                    f"请在卡片逐项确认后再运行或重新运行本阶段。{foreign_note}"
                 ),
                 "items": own_pending,
             }
@@ -888,9 +1061,9 @@ class StageOrchestrator(
                 st = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
                 had_output = bool(st.get("draft_content") or st.get("confirmed_content"))
                 new_minor = (st.get("minor_version", 0) + 1) if had_output else 0
-                # 反思闭环：迭代计数。修复性重跑（fix_mode=reflection_fix）+1；全新重跑归零。
+                # 反思闭环：迭代计数。修复性重跑（fix_mode=reflection_fix / gate_fix）+1；全新重跑归零。
                 prev_iter = st.get(ITERATION_KEY, 0) or 0
-                new_iteration = (prev_iter + 1) if fix_mode == "reflection_fix" else 0
+                new_iteration = (prev_iter + 1) if fix_mode in ("reflection_fix", "gate_fix") else 0
                 # build 阶段（执行器直接改码）把检测到的变更文件随草稿一并持久化，
                 # 供前端以「变更文件清单」替代全量构建文档展示。
                 _run_state = self.ctx.run
@@ -900,6 +1073,9 @@ class StageOrchestrator(
                 build_check = _run_state.build_check.get(codebase_id or "")
                 # test 阶段把「自动化测试验证」的客观结果随草稿一并持久化（与 build_check 同构）。
                 test_check = _run_state.test_check.get(codebase_id or "")
+                # 本次运行是否真的把 `{code_facts}` 塞进了提示词（空 = 没注入）。确认门的
+                # 代码引用判定只认有水位线的产出：人工编辑回写不传此参，旧水位线保留。
+                facts_stamp = _run_state.facts_stamp.get(codebase_id or "") or {}
                 # ---- 缺章自愈环（第三批）：本次为 section_fill 时，把 LLM 补写产出按锚点
                 # 合并回既有正文（仅抽取缺失章节、绝不改动其余内容），再复检；通过则入库，
                 # 仍缺则停止自愈（SECTION_FILL_KEY 置位，最多 1 次）转人工。 ----
@@ -926,6 +1102,7 @@ class StageOrchestrator(
                         requirement_id, stage_id, full,
                         minor_version=new_minor, changed_files=changed_files,
                         build_check=build_check, test_check=test_check, reflection=reflection,
+                        facts_stamp=facts_stamp,
                         # 反思闭环：迭代计数与产出来源标记（run_stage 计算后透传）
                         iteration=new_iteration, fix_mode=(fix_mode or "run"),
                         # 缺章自愈标记：已执行过一次自动补章（最多 1 次），禁止二次自愈
@@ -938,6 +1115,31 @@ class StageOrchestrator(
                     # 一旦抛错会冒泡出 finally 而不留痕，导致「有产出却查不到草稿」难定位。
                     logger.warning("[diag] save_draft 异常: %r", _save_err)
                     yield {"type": "banner", "text": f"❌ 草稿落库失败：{_save_err}"}
+                else:
+                    # 确认门驳回反馈闭环（清环）：新草稿已落库，上一轮的驳回意见已消费完毕；
+                    # 不清的话之后每次普通重跑都会注入同一份过期意见。若新稿仍不过确认门，
+                    # confirm 的 409 会带着新意见重新落一份，闭环继续。
+                    try:
+                        await self.state.set_gate_feedback(
+                            requirement_id, stage_id, None, codebase_id=codebase_id)
+                    except Exception as _fb_err:
+                        logger.warning("[diag] 清除确认门驳回反馈失败（不影响产出）: %r", _fb_err)
+                # 本次运行改了码 → 证据索引缓存（进程级「仓库里有哪些文件」）必须失效。
+                # 不失效的话，之后重跑 research 或做台账准入核验时，构建新建的真实文件
+                # 会被判成「臆造路径」（缓存来自构建前的 walk），且要等到重启后端才恢复。
+                # 单独兜底：清缓存失败绝不能影响「草稿已保存」这一既成事实。
+                if isinstance(changed_files, dict) and (
+                        changed_files.get("added") or changed_files.get("modified")
+                        or changed_files.get("deleted")):
+                    try:
+                        from .ledger.evidence import invalidate_bindings
+                        try:
+                            binds = await self.forge_db.list_codebase_bindings(requirement_id)
+                        except Exception:  # 读不到绑定就全清（宁可多 walk 一次）
+                            binds = None
+                        invalidate_bindings(binds)
+                    except Exception as _idx_err:
+                        logger.warning("[diag] 证据索引失效失败（不影响产出）: %r", _idx_err)
                 # 记录本次运行的 token 消耗（累加到该阶段的累计值，供看板展示）
                 # 单独兜底：统计写库失败绝不能污染「草稿已保存」这一既成事实——
                 # 此前它与 save_draft 同在 finally 且无保护，一旦抛错会冒泡出 finally，

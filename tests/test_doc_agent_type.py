@@ -117,7 +117,8 @@ def test_run_doc_with_empty_roles_uses_fallback(monkeypatch):
             return None
 
         async def _codebase_str(self, requirement_id, requirement_text=None,
-                                filter_ids=None, repo_budget_chars=None):
+                                filter_ids=None, repo_budget_chars=None,
+                                line_index=True):
             return ""
 
         async def _confirmed_inputs(self, requirement_id, stage, codebase_id=None):
@@ -142,6 +143,10 @@ def test_run_doc_with_empty_roles_uses_fallback(monkeypatch):
             return []
 
         async def render_interaction_ledger(self, requirement_id, codebase_id=None, stage_id=""):
+            return ""
+
+        async def render_code_facts(self, requirement_id, codebase_id=None, stage_id="",
+                                    stage=None, repo_budget=None):
             return ""
 
         async def _multi_codebase_guidance(self, requirement_id, filter_ids=None):

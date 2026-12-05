@@ -59,22 +59,57 @@ def test_fabricated_path_detected(tmp_path):
     assert got and "OrderPayCallbackServiceImpl.java" in got[0]
 
 
-def test_peer_unresearched_is_exempt(tmp_path):
-    """对端待调研豁免：即使路径找不到也不判臆造。"""
+def test_peer_unresearched_is_no_longer_exempt(tmp_path):
+    """2026-11-24 反转：标了「未调研」不再是编造假路径的免检令牌。
+
+    截图臆造条目的形态：一边标「⚠️ 未验证（本次未调研）」，一边填
+    `AfterSaleOrderNoticeListener.java` 这种不存在的精确路径。这类必须照判臆造。
+    """
     reset_index_cache()
     got = fabricated_evidence(
         ["jy-oms-service/src/main/java/com/jy/oms/biz/OrderPayCallbackServiceImpl.java"],
         _bindings(tmp_path), peer_unresearched=True)
-    assert got == []
+    assert got and "OrderPayCallbackServiceImpl.java" in got[0]
 
 
-def test_one_real_path_among_fakes_is_not_fabricated(tmp_path):
-    """本侧真实 + 对端假路径是合规写法，found>0 不判臆造。"""
+def test_one_real_path_among_fakes_is_fabricated(tmp_path):
+    """2026-11-24 二次收紧：引用的代码要先验证存在性——found>0 不再整体豁免。
+
+    本侧真路径 + 对端假路径混在一条里，假路径照样判臆造。合法写法是根本不写核不到的
+    引用（对端标「待对端调研确认」文字），而不是靠同行的真路径替假路径背书。
+    """
     reset_index_cache()
     got = fabricated_evidence([
         "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java",
         "jy-oms-service/src/main/java/com/jy/oms/biz/OrderPayCallbackServiceImpl.java",
     ], _bindings(tmp_path))
+    assert got and "OrderPayCallbackServiceImpl.java" in " ".join(got)
+    # 真路径不应被误报
+    assert not any("YeshangCardPayService" in g for g in got)
+
+
+def test_symbol_only_fabricated_is_caught(tmp_path):
+    """截图臆造：光写类名（无路径扩展名）也要核存在性，不能放过。"""
+    reset_index_cache()
+    got = fabricated_evidence(["AfterSaleNotifyReqDto、AfterSaleOrderNoticeListener"],
+                              _bindings(tmp_path))
+    assert "AfterSaleNotifyReqDto" in got
+    assert "AfterSaleOrderNoticeListener" in got
+
+
+def test_real_symbol_not_fabricated(tmp_path):
+    """真实类名（库里有同名文件）核得到，不误杀。"""
+    reset_index_cache()
+    got = fabricated_evidence(["PayResultNotifyDto"], _bindings(tmp_path))
+    assert got == []
+
+
+def test_verified_path_covers_its_own_symbol(tmp_path):
+    """真路径 + 同名符号不重复计缺失：`YeshangCardPayService.java` 里的同名类已核实。"""
+    reset_index_cache()
+    got = fabricated_evidence(
+        ["t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java:doPre()"],
+        _bindings(tmp_path))
     assert got == []
 
 
@@ -141,8 +176,80 @@ def test_iface_verified_entry_not_downgraded(tmp_path):
     assert out["admission"] == ADMISSION_BILATERAL
 
 
-def test_peer_unresearched_entry_not_downgraded(tmp_path):
+def test_peer_unresearched_entry_with_fake_path_downgraded(tmp_path):
+    """2026-11-24 反转：带未调研标注但证据全假，照样降候选（不再是免检令牌）。"""
     reset_index_cache()
     entry = _formal_entry(peer_unresearched=True)
     out = LedgerSyncMixin._downgrade_fabricated(entry, _bindings(tmp_path))
-    assert out["admission"] == ADMISSION_BILATERAL
+    assert out["admission"] == ADMISSION_ABSENT
+    assert "疑似臆造" in out["admission_reason"]
+
+
+def test_screenshot_fabricated_entry_downgraded(tmp_path):
+    """回归截图事故：对端未调研 + 借真实仓库名的精确假类路径 + 字段齐全 → 降候选。
+
+    条目形态逐字复刻用户指出的臆造：
+      `OMS_AFTERSALE_APPROVE_TOPIC` / `AfterSaleOrderNoticeListener.java` /
+      `AfterSaleNotifyReqDto.java` / 「⚠️ 未验证（本次未调研该系统的代码）」。
+    """
+    reset_index_cache()
+    fake_detail = (
+        "字段：orderNo/afterSaleId/approveStatus（AfterSaleNotifyReqDto）；"
+        "方向：售后服务 → 订单系统；时机：售后审批通过后；幂等：按 afterSaleId 去重；"
+        "补偿：消费失败进重试队列；"
+        "证据：jy-oms-open-platform/jy-oms-cloudt-adapter/src/main/java/com/jy/oms/"
+        "openplatform/cloudt/listener/AfterSaleOrderNoticeListener.java、"
+        "jy-oms-base-client/src/main/java/com/jy/oms/client/aftersale/dto/"
+        "AfterSaleNotifyReqDto.java；⚠️ 未验证（本次未调研该系统的代码）"
+    )
+    entry = _formal_entry(
+        iface="topic: OMS_AFTERSALE_APPROVE_TOPIC（AfterSaleOrderNoticeListener）",
+        detail=fake_detail,
+        evidence=[
+            "jy-oms-open-platform/jy-oms-cloudt-adapter/src/main/java/com/jy/oms/"
+            "openplatform/cloudt/listener/AfterSaleOrderNoticeListener.java",
+            "jy-oms-base-client/src/main/java/com/jy/oms/client/aftersale/dto/"
+            "AfterSaleNotifyReqDto.java",
+        ],
+        peer_unresearched=True,
+    )
+    out = LedgerSyncMixin._downgrade_fabricated(entry, _bindings(tmp_path))
+    assert out["admission"] == ADMISSION_ABSENT
+    assert "疑似臆造" in out["admission_reason"]
+
+
+def test_bare_class_name_entry_downgraded(tmp_path):
+    """截图臆造的另一种形态：证据栏只有光类名（无路径），也必须降候选。
+
+    过去纯类名不产生缺失项 → 走「缺少证据」而非「臆造」；现在按文件 stem 核存在性，
+    光写 `AfterSaleNotifyReqDto` 而库里无同名文件即臆造。
+    """
+    reset_index_cache()
+    entry = _formal_entry(
+        detail="字段：orderNo/approveStatus（AfterSaleNotifyReqDto）；方向：售后服务 → 订单系统；"
+               "证据：AfterSaleNotifyReqDto；待对端调研确认",
+        evidence=["AfterSaleNotifyReqDto"],
+        peer_unresearched=True,
+    )
+    out = LedgerSyncMixin._downgrade_fabricated(entry, _bindings(tmp_path))
+    assert out["admission"] == ADMISSION_ABSENT
+    assert "疑似臆造" in out["admission_reason"]
+
+
+def test_mixed_real_and_fake_path_entry_downgraded(tmp_path):
+    """本侧真路径 + 对端假路径混在一条：假路径不再被真路径豁免，整条降候选。"""
+    reset_index_cache()
+    entry = _formal_entry(
+        detail="方向：支付系统 → 订单系统；证据："
+               "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java、"
+               "jy-ass/src/main/java/com/jy/ass/PickupRequestDto.java",
+        evidence=[
+            "t_pay_service/src/main/java/com/jy/pay/YeshangCardPayService.java",
+            "jy-ass/src/main/java/com/jy/ass/PickupRequestDto.java",
+        ],
+    )
+    out = LedgerSyncMixin._downgrade_fabricated(entry, _bindings(tmp_path))
+    assert out["admission"] == ADMISSION_ABSENT
+    assert "疑似臆造" in out["admission_reason"]
+
+

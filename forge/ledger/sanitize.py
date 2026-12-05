@@ -18,6 +18,8 @@
 import re
 from typing import Any, Dict, List, Tuple
 
+from .contract import DIM_ALIASES
+
 # 调研范围标注。刻意只认「明确指向本次调研范围」的措辞：
 # 「未注入对应 Handler」这类是在描述接口事实（该 Handler 不参与该链路），不是范围标注，
 # 清洗掉会丢信息，故不在列。
@@ -33,8 +35,10 @@ _SCOPE_MARKER_RES = [
 ]
 
 # 契约维度前缀（「维度：值」形式），用于把「哪个维度不确定」记成结构化字段。
-_DIM_RE = re.compile(r"^\s*(字段|方向|时机|幂等|补偿|证据|接口|事件|主题|topic)\s*[:：]",
-                     re.I)
+# 维度别名与归一名取自 `contract.DIM_ALIASES`——结构化与清洗必须认同一组词，
+# 否则「入参待对端确认」清洗时不记维度、结构化时又认得，两处说法不一致。
+_DIM_ALT = "|".join(sorted((re.escape(k) for k in DIM_ALIASES), key=len, reverse=True))
+_DIM_RE = re.compile(rf"^\s*({_DIM_ALT})\s*[:：]", re.I)
 
 # 剥掉标注后只剩「某某侧」的残句：本身就是范围标注的语法骨架，无信息量。
 _RESIDUE_RE = re.compile(r"^[\s（）()]*[\w\u4e00-\u9fa5]{0,12}?(?:系统)?侧[\s（）()。，,]*$")
@@ -104,7 +108,9 @@ def sanitize_contract_detail(detail: str) -> Tuple[str, List[str]]:
         if clean != _TRAILING_JUNK_RE.sub("", raw):
             m = _DIM_RE.match(clean)
             if m:
-                dim = m.group(1).lower()
+                # 别名归一（`入参 / 请求参数` → `字段`）：`unverified` 是给门禁读的结构化字段，
+                # 同一维度两种写法会让「幂等待确认」与「幂等性待确认」各自成一项
+                dim = DIM_ALIASES.get(m.group(1)) or m.group(1).lower()
                 if dim not in unverified:
                     unverified.append(dim)
         kept.append(clean)

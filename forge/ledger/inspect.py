@@ -21,6 +21,7 @@ from typing import (
     Tuple,
 )
 from .common import STATUS_CONFIRMED, STATUS_CONFLICT, binding_display_name
+from .contract import entry_contract
 from .flow import ifaces_compatible
 from .entries import (
     contract_confidence,
@@ -114,6 +115,10 @@ def decorate_entry(entry: Dict[str, Any], bound_ids: Optional[Set[str]] = None,
     out["provisional"] = bool(provisional)
     out["confidence"] = contract_confidence(out, provisional=provisional)
     out["missing"] = contract_missing(out)
+    # 契约要点结构化（只读派生）：把自由文本里的「字段 / 时机 / 幂等 / 补偿」拆出来，
+    # 并标出**两侧说法不一致的维度**——整体相似度只回答「像不像同一件事」，
+    # 不回答「异步还是同步」，后者才是施工会踩的坑。不落库：正文被人工编辑后自动跟随。
+    out["contract"] = entry_contract(out)
     out["both_sides_code"] = out["confidence"] == "both_sides_code"
     # 旧口径自动确认（无人工背书、也非双侧代码）：保留标记供「校准」接口与审计查看，
     # 主表不再渲染成徽标——三态结论已经把「可信到什么程度」讲清楚了。
@@ -196,7 +201,6 @@ def system_pair_coverage(entries: List[Dict[str, Any]],
     它可能是真的没有交互，也可能是本轮漏调研，需要人看一眼，因此**不参与门禁**。
     """
     ids = [(b.get("id") or "", binding_display_name(b)) for b in (bindings or []) if b.get("id")]
-    names = dict(ids)
     rows: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for c, n in ids:
         for ce, ne in ids:

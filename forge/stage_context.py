@@ -17,7 +17,7 @@ Mixin 拆分之后，运行态一度散落在各 Mixin 里，靠 `getattr(self, 
 |---|---|---|---|
 | `RunState` | 一次 `run_stage` 调用 | 随 run 产生 / 销毁 | `contextvars`，并发 run 互不可见 |
 | `ConfigCache` | 编排器实例 | 进程级，跨 run 复用 | 实例级（多实例各自持有） |
-| `ledger_locks` | 编排器实例 | 进程级 | 按 requirement_id 分键 |
+| `ledger_locks` / `facts_locks` | 编排器实例 | 进程级 | 按 requirement_id 分键 |
 
 ## 纪律
 
@@ -57,6 +57,10 @@ class RunState:
     build_check: Dict[str, Any] = field(default_factory=dict)
     # 自动化测试验证的客观结果：仅 test 阶段填充，与 build_check 同构
     test_check: Dict[str, Any] = field(default_factory=dict)
+    # 本次运行**确实注入过** `{code_facts}` 的记号：{codebase_key: 水位线}。
+    # 由运行器在渲染清单非空时写入，`run_stage` 落草稿时透传成阶段状态的 `facts_stamp`。
+    # 确认门的代码引用判定只对有水位线的产出生效——没有清单的产出不是「造假」，是「没料」。
+    facts_stamp: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # shell 运行器最近一次产出的正文（测试据其断言「正文提取」正确；
     # 注意它**不是**构建变更检测的输入——变更检测读的是 git 状态）
     last_build_result: Optional[str] = None
@@ -64,7 +68,7 @@ class RunState:
     def clear_slot(self, codebase_id: Optional[str] = None) -> None:
         """清掉某个 codebase 槽位（同一 run 内重跑同一系统时用）。"""
         key = codebase_id or ""
-        for d in (self.build_changes, self.build_check, self.test_check):
+        for d in (self.build_changes, self.build_check, self.test_check, self.facts_stamp):
             d.pop(key, None)
 
 
@@ -100,6 +104,9 @@ class StageContext:
         self.cache = ConfigCache()
         # 需求级台账写锁：{requirement_id: asyncio.Lock}
         self.ledger_locks: Dict[str, asyncio.Lock] = {}
+        # 需求级代码事实清单写锁：与台账锁分开（清单刷新只碰自己的槽，不该排在
+        # 台账入账的「重渲染 + stale 传导」后面）。见 forge/facts/mixin.py。
+        self.facts_locks: Dict[str, asyncio.Lock] = {}
         # 兜底 RunState：未绑定 run 时（脚本 / 单测直接调内部方法）的写入落点。
         # 生产路径上 run_stage 一定会 enter()，不会用到它。
         self._loose = RunState()
@@ -133,6 +140,7 @@ class StageContext:
         """回到干净起点（新建实例 / 测试用）。"""
         self.cache = ConfigCache()
         self.ledger_locks.clear()
+        self.facts_locks.clear()
         self._loose = RunState()
 
     def snapshot(self) -> Dict[str, Any]:
@@ -145,6 +153,7 @@ class StageContext:
                 "build_changes": sorted(rs.build_changes),
                 "build_check": sorted(rs.build_check),
                 "test_check": sorted(rs.test_check),
+                "facts_stamp": sorted(rs.facts_stamp),
                 "has_last_result": rs.last_build_result is not None,
             },
             "cache": {
@@ -153,6 +162,7 @@ class StageContext:
                 "prompt_health": len(self.cache.prompt_health),
             },
             "ledger_locks": sorted(self.ledger_locks),
+            "facts_locks": sorted(self.facts_locks),
         }
 
 

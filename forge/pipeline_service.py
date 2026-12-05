@@ -34,7 +34,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .cli_executors import DEFAULT_SHELL_CLI, SHELL_CLI_IDS as SHELL_CLIS
 from .doc_roles import normalize_doc_roles
-from .stage_config import LEDGER_MODES, LEDGER_MODE_OFF
+from .stage_config import FACTS_MODES, LEDGER_MODES, LEDGER_MODE_OFF
 from .stage_context import ConfigCache
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ CUSTOM_STAGE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 # execution_mode（self/shell）维度，不是独立 kind。
 VALID_STAGE_KINDS = ("doc", "multi_doc", "claude_code")
 # 内置阶段 id 与虚拟阶段 id 不允许被自定义阶段占用
-RESERVED_STAGE_IDS = ("interaction_ledger",)
+RESERVED_STAGE_IDS = ("interaction_ledger", "code_facts")
 # 阶段人格覆盖文本上限（字符）：persona 直接进 system 消息，与其它提示词共享上下文预算；
 # 设上限防止误贴整本书把窗口撑爆（真正的大素材应放阶段 prompt 由预算预检处理）。
 PERSONA_OVERRIDE_MAX_CHARS = 20000
@@ -327,6 +327,13 @@ class PipelineService:
             if raw_mode in LEDGER_MODES:
                 nd["ledger_mode"] = raw_mode
             nd["ledger_mode"] = self._config.ledger_mode(sid, nd)
+            # 代码事实清单参与模式：与上面同一口径。此前只读阶段定义里的 `facts_mode`，
+            # 需求级覆盖被丢掉 → 「流程编排里把某阶段设成不参与清单」只关了 UI 上的开关，
+            # 提示词照注入、门禁照拦、失效照标脏。
+            raw_fm = str((overrides.get(sid) or {}).get("facts_mode") or "").strip().lower()
+            if raw_fm in FACTS_MODES:
+                nd["facts_mode"] = raw_fm
+            nd["facts_mode"] = self._config.facts_mode(sid, nd)
             # layer / parallel / parallel_group 仅供前端画 DAG 与折叠同层泳道，
             # 运行链路只读 input_doc_types，不依赖这三个展示字段。
             nd["layer"] = layer
@@ -586,6 +593,16 @@ class PipelineService:
             d["ledger_mode"] = raw_lm
         else:
             d.pop("ledger_mode", None)
+        # 代码事实清单参与模式（off / consume / strict）：与 ledger_mode 同律。
+        # 少了这段校验，自定义阶段的 facts_mode 会被原样写进定义：存成 "always" 时
+        # 解析器只当没写过，用户看到的就是「配了不注入，结果照注入」。
+        raw_fm = str(d.get("facts_mode") or "").strip().lower()
+        if raw_fm:
+            if raw_fm not in FACTS_MODES:
+                return False, "facts_mode 只能是 off / consume / strict（不写=按全局默认）", d
+            d["facts_mode"] = raw_fm
+        else:
+            d.pop("facts_mode", None)
         # 共享范围三态：requirement（默认，仅本需求）/ private（创建人自己的所有需求）/
         # public（所有人）。`shared` 是派生兼容字段，恒等于 scope == "public"——
         # 旧记录只有 bool，按 true→public / false→requirement 归一化，不凭空扩大可见范围。

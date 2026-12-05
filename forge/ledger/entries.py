@@ -42,6 +42,7 @@ from .common import (
 from .endpoints import (
     _CALLEE_ROLES,
     _CALLER_ROLES,
+    NEW_IFACE_HINT_RE,
     admit_iface,
     iface_verdict,
 )
@@ -68,6 +69,20 @@ from .flow import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ParsedEntries(list):
+    """解析结果列表，附带前置关卡的剔除痕迹（普通 list 无法挂属性）。
+
+    遍历 / 长度 / 索引与原生 list 完全一致；`skipped_fabricated` / `fabricated_ifaces`
+    供 research 门禁在「全部条目被剔除」时给出准确提示，避免误报成「对端系统列没匹配」。
+    """
+    def __init__(self, *args, skipped_fabricated: int = 0,
+                 fabricated_ifaces: Optional[List[str]] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.skipped_fabricated = skipped_fabricated
+        self.fabricated_ifaces = fabricated_ifaces or []
+
 
 def parse_code_evidence(detail: str, limit: int = 6) -> List[str]:
     """抽出契约要点里的代码依据（文件路径 / 接口或 DTO 类名），去重保序。"""
@@ -345,6 +360,27 @@ def iface_check_required_of(entry: Dict[str, Any],
     return iface_check_required((entry or {}).get("callee_id") or "", bound_ids)
 
 
+# 「接口/类/方法臆造」判据的唯一来源（2026-11-23 前置关卡）。
+# 解析阶段先过这道关卡：确证杜撰的条目整条不纳入评估/台账，从源头杜绝假引用污染产出。
+# 与 research.py 的 `fake_iface` 门禁、contract_missing 的「疑似杜撰」项必须同一口径——
+# 因此三处都调本函数或复用 iface_verified，别各自手写 `is False`。
+# 三态严格区分（唯一判据 verify_code_ref / endpoints.verify_iface）：
+#   - False：可查库都查了、类/方法确证不存在 → 杜撰，剔除；
+#   - True：核到 → 保留；
+#   - None：库未 clone / 识别不出 / 实现方在库外 → 放行（宁可不判不可误杀）。
+# 另两类豁免：声明为新增接口（代码里本就没有）、本就不要求存在性校验的外部对端。
+def is_fabricated_ref(entry: Dict[str, Any],
+                      bound_ids: Optional[Set[str]] = None) -> bool:
+    """条目引用的类/方法是否被确证杜撰——`True` 才该从评估集合剔除。"""
+    if (entry or {}).get("iface_verified") is not False:
+        return False
+    if not iface_check_required_of(entry, bound_ids):
+        return False
+    if NEW_IFACE_HINT_RE.search(entry.get("detail") or ""):
+        return False
+    return True
+
+
 def contract_missing(entry: Dict[str, Any]) -> List[str]:
     """还差什么才能闭环（人话，供门禁提示与 UI 徽标）。"""
     out: List[str] = []
@@ -463,8 +499,10 @@ def parse_interaction_entries(text: str,
     # 让逐跳表格行归到同一条流（ID 体现链位）。显式声明优先，自动流补位。
     flow_registry: Dict[Any, FlowDef] = {}
     flows = flows + _prose_auto_flows(text, bindings, source, flow_registry)
-    out: List[Dict[str, Any]] = []
+    out = ParsedEntries()
     skipped_peer = 0
+    skipped_fabricated = 0
+    fabricated_ifaces: List[str] = []
 
     def _push(iface: str, detail: str, peer_binding: Optional[Dict[str, Any]],
               weight_text: str, peer_cell: str = "") -> None:
@@ -511,7 +549,7 @@ def parse_interaction_entries(text: str,
             # 单侧 / 有库不可查 / 双侧都查不到 → 候选池，见 common.ADMISSION_* 的说明。
             admit = admit_iface(iface, detail_text, bindings, peer_id=other_id)
             bila = admit.get("bilateral") or {}
-            return {
+            entry = {
                 "id": "",
                 "pair": sorted([s for s in (source_id, other_id) if s]),
                 "iface": iface,
@@ -565,6 +603,19 @@ def parse_interaction_entries(text: str,
                 "status": STATUS_DRAFT,
                 "version": 1,
             }
+            # 前置关卡（2026-11-23）：接口引用的类/方法在可查代码库里确证不存在（杜撰）的，
+            # 整条不纳入评估 / 台账——从源头杜绝假引用污染产出，而不是事后打回拖累整份研究。
+            # 判据与 research 门禁 fake_iface 同源（is_fabricated_ref），三态只拦 False；
+            # 库未 clone / 外部对端 / 新增接口声明一律放行（宁可不判不可误杀）。
+            if is_fabricated_ref(entry, {(b.get("id") or "") for b in bindings}):
+                nonlocal skipped_fabricated
+                skipped_fabricated += 1
+                fabricated_ifaces.append(iface)
+                logger.warning(
+                    f"[ledger] 丢弃臆造接口条目 {iface!r}（类/方法在绑定代码库核不到），"
+                    f"codebase={source_id or '-'}")
+                return None
+            return entry
 
         # ★ 多元链路自动拆分：方向段写「A → B → C」时不压成一条二元契约，
         #   而是逐跳拆成 A→B、B→C 两条，共享同一条链路流（ID 前缀体现链位与依赖）。
@@ -699,6 +750,12 @@ def parse_interaction_entries(text: str,
     if skipped_peer:
         logger.warning(f"[ledger] {skipped_peer} 行「对端系统」无法与绑定的代码库名匹配，已跳过"
                        f"（codebase={source_id or '-'}）")
+    if skipped_fabricated:
+        logger.warning(f"[ledger] {skipped_fabricated} 条交互引用的类/方法在绑定代码库核不到"
+                       f"（疑似杜撰），已在 parse 前置关卡整条剔除、不纳入评估与台账"
+                       f"（codebase={source_id or '-'}）")
+    out.skipped_fabricated = skipped_fabricated
+    out.fabricated_ifaces = fabricated_ifaces
     return out
 
 def parse_interaction_table(text: str,

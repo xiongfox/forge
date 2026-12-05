@@ -107,7 +107,7 @@ class MemoryStore:
     async def save_draft(self, requirement_id, stage_id: str, content: str,
                          codebase_id: str = None, section_fill_applied=None,
                          fix_mode=None, iteration=None, minor_version=None,
-                         reflection=None, **_ignored):
+                         reflection=None, facts_stamp=None, **_ignored):
         state = await self.get_state(requirement_id, stage_id, codebase_id) or {}
         state.update({"status": "draft", "draft_content": content})
         # 与真实 StageStateStore.save_draft 对齐：持久化缺章自愈 / 反思闭环相关标记
@@ -121,6 +121,10 @@ class MemoryStore:
             state["minor_version"] = minor_version
         if reflection is not None:
             state["reflection"] = reflection
+        # 引用门禁的「存量豁免」依据就靠这个字段：替身若把它吞掉，跑完整链路再确认的
+        # 用例会以为「没注入过」而静默放行，门禁等于没被测到。
+        if facts_stamp is not None:
+            state["facts_stamp"] = facts_stamp
         await self._persist(requirement_id, stage_id, state, codebase_id)
 
     async def update_reflection(self, requirement_id, stage_id: str,
@@ -332,10 +336,10 @@ RESEARCH_ORDER = """# 需求调研报告
 
 | 接口 / 事件 | 对端系统 | 契约要点 |
 | --- | --- | --- |
-| POST /api/pay/deduct | 支付系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：order-core/src/main/java/com/x/order/client/PayClient.java、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java |
-| topic: order.paid | 支付系统 | 字段：orderNo/tradeNo（OrderPaidMessage）；方向：支付系统 → 订单系统；时机：支付成功后；幂等：按 tradeNo 去重；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java、order-core/src/main/java/com/x/order/mq/OrderPaidListener.java |
-| POST /api/pay/cancel | 支付系统 | 字段：orderNo（PayCancelReq）；方向：订单系统 → 支付系统；时机：取消订单时；幂等：按 orderNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java、pay-core/src/main/java/com/x/pay/controller/PayCancelController.java |
-| POST /api/pay/refund | 支付系统 | 字段：tradeNo/amount（PayRefundReq）；方向：订单系统 → 支付系统；时机：售后退款；幂等：按 tradeNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java |
+| POST /api/pay/deduct | 支付系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：order-core/src/main/java/com/x/order/client/PayClient.java:1、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java:1 |
+| topic: order.paid | 支付系统 | 字段：orderNo/tradeNo（OrderPaidMessage）；方向：支付系统 → 订单系统；时机：支付成功后；幂等：按 tradeNo 去重；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java:1、order-core/src/main/java/com/x/order/mq/OrderPaidListener.java:1 |
+| POST /api/pay/cancel | 支付系统 | 字段：orderNo（PayCancelReq）；方向：订单系统 → 支付系统；时机：取消订单时；幂等：按 orderNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java:1、pay-core/src/main/java/com/x/pay/controller/PayCancelController.java:1 |
+| POST /api/pay/refund | 支付系统 | 字段：tradeNo/amount（PayRefundReq）；方向：订单系统 → 支付系统；时机：售后退款；幂等：按 tradeNo 幂等；证据：order-core/src/main/java/com/x/order/client/PayClient.java:1 |
 
 ## 三、业务影响范围
 
@@ -352,8 +356,8 @@ RESEARCH_PAY = """# 需求调研报告
 
 | 接口 / 事件 | 对端系统 | 契约要点 |
 | --- | --- | --- |
-| POST /api/pay/deduct | 订单系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：pay-core/src/main/java/com/x/pay/controller/PayDeductController.java、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java |
-| topic: order.paid | 订单系统 | 契约不同：支付侧只投递 orderNo、未携带 tradeNo，且仅「最多一次」投递（无重试）；方向：支付系统 → 订单系统；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java |
+| POST /api/pay/deduct | 订单系统 | 字段：orderNo/amount（PayDeductReq）；方向：订单系统 → 支付系统；时机：下单后扣款；幂等：orderNo 唯一键；补偿：超时 3s 重试 + 冲正；证据：pay-core/src/main/java/com/x/pay/controller/PayDeductController.java:1、pay-api/src/main/java/com/x/pay/dto/PayDeductReq.java:1 |
+| topic: order.paid | 订单系统 | 契约不同：支付侧只投递 orderNo、未携带 tradeNo，且仅「最多一次」投递（无重试）；方向：支付系统 → 订单系统；证据：pay-core/src/main/java/com/x/pay/mq/OrderPaidProducer.java:1 |
 
 ## 三、业务影响范围
 
@@ -420,6 +424,15 @@ def _materialize_repos() -> dict:
         if repo is None:
             continue
         target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("// fixture\n", encoding="utf-8")
+    # 2026-11-24「引用的代码都要验证存在性」：纯类名符号也按文件 stem 核对。合法样本
+    # RESEARCH_ORDER 的字段括号里有三个 DTO 类名只以类型说明形态出现、没有带 .java 的
+    # 证据路径，上面扫描建不出文件 → 会被新判据当臆造。这里显式补建它们是「真实存在的
+    # 测试 DTO」（与臆造回归用例里故意编造的 AfterSaleNotifyReqDto 性质不同，后者绝不
+    # 能建文件，否则回归测试失效）。不要改成从括号文本批量扫描——那会把假类名一起建了。
+    for name in ("OrderPaidMessage", "PayCancelReq", "PayRefundReq"):
+        target = repos["pay"] / f"pay-api/src/main/java/com/x/pay/dto/{name}.java"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("// fixture\n", encoding="utf-8")
     return {k: str(v) for k, v in repos.items()}

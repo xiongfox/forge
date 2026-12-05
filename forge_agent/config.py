@@ -8,6 +8,7 @@ repos:                       # 服务端「逻辑库 id」→ 本机工作区路
   requirements:abc123: /Users/me/work/oms
   abc123: /Users/me/work/oms   # 裸 id 也认（服务端返回的绑定 id 可能带表前缀）
 poll_wait: 20                 # 单次拉任务的最长等待秒数（长轮询）
+max_parallel: 2               # 本节点同时执行的任务数（阶段级并行的上限）
 """
 
 import os
@@ -31,6 +32,11 @@ class NodeConfig:
     token: str
     repos: Dict[str, str] = field(default_factory=dict)
     poll_wait: int = 20
+    # 同时执行的任务数。为什么要有并发：阶段级并行在控制面放开锁之后，瓶颈就落到
+    # 节点——单循环「认领一个、await 跑完、再认领下一个」会让并行的两个阶段排队，
+    # 用户看到的就是「并行没生效」。默认 2：既能吃到并行收益，又不会把本机 CPU /
+    # 模型并发一下拉满（要更多就改这个值）。
+    max_parallel: int = 2
     # 编排器配置路径：默认用 forge 仓库自带的 config/（节点上跑的就是这份代码）
     sdlc_config: Optional[str] = None
     agents_config: Optional[str] = None
@@ -68,6 +74,7 @@ class NodeConfig:
             token=str(token),
             repos=repos,
             poll_wait=int(data.get("poll_wait") or 20),
+            max_parallel=int(data.get("max_parallel") or 2),
             sdlc_config=data.get("sdlc_config"),
             agents_config=data.get("agents_config"),
         )

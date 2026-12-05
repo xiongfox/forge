@@ -23,6 +23,7 @@ import {
   FLOW_STATUS_LABEL,
   buildPipelineFlowchart,
   groupPipelineStages,
+  isParallelLane,
   stageLabel,
   type FlowStatus,
 } from "../../lib/stageView";
@@ -118,7 +119,7 @@ const LEDGER_MODE_TEXT: Record<LedgerMode, { label: string; desc: string; cls: s
 
 export function PipelineCustomizeDialog({
   open, onClose, requirementId, requirementName, providers, onChanged, push, currentUser,
-  codebaseId, canRun,
+  codebaseId, canRun, onGroupLaunched,
 }: {
   open: boolean;
   onClose: () => void;
@@ -135,6 +136,8 @@ export function PipelineCustomizeDialog({
   codebaseId?: string | null;
   /** 是否允许就地运行（仅当定制的是当前看板需求时）：跨需求看不到运行输出，故只在当前需求开放 */
   canRun?: boolean;
+  /** 并行组起跑成功后的回调：主工作台据此为每个阶段挂独立 SSE，切阶段可看各自实时正文 */
+  onGroupLaunched?: (stageIds: string[]) => void;
 }) {
   const [cfg, setCfg] = useState<PipelineConfig | null>(null);
   // 控制面实例不能起本机执行器进程：组运行入口停用。
@@ -216,18 +219,16 @@ export function PipelineCustomizeDialog({
   const active = (cfg?.stages || []).filter((s) => s.enabled);
   const inactive = (cfg?.stages || []).filter((s) => !s.enabled);
   // 共享上游的同层阶段折叠成泳道：成员同号（3a / 3b）并可就地整段起跑。
-  // 注意「同层」不等于「一条泳道」——初始没有任何依赖时所有阶段都落在第 0 层，
-  // 那时逐行平铺才直观，所以层号为 0 的段不算泳道。
+  // 「算不算泳道」的唯一判据是 `isParallelLane`（第 0 层要看 needs 是否显式声明，
+  // 不能只认 layer>0——`needs` 没有默认依赖，默认管道里全阶段都在第 0 层）。
   const groupViews = groupPipelineStages(active);
-  const laneCount = groupViews.filter(
-    (g) => g.parallel && g.members.length > 1 && g.layer > 0).length;
+  const laneCount = groupViews.filter(isParallelLane).length;
   // 并行泳道单独成块；其余（独立 / 串行）阶段统一收进一个 3 列网格，自动三个一排。
   // 注意：groupPipelineStages 会把每个独立阶段拆成「1 个成员的 group」，
   // 若每个 group 各开一个 grid 就排不出跨阶段的三列，因此这里先 flatten 再统一渲染。
-  const laneGroups = groupViews.filter(
-    (g) => g.parallel && g.members.length > 1 && g.layer > 0);
+  const laneGroups = groupViews.filter(isParallelLane);
   const singleStages = groupViews
-    .filter((g) => !(g.parallel && g.members.length > 1 && g.layer > 0))
+    .filter((g) => !isParallelLane(g))
     .flatMap((g) => g.members);
   // 流程图源码（纯函数）：交给 mermaid 渲染，观感与文档里的流程图完全一致。
   // 主题跟随界面：mermaid 默认主题是浅色画布，暗色模式下必须切 dark 才能看清文字。
@@ -458,6 +459,12 @@ export function PipelineCustomizeDialog({
       const status: Record<string, string> = {};
       for (const r of res.stages) status[r.stage] = r.status;
       setGroupRun(status);
+      // 起跑成功的阶段逐个回主工作台订阅：每条流按阶段分桶，工作台切到哪一阶段
+      // 就看哪一阶段的实时正文，不再只有组首stage有输出。
+      const launched = res.stages
+        .filter((r) => r.status === "started" || r.status === "already_running")
+        .map((r) => r.stage);
+      if (launched.length) onGroupLaunched?.(launched);
       const blockedRows = res.stages.filter((r) => r.status === "blocked");
       push(
         `并行运行 ${res.total} 个阶段：启动 ${res.started}`

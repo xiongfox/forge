@@ -188,9 +188,24 @@ def test_scope_block_states_three_prohibitions():
     assert "不得表述为" in out
     assert "不得据此把整体可行性结论降级" in out
     assert "待对端调研确认" in out
+    assert "疑似 / 可能 / 推测" in out  # hedge 前缀不是编造引用豁免牌
+
+
+def test_scope_block_forbids_scope_note_as_pending_item():
+    """范围声明本身不能变成待确认项。
+
+    否则按系统推进时每份产出都会挂一条「本次调研未包含某系统代码」，需求级聚合后长期
+    存在——用户看到的是「明明绑定了该系统的代码，系统却说没调研」（2026-12-03 实测）。
+    允许写的是「需<对端系统>提供<具体资料>」，主语落在资料上。
+    """
+    out = ContentService.scope_boundary_block([_bind("a", "订单系统")], [_bind("b", "售后服务")])
+    assert "不要把「本次未调研 / 未注入某系统代码」本身写成一条待确认事项" in out
+    assert "需<对端系统>提供<接口文档 / 字段字典 / 超时阈值>" in out
 
 
 # ----------------------- 两条长指引（纯函数，可直接断文案） -----------------------
+
+
 
 def test_scoped_guidance_requires_parseable_table_header():
     """表头三列是台账解析的硬前提：写成别的表头系统入账为 0。"""

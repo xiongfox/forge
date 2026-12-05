@@ -23,13 +23,15 @@ import type { StageInfo } from "../lib/api";
 export function StageCanvas({
   stages,
   runningStageId = null,
+  runningStageIds,
 }: {
   stages: StageInfo[];
   runningStageId?: string | null;
+  runningStageIds?: readonly string[];
 }) {
   const model = useMemo(
-    () => buildCanvasModel(stages, { runningStageId }),
-    [stages, runningStageId],
+    () => buildCanvasModel(stages, { runningStageId, runningStageIds }),
+    [stages, runningStageId, runningStageIds],
   );
 
   // 画布用 TB（自上而下）：这一栏是竖直窄栏，纵向排布比横向更省宽度。

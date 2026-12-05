@@ -48,6 +48,24 @@ describe("parallelSystemChips：并行进度的展示门槛", () => {
     });
   });
 
+  test("Agent 任务态要归一：pending/claimed 算活动，failed/interrupted 是失败", () => {
+    // 并行组改走任务通道后，后端回的是任务态；不映射就会把「跑着」显示成「未运行」。
+    const out = parallelSystemChips([cb("a"), cb("b"), cb("c"), cb("d"), cb("e")], {
+      a: { status: "pending" }, b: { status: "claimed" },
+      c: { status: "failed" }, d: { status: "interrupted" }, e: { status: "cancelled" },
+    });
+    expect(out.map((x) => x.label)).toEqual(
+      ["运行中", "运行中", "失败", "失败", "未运行"]);
+    expect(out.map((x) => x.status)).toEqual(
+      ["running", "running", "error", "error", "idle"]);
+  });
+
+  test("只有任务态 pending 时也出胶囊（否则真并行时整排状态消失）", () => {
+    const out = parallelSystemChips([cb("a"), cb("b")], { a: { status: "pending" } });
+    expect(out.length).toBe(2);
+    expect(out[0].label).toBe("运行中");
+  });
+
   test("未绑定系统 / 无运行状态时安全返回空", () => {
     expect(parallelSystemChips(undefined, undefined)).toEqual([]);
     expect(parallelSystemChips([], {})).toEqual([]);

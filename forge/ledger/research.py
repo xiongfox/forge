@@ -2,13 +2,13 @@
 
 import logging
 import re
-
 from typing import (
     Any,
     Dict,
     Iterable,
     List,
     Optional,
+    Tuple,
 )
 from ..stage_constants import _PENDING_SECTION_RE
 
@@ -28,10 +28,14 @@ from .direction import (
 from .entries import (
     _map_columns,
     iface_check_required_of,
+    is_fabricated_ref,
     parse_interaction_entries,
 )
-from .endpoints import NEW_IFACE_HINT_RE, iface_shape_issue
-from .evidence import fabricated_evidence, planning_in_research, suggest_paths
+from .endpoints import iface_shape_issue
+from .evidence import (
+    evidence_line, fabricated_code_lines, fabricated_evidence, locate_ref_lines,
+    planning_in_research, suggest_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +149,20 @@ def _scope_verdict_lines(text: str,
     return hits
 
 
+# 单条门禁意见里「逐条列举」的上限。超过就显式写出剩余条数，**不写模糊的「等」**：
+# 模糊收尾会让读的人（以及重跑时读反馈的模型）以为「就这些」，改完前几条就以为收工，
+# 而门禁下一轮仍报同一类问题——表现为「每次重跑只带上了第一条」。
+_MAX_LISTED = 15
+
+
+def _listed(rows: List[Any], render, what: str = "同类问题") -> str:
+    """逐条列举到上限，超限时显式说明还有几条没列出来。"""
+    parts = [render(r) for r in rows[:_MAX_LISTED]]
+    if len(rows) > _MAX_LISTED:
+        parts.append(f"另有 {len(rows) - _MAX_LISTED} 条{what}未逐条列出，须按同一规则一并修正")
+    return "；".join(parts)
+
+
 def _has_strict_interaction_chapter(text: str) -> bool:
     """严格判定：是否存在标题明确为「跨代码库 / 跨系统 数据交互」的专章。
 
@@ -166,7 +184,8 @@ def inspect_research_interaction(text: str,
                                  bindings: Optional[List[Dict[str, Any]]] = None,
                                  require_evidence: bool = False,
                                  require_direction: bool = False,
-                                 ledger_entries: Optional[List[Dict[str, Any]]] = None
+                                 ledger_entries: Optional[List[Dict[str, Any]]] = None,
+                                 require_code_lines: bool = True,
                                  ) -> Dict[str, Any]:
     """体检一份 research 产出是否满足「跨代码库数据交互」专章 + 指定表头要求。
 
@@ -195,17 +214,31 @@ def inspect_research_interaction(text: str,
         issues.append(
             "缺少「跨代码库数据交互」专章：需独立成章（标题可用「跨代码库数据交互」/"
             f"「跨系统交互清单」），章节内给出跨系统业务流说明 + 交互清单表格{hint}")
+    # 剔除计数提前读出（2026-11-23 第二轮）：混合真假条目的报告里，假条目被前置关卡
+    # 静默剔除后 entries>0，门禁若只看存活条目就会放行——用户看到的报告正文里假引用
+    # 原样保留（截图事故「重启后重跑没有任何改善」的根因）。只要有杜撰剔除，本报告就
+    # 不予通过，与行号核验（fabricated_code_lines）同一态度。
+    skipped_fake = getattr(parsed, "skipped_fabricated", 0)
+    fake_names_all = getattr(parsed, "fabricated_ifaces", [])
     if not header:
         issues.append(
             f"未提供系统要求的表格表头：需为 {want} 三列（`数据流 | 方向 | 影响` 这类"
             "表头缺对端系统与契约要点，不算合规）")
-    elif entries == 0:
+    elif entries == 0 and not skipped_fake:
         issues.append(
             "表格「对端系统」列未能匹配到任何绑定的代码库名称：请写需求里绑定的代码库名原文，"
             "不要写「上游 / 下游 / 外部系统 / 其它系统」")
+    if skipped_fake:
+        name_hint = "（" + "、".join(f"「{n}」" for n in fake_names_all[:3]) + "）" if fake_names_all else ""
+        issues.append(
+            f"交互表里 {skipped_fake} 条接口引用的类/方法在绑定代码库中核不到（疑似杜撰）"
+            f"{name_hint}，已整条剔除、本报告不予通过：接口/事件列须写代码里真实存在的映射"
+            "（REST 类级路径与方法级路径拼接后的真路径 / MQ 真实 topic 与真实 Producer/Consumer 类 / "
+            "RPC 真实「接口类.方法」），读不到方法签名就只写接口类名并标「方法签名待代码核对」，"
+            "不得按语义编造；也不得照抄提示词示例里的占位名")
 
     def _brief(items: List[Dict[str, Any]]) -> str:
-        return "、".join(f"「{e.get('iface')}」" for e in items[:5]) + ("等" if len(items) > 5 else "")
+        return _listed(items, lambda e: f"「{e.get('iface')}」")
 
     bad_dir = [e for e in parsed if not direction_complete(e)] if require_direction else []
     if bad_dir:
@@ -239,11 +272,11 @@ def inspect_research_interaction(text: str,
         if marks:
             planning.append((e, marks))
     if planning:
-        sample = "；".join(
-            f"「{e.get('iface')}」→ {'、'.join(m[:3])}" for e, m in planning[:3])
+        sample = _listed(
+            planning, lambda x: f"「{x[0].get('iface')}」→ {'、'.join(x[1][:3])}")
         issues.append(
             "以下交互在需求调研阶段写了规划内容（需新建 / 需改造 / 新增待实现等），"
-            "不符合「调研只记录现状事实」的要求：" + sample + ("等" if len(planning) > 3 else "")
+            "不符合「调研只记录现状事实」的要求：" + sample
             + "。请删除这些规划性交互及具体类名 / 路径；要新建 / 改造什么接口、类、路径"
               "属于规划，由 Plan / Design 阶段完成。对端未调研系统只标「待对端调研确认」，"
               "不写具体接口与路径")
@@ -262,25 +295,70 @@ def inspect_research_interaction(text: str,
             # 已判「阶段错位·规划内容」的条目不再重复报臆造，避免一条交互出两条提示。
             if planning_in_research(ev):
                 continue
-            exempt = ("待对端调研确认" in (e.get("detail") or "")
-                      or bool(e.get("peer_unresearched")))
-            missing = fabricated_evidence(ev, bindings, peer_unresearched=exempt)
+            # 对端未调研标注不再豁免（2026-11-24）；同行真路径也不替假引用背书（二次收紧）：
+            # 合法写法是根本不写核不到的引用（对端标「待对端调研确认」文字），标了
+            # 「未验证」却填不存在的路径 / 类名，或真路径里混假引用，都必须打回。
+            missing = fabricated_evidence(ev, bindings)
             if missing:
                 fake.append((e, missing))
         if fake:
-            sample_parts = []
-            for e, miss in fake[:3]:
+            def _fake_line(x) -> str:
+                e, miss = x
                 sugg = suggest_paths(miss, bindings)
                 brief = "、".join(
-                    m + (f"（疑似：{sugg[m][0]}）" if m in sugg else "") for m in miss[:2])
-                sample_parts.append(f"「{e.get('iface')}」→ {brief}")
+                    m + (f"（疑似：{sugg[m][0]}）" if m in sugg else "") for m in miss)
+                return f"「{e.get('iface')}」→ {brief}"
             issues.append(
-                f"以下交互的代码证据在绑定代码库中找不到，无法核实（疑似臆造）："
-                + "；".join(sample_parts)
-                + ("等" if len(fake) > 3 else "")
-                + "。请改为仓库内真实存在的相对路径（括号内为代码库中最接近的路径，仅供参考核对）；"
-                  "若该证据属于本次未调研的对端系统，"
-                  "请在「契约要点」写明「待对端调研确认」，并从证据中删掉具体路径")
+                "以下交互的代码证据在绑定代码库中找不到，无法核实（疑似臆造）："
+                + _listed(fake, _fake_line, "疑似臆造引用")
+                + "。请改为仓库内真实存在的相对路径（括号内为代码库中最接近的路径，仅供参考核对）。"
+                  "注意：「本次未调研 / 待对端调研确认」的标注**不构成编造路径的豁免**——"
+                  "对端系统没读过代码，就把该行的对端细节（字段名 / DTO 类名 / 路径 / topic / "
+                  "幂等键 / 补偿策略）删掉、统一标「待对端调研确认」，只保留能从本侧代码核实的"
+                  "关系骨架（对端系统名 / 方向 / 时机 / 本侧真实证据）。"
+                  "「疑似 / 可能 / 推测」前缀也不构成豁免：写出具体标识就按真实代码核验，"
+                  "核不到就整项删掉或标待确认，不要只加一个推测前缀。宁可少写，不可臆造")
+
+    # 代码引用「行号」精确核验（2026-11-23，用户拍板「必须带行号」）：
+    # 路径真 ≠ 引用真——真类假方法（lackCommit / commitAfterSale）就是证据文件真实、
+    # 方法名编造。要求每条引用写成 `相对路径:行号`，且该行及其近邻确有接口列声明的方法，
+    # 逼模型只能用注入上下文里亲眼看到的行号。与路径存在性判据正交、两者都跑。
+    if require_code_lines and require_evidence and parsed and bindings:
+        line_bad: List[Tuple[str, List[str]]] = []
+        for e in parsed:
+            ev = e.get("evidence") or []
+            if not ev or planning_in_research(ev):
+                continue
+            bad = fabricated_code_lines(ev, bindings, iface=e.get("iface") or "",
+                                        require_lines=True)
+            if bad:
+                line_bad.append((e, bad))
+        if line_bad:
+            def _line_bad_str(x) -> str:
+                e, bad = x
+                return f"「{e.get('iface')}」→ {'、'.join(bad)}"
+            issue = (
+                "以下交互的代码引用缺行号或行号对不上（须写 `证据：<相对路径>:<行号>`，"
+                "行号是上方「关键源码」片段里 L<n>: 的真实行号，且该行附近须有接口列的方法）："
+                + _listed(line_bad, _line_bad_str, "缺行号 / 行号对不上的交互")
+                + "。行号越界 / 该行无此符号一律判臆造；读不到方法签名就只写接口类名并标"
+                  "「方法签名待代码核对」，不得按语义编造。未调研对端的细节统一标"
+                  "「待对端调研确认」，不写具体类名 / 路径 / 行号")
+            # 光说「要写行号」不解决问题：报错点名的文件常常没进注入的源码片段，
+            # 模型无处抄行号、只能再省略一次，重跑必然复现同一个拦截。这里把正确行号
+            # 直接算出来附在报错里（也随 gate_feedback 落库，重跑时一并注入）。
+            # 定位结果不截断条数：被点名几条就要给几条，少给一条 = 那一条改不动。
+            located = locate_ref_lines(issue, bindings or [])
+            if located:
+                picks = []
+                for item in located:
+                    for r in item["refs"]:
+                        picks.append(evidence_line(item["file"], r["symbol"], r["line"]))
+                issue += ("。下面的证据行由系统直接从绑定代码库读源码算出行号（等同于你亲眼"
+                          "看到），请把你上一轮写的那条路径**整行替换**为它，路径 / 行号 / "
+                          "括号里的符号一个字符都不要改；**上面点名的每一条都要替换，"
+                          "只改其中一条等于没改**：" + "；".join(picks))
+            issues.append(issue)
 
     # 接口「形态一致性」规约（2026-11-20）：阶段产出写的接口，形态必须与写法自洽——
     # REST = 请求路径 + 提供该路径的被调方 Controller 类（或本侧调用点 Client）；
@@ -298,10 +376,9 @@ def inspect_research_interaction(text: str,
         if reason:
             shape_bad.append((e, reason))
     if shape_bad:
-        sample = "；".join(f"「{e.get('iface')}」" for e, _ in shape_bad[:3])
+        sample = _listed(shape_bad, lambda x: f"「{x[0].get('iface')}」", "形态不一致的接口")
         issues.append(
             "以下接口写法形态不一致（请求路径括号里注了 RPC 服务类）：" + sample
-            + ("等" if len(shape_bad) > 3 else "")
             + "。接口/事件列须按真实形态写：REST 接口写「请求路径 + 提供该路径的被调方 "
               "Controller 类」（如 `POST /api/order/detail（OrderDetailController）`），"
               "也可写本侧调用点（如 `（OrderClient.detail）`）；"
@@ -316,16 +393,16 @@ def inspect_research_interaction(text: str,
     # 分发的内部处理器，全仓唯一 /notify 路由是 `/web/tPay/notify/tool`）。
     # 这类虚构 URL 一旦进台账，下游会照着不存在的端点写客户端。
     if parsed:
+        # 判据同源：解析阶段 already 用 is_fabricated_ref 把杜撰条目整条剔除了，
+        # 这里保留一层防御（条目可能绕过 parse 直接进入，如存量/外部注入），口径必须一致。
+        bound_ids = {(b.get("id") or "") for b in (bindings or [])}
         fake_iface = [e for e in parsed
-                      if e.get("iface_verified") is False
-                      and iface_check_required_of(e)
-                      and not NEW_IFACE_HINT_RE.search(e.get("detail") or "")
+                      if is_fabricated_ref(e, bound_ids)
                       and id(e) not in shape_bad_ifaces]
         if fake_iface:
-            sample = "；".join(f"「{e.get('iface')}」" for e in fake_iface[:3])
+            sample = _listed(fake_iface, lambda e: f"「{e.get('iface')}」", "疑似杜撰接口")
             issues.append(
                 f"以下接口在绑定代码库中找不到（疑似杜撰）：{sample}"
-                + ("等" if len(fake_iface) > 3 else "")
                 + "。接口/事件列必须写代码里真实存在的映射——注意类级 `@RequestMapping` 前缀要与"
                   "方法级路径**拼接**（`@RequestMapping(\"/pos\")` + `@RequestMapping(\"/pay\")`"
                   " 的真路径是 `/pos/pay`，不是 `/pay/pos`）、topic 名要取自 "
@@ -341,8 +418,7 @@ def inspect_research_interaction(text: str,
                        if b.get("id") != (source or {}).get("id")]
         issues.append(
             "以下结论对**本次未调研的系统**下了缺口判断（其代码没有注入本阶段，属无依据推测）："
-            + "；".join(f"「{_snippet(h, _peer_names)}」" for h in scope_hits[:3])
-            + ("等" if len(scope_hits) > 3 else "")
+            + _listed(scope_hits, lambda h: f"「{_snippet(h, _peer_names)}」", "越界结论")
             + "。请改为「⚠️ 未验证（本次未调研该系统的代码）」或移入「待确认事项」，"
               "不得写成「缺口 / 缺失 / 需新增 / 需扩展」")
 

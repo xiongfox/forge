@@ -59,19 +59,16 @@ SURREAL_STORE="${SURREAL_STORE:-file://surreal}"
 
 stop_all() {
   echo "==> 停止已有 forge 进程（若运行中）"
-  # pgrep 无匹配时 kill 收空参会报错，故统一 ||true；多模式依次 kill。
-  # 'surreal start' 不绑定引擎：file:// / surrealkv:// 起的实例都要能停掉。
-  # forge-agent 必须在后端之前停：否则它会在后端已关时继续长轮询、刷错误日志
-  for _pat in 'forge_agent.__main__' 'surreal start' 'run_litellm.py' 'run_forge.py' 'vite'; do
-    _pids="$(pgrep -f "${_pat}" 2>/dev/null || true)"
-    [ -n "${_pids}" ] && kill ${_pids} 2>/dev/null || true
-  done
-  for _p in 8001 4000 8011 5173; do
-    for _ in $(seq 1 20); do
-      [ -z "$(lsof -ti tcp:${_p} 2>/dev/null || true)" ] && break
-      sleep 0.5
-    done
-  done
+  # 统一交给 stop.sh：它按「端口监听者 ∪ 带工程路径的命令行」收集进程、展开子孙
+  # （执行器 / LiteLLM worker / esbuild）、TERM→超时→KILL，最后校验端口真的释放。
+  #
+  # 这里**不要**再维护一份 pgrep 名单：早先那份用的是 `pgrep -f vite`，会把本机其它
+  # 项目的 vite 一起杀掉——stop.sh 里专门把 web 收敛成 `${ROOT}/webui/node_modules/.*vite`
+  # 就是为了这个坑，两套实现并存必然再分叉一次。
+  #
+  # 停不掉不算启动失败：后续每个组件都会自己做就绪探测并给出明确告警，此处只提示，
+  # 不让 `set -e` 把整个启动流程中断在半路。
+  bash "${ROOT}/stop.sh" || echo "    ⚠️ 旧进程未完全退出（详见上方输出），继续尝试启动"
 }
 stop_all
 
@@ -179,4 +176,4 @@ echo "    前端工程日志    ：${ROOT}/webui.log"
 echo "    执行节点日志    ：${ROOT}/agent.log"
 echo "    前端访问地址    ：http://127.0.0.1:5173/"
 echo "    LiteLLM 网关    ：http://127.0.0.1:${LITELLM_PORT}/"
-echo "    停止：kill \$(pgrep -f 'surreal start') \$(pgrep -f run_litellm.py) \$(pgrep -f run_forge.py) \$(pgrep -f 'forge_agent.__main__') \$(pgrep -f 'vite')"
+echo "    停止：bash ${ROOT}/stop.sh（stop.sh status 可先看谁在跑；也可只停单个组件，如 bash stop.sh agent）"

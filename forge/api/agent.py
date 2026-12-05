@@ -14,7 +14,6 @@
 
 import asyncio
 import hashlib
-import json
 import logging
 import secrets
 import time
@@ -33,7 +32,9 @@ from ..agent_snapshot import (build_snapshot, config_snapshot_record,
                              execution_id_for)
 from ..doc_meta import doc_meta_from_revision, render_export
 from ..gate_service import gate_result_fresh
+from ..media_service import harvest_assets_for_stage
 from ..stage_run_manager import lock_message
+from ..sse import PING_FRAME, frame, should_ping, sse_headers
 from ..store.common import norm_mid
 from ..store.db_agent import TASK_TYPES
 from ..store.runs_store import new_attempt_no
@@ -52,6 +53,37 @@ _last_sweep = 0.0
 # 需求锁 TTL：与任务租约同一个值。两个独立定时器必然漂移，
 # 表现出来就是「任务还在跑，锁先过期被别人抢走」。
 LOCK_SECONDS = LEASE_SECONDS
+
+# 需求锁的粒度（`POST /api/agent/tasks` 的 `lock_scope`）。三档各自对应一种
+# 「互斥到什么程度才够」：
+# - `requirement`：整需求串行。改共享产物的任务（评审范围 / 台账重判 / 沙箱）用它。
+# - `stage`：按「阶段 + 系统」互斥。阶段运行用它——两个**不同**阶段写的是各自的
+#   stage_states 与文档版本链，互不覆盖；同一个阶段仍被 `_find_active_task` 去重
+#   与同 scope 的锁双重挡住。
+# - `codebase`：按系统互斥（历史口径，保留给显式声明方）。
+LOCK_SCOPES = ("requirement", "stage", "codebase")
+
+
+def _default_lock_scope(task_type: str) -> str:
+    """未显式声明时的锁粒度。
+
+    stage_run 默认 `stage` 而不是整需求，是「阶段级并行」的前提：早先默认整需求，
+    同需求的第二个阶段在**建任务**这一步就被 409 挡掉，而前端把这类 409 当成
+    「已在跑，去订阅」→ 探测本阶段没有任务 → 静默返回。表现是「点了运行什么也没发生，
+    也不报错」。不同阶段互不覆盖这一点由写回侧保证（版本链 + 冲突上报，见 agent_result）。
+    """
+    return "stage" if task_type == "stage_run" else "requirement"
+
+
+def _lock_scope_key(scope: str, stage: str, codebase_id: str) -> str:
+    """scope → 锁键。键里出现的维度必须与 `LOCK_SCOPES` 的语义严格一致：
+    少一个维度就把不相干的两件事强行串起来，多一个维度则等于没锁。"""
+    if scope == "requirement":
+        return ""
+    if scope == "codebase":
+        return codebase_id
+    return f"{stage}|{codebase_id}" if stage else codebase_id
+
 
 # 仍在执行中的任务状态（用于「同需求同阶段去重」：重复点击不该起两条）
 _ACTIVE_TASK_STATUS = ("pending", "claimed", "running")
@@ -222,6 +254,30 @@ async def api_task_snapshot(task_id: str, request: Request):
         snapshot = await build_snapshot(db, task, providers=providers_meta)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    # 公域素材：抓取必须在控制面完成——`GET /api/media/<id>` 先查 `media_assets`
+    # 再读文件，节点自己抓的图既没有入库记录、前端也读不到。这里抓完就落库，
+    # 清单随快照下发；节点侧 `RemoteForgeDB.list_media` 只读这份。
+    try:
+        stage_id = str(task.get("stage") or "").split("|", 1)[0]
+        stage_def = (getattr(orchestrator, "stages", None) or {}).get(stage_id) or {}
+        if not stage_def:
+            # 自定义阶段不在内置 stage_catalog 里：从快照的 custom_stages 找同 id 定义。
+            # 必须按 `stage_id` 比——记录主键 `id` 是 `requirement_custom_stages:xxx`，
+            # 拿它跟阶段名比永远不等（此前正是这里静默落空，导致素材清单从不下发）。
+            for cs in snapshot.get("custom_stages") or []:
+                if str(cs.get("stage_id") or "") == stage_id:
+                    stage_def = cs
+                    break
+        if not stage_def:
+            logger.info("阶段 %s 无定义（跳过快照素材准备）", stage_id)
+        media = await harvest_assets_for_stage(
+            db, getattr(orchestrator, "_effective_skills", None),
+            stage_def, snapshot.get("requirement_id") or "")
+        if media:
+            snapshot["media"] = media
+            logger.info("快照携带素材 %d 条（阶段 %s）", len(media), stage_id)
+    except Exception as e:  # noqa: BLE001 —— 抓图是增强项，不阻断开跑
+        logger.warning("快照素材准备失败（不影响本次执行）: %s", e)
     # 配置版本在快照上冻结一次：重取快照（断线重试）必须拿到同一版本，
     # 否则一次运行可能用两版配置
     version = task.get("config_version") or snapshot.get("config_version")
@@ -300,8 +356,10 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
     但它必须管两件**跨节点**的事，否则并发一定出事：
 
     1. **同需求同阶段去重**——重复点击 / 两个标签页都点运行，不该起两条任务；
-    2. **需求级互斥锁**——两个人各点一次运行，会生成两个不同 task_id 被两台机器领走，
+    2. **互斥锁**——两个人各点一次运行，会生成两个不同 task_id 被两台机器领走，
        产出互相覆盖。锁在这里抢（不是认领时），因为「谁先点了运行」才是意图顺序。
+       粒度按 `lock_scope` 分档（见 `LOCK_SCOPES`）：阶段运行按阶段互斥，因此
+       **同一需求的不同阶段可以同时跑**（阶段级并行的前提），同一阶段仍不可并发。
     """
     task_type = str(body.get("type") or "")
     if task_type not in TASK_TYPES:
@@ -331,10 +389,14 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
                     requirement_id, stage, codebase_id, dup.get("task_id"))
         return {**dup, "deduplicated": True}
 
-    # ② 抢需求锁。默认整需求串行；多系统确需并行时由调用方显式声明 lock_scope=codebase
-    # （不让 UI 猜——猜错的代价是一次静默覆盖）。
-    lock_scope = str(body.get("lock_scope") or "requirement")
-    scope_key = codebase_id if lock_scope == "codebase" else ""
+    # ② 抢锁。锁粒度由调用方声明（`lock_scope`），默认值见 `_default_lock_scope`：
+    #    阶段运行按「阶段」互斥（不同阶段写各自的 stage_states / 版本链，互不覆盖），
+    #    其余任务类型仍按「整需求」串行（它们改的是共享产物）。
+    lock_scope = str(body.get("lock_scope") or _default_lock_scope(task_type))
+    if lock_scope not in LOCK_SCOPES:
+        raise HTTPException(status_code=400,
+                            detail=f"lock_scope 必须是 {list(LOCK_SCOPES)} 之一")
+    scope_key = _lock_scope_key(lock_scope, stage, codebase_id)
     user = getattr(request.state, "user", None) or {}
     task_id = new_attempt_no()
     lock = await db.acquire_requirement_lock(
@@ -480,6 +542,9 @@ async def api_task_stream(task_id: str, request: Request,
         cursor = int(after_seq)
         idle = 0
         terminal_payload_sent = False
+        # 心跳基准：本端点靠轮询读库，事件稀疏时循环只会 sleep、不写字节，
+        # 空闲超过代理 read timeout 就会被掐断（执行节点可能几分钟才上报一批事件）。
+        last_write = time.monotonic()
         while True:
             if await request.is_disconnected():
                 return
@@ -499,21 +564,25 @@ async def api_task_stream(task_id: str, request: Request,
                         "review_config_required", "review_collect_failed",
                         "review_scope_unconfirmed", "binding_untrusted"):
                     terminal_payload_sent = True
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                yield frame(payload)
+                last_write = time.monotonic()
                 idle = 0
             status = str(cur.get("status") or "")
             if status in _TERMINAL_TASK_STATUS:
                 # 正常结束 / 门禁拦截 / 失败都要让前端收尾刷新；缺终态事件时补一条
                 if not terminal_payload_sent:
-                    yield f"data: {json.dumps({'done': True}, ensure_ascii=False)}\n\n"
+                    yield frame({"done": True})
                 return
             idle += 1
+            now = time.monotonic()
+            if should_ping(last_write, now):
+                yield PING_FRAME
+                last_write = now
             # 事件密集时紧跟，空闲时退避到 1s，别把控制面轮成热点
             await asyncio.sleep(0.3 if idle < 8 else 1.0)
 
     return StreamingResponse(
-        gen(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+        gen(), media_type="text/event-stream", headers=sse_headers())
 
 
 @router.get("/api/agent/gate-results")

@@ -101,6 +101,42 @@ describe("useStageRun · SSE 续看 followStage", () => {
   });
 });
 
+// 多阶段并行执行：工作台视图固定在当前阶段，不随运行中的阶段来回切换。
+// 并行流各自写入自己的缓冲桶，不串进固定视图；一个阶段结束不牵连另一个的运行态。
+describe("useStageRun · 多阶段并行（视图固定）", () => {
+  it("两阶段并行时各自归桶互不串显，工作台不切视角，结束一个不影响另一个", async () => {
+    const options: any[] = [];
+    const resolvers: Record<string, () => void> = {};
+    const connect = vi.fn((opts: any) => {
+      options.push(opts);
+      return new Promise<void>((resolve) => { resolvers[opts.stage] = resolve; });
+    });
+
+    // viewingStage 固定为 research：即便 plan 同时在跑，主视图也不许跳过去
+    const { result } = renderHook(() =>
+      useStageRun(makeDeps({ viewingStage: "research", connectStageRun: connect })));
+
+    await act(async () => { void result.current.followStage("research", false); });
+    act(() => { options[0].handlers.onChunk("研究正文", 1); });
+    expect(result.current.streamText).toBe("研究正文");
+
+    await act(async () => { void result.current.followStage("plan", false); });
+    act(() => { options[1].handlers.onChunk("方案正文", 1); });
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect([...result.current.runningStageIds].sort()).toEqual(["plan", "research"]);
+
+    // 工作台视图固定：plan 的输出只进 plan 桶，主视图仍显示 research
+    expect(result.current.streamText).toBe("研究正文");
+
+    await act(async () => { resolvers.research(); await Promise.resolve(); });
+    expect(result.current.runningStageIds).toEqual(["plan"]);
+    expect(result.current.streamText).toBe("研究正文");
+
+    await act(async () => { resolvers.plan(); await Promise.resolve(); });
+    expect(result.current.runningStageIds).toEqual([]);
+  });
+});
+
 // A6：连接必须有可取消的生命周期，且同一 (需求, 阶段, 系统) 不允许双流并存。
 describe("useStageRun · 连接取消与去重（A6）", () => {
   it("切需求会 abort 上一需求的活跃流，避免旧输出串显", () => {
@@ -188,7 +224,8 @@ describe("useStageRun · 续看进度与事件幂等", () => {
 // 双流，长跑必超上限）时 done 会丢，前端于是一直停在旧看板。
 describe("useStageRun · 运行收尾刷新", () => {
   it("流结束但没收到 done → 仍刷新阶段总览与产出", async () => {
-    const connect = vi.fn().mockResolvedValue(undefined);   // 全程不调 onDone
+    // 真的开出过流（onOpen）才算「本轮运行结束」，否则见下一条用例
+    const connect = vi.fn(async (opts: any) => { opts.onOpen?.(); });   // 全程不调 onDone
     const refreshStages = vi.fn().mockResolvedValue([]);
     const { result } = renderHook(() =>
       useStageRun(makeDeps({ connectStageRun: connect, refreshStages })));
@@ -196,6 +233,22 @@ describe("useStageRun · 运行收尾刷新", () => {
     await act(async () => { await result.current.followStage("plan", false); });
 
     expect(refreshStages).toHaveBeenCalledWith("r1", "cb1");
+  });
+
+  // 回归：自激刷新环。订阅续看时若「探测不到活跃任务」（什么都没连上就返回），
+  // 却仍触发收尾刷新，刷新会产生新的 stages 数组 → followStage 身份变化 →
+  // 上层「后端还在跑吗」的探测 effect 重跑 → 再次订阅续看 → 再刷新……
+  // 真实现象是整页持续闪烁、后端被 /stages + /stage/output/* + /status 打成刷屏。
+  it("没连上任何流（探测不到活跃任务）→ 不触发收尾刷新", async () => {
+    const connect = vi.fn(async () => { /* 既不 onOpen，也不 done：等价于 404 早退 */ });
+    const refreshStages = vi.fn().mockResolvedValue([]);
+    const { result } = renderHook(() =>
+      useStageRun(makeDeps({ connectStageRun: connect, refreshStages })));
+
+    await act(async () => { await result.current.followStage("plan", true); });
+
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(refreshStages).not.toHaveBeenCalled();
   });
 
   it("收到 done → 刷新且只刷一次（兜底不重复触发）", async () => {

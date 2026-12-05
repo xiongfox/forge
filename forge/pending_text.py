@@ -16,7 +16,7 @@ stage_ledger → ledger 包`，与 store 形成环，只能靠函数内 import +
 
 import logging
 import re
-from typing import List
+from typing import Iterable, List, Tuple
 
 from .stage_constants import (
     _PENDING_SECTION_RE,
@@ -29,6 +29,7 @@ from .stage_constants import (
     _PENDING_CONFIRM_RE,
     _PENDING_DECISION_RE,
     _CONFIRMED_HEADING_RE,
+    match_decision_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -261,7 +262,6 @@ def separate_confirmed(text: str) -> str:
 
     del_set: set = set()
     move_lines: List[str] = []
-    remove_sections: List[tuple] = []  # 彻底空的待确认章节 (start, end)
 
     for (s, e, level) in sections:
         # 章节内小标题（更深一级）
@@ -357,3 +357,78 @@ def separate_confirmed(text: str) -> str:
         append_confirmed_section(new_lines, [move_lines])
     cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(new_lines))
     return cleaned.strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# 已确认事项的「来源分栏」：人工逐项确认 vs 模型自声明
+# ---------------------------------------------------------------------------
+
+# 人工确认记录条数上限：去重追加，超限丢最旧的（state 记录不无限膨胀）
+HUMAN_CONFIRMED_CAP = 200
+
+
+def item_main_text(line: str) -> str:
+    """取条目主项行（`- [ ] xxx` / `- [x] xxx`）的文案；非条目行返回空串。"""
+    if not line:
+        return ""
+    m = _PENDING_CHECKED_RE.match(line) or _PENDING_UNCHECKED_RE.match(line)
+    return m.group(1).strip() if m else ""
+
+
+def _confirmed_item_groups(text: str) -> List[List[str]]:
+    """把文本按「已确认主项」切块，每块为主项行 + 其子行。
+
+    只认 `- [x]` 主项。标题、说明段落、表格等非条目内容**不产出**——这些内容没有
+    「谁确认的」归属，塞进任一侧都会给来源分栏造假证据（尤其不能塞进人工侧）。
+    """
+    groups: List[List[str]] = []
+    lines = (text or "").splitlines()
+    i, n = 0, len(lines)
+    while i < n:
+        if _PENDING_CHECKED_RE.match(lines[i]):
+            block, end = collect_item_block(lines, i)
+            groups.append(block)
+            i = max(end, i + 1)
+            continue
+        i += 1
+    return groups
+
+
+def _truncate(text: str, max_chars: int) -> str:
+    if max_chars is None or max_chars <= 0 or len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "\n…(已截断)"
+
+
+def split_confirmed_by_source(text: str, human_items: Iterable[str] = (),
+                              max_chars: int = 1800) -> Tuple[str, str]:
+    """把「已确认事项」章节按**来源**切成两段：(人工逐项确认, 模型自声明)。
+
+    为什么必须分栏（2026-11-30）：该章节是阶段产出的一部分，`- [x]` 既可能来自用户在
+    卡片上逐条点过确认的决策，也可能是模型自己写下的结论；而反思提示词此前把整章当作
+    「既定事实」并据此判 met=true。于是模型只要在产出里补一条
+    `- [x] 需求不涉及到前端变动` 或 `- [x] 已完成代码分析`，自己的硬性验收项就自动通过
+    （作者给自己判卷）。分栏后只有真实的人工逐项确认记录
+    （`stage_states.human_confirmed_items`，唯一写入点是 `confirm_pending_item`）
+    才是正向证据；模型自声明一律降级为「待核对线索」。
+
+    text: `## 已确认事项` 章节原文（可含多个同类区块拼接）。
+    human_items: 人工确认过的条目文案（无需规范化，内部走 `match_decision_text`
+        分层匹配：规范化精确 → 剥括注 → 相似度）。
+    max_chars: 每段各自的字符预算。None/0 = 不截断。
+
+    返回 ("", "") 表示该章节没有任何条目。
+    """
+    groups = _confirmed_item_groups(text)
+    if not groups:
+        return "", ""
+    humans = [str(t).strip() for t in (human_items or []) if str(t or "").strip()]
+    human_blocks: List[str] = []
+    model_blocks: List[str] = []
+    for block in groups:
+        label = item_main_text(block[0])
+        is_human = bool(label and humans
+                        and match_decision_text(label, humans) is not None)
+        (human_blocks if is_human else model_blocks).append("\n".join(block).strip())
+    return (_truncate("\n".join(human_blocks), max_chars),
+            _truncate("\n".join(model_blocks), max_chars))

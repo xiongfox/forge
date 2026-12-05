@@ -1,13 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type StageInfo, type ReviewScope, type SystemRunState, type RequirementLock } from "../lib/api";
 import { connectStageRun, type RunHandlers, type PendingItem } from "../lib/sse";
 import { usePlane } from "../lib/plane";
+
+/** 单个 (阶段, 系统) 的实时视图。并行多阶段时不能再共用一份缓冲，
+ *  否则切到 B 阶段会把 A 阶段的正文/思考一起带过去（串显）。 */
+interface StageRunView {
+  text: string;
+  thought: string;
+  banners: string[];
+}
+
+const EMPTY_RUN_VIEW: StageRunView = { text: "", thought: "", banners: [] };
+
+/** 视图键与后端会话键同构：同一阶段在不同系统上的输出也必须分开存。 */
+const runKey = (stageId: string, codebaseId?: string | null) =>
+  `${stageId}::${codebaseId || ""}`;
+
+const stageOfKey = (key: string) => key.split("::", 1)[0];
 
 /**
  * useStageRun：从 App 上帝组件中抽出的「阶段运行 + SSE 编排」hook（P1-4）。
  *
  * 负责：阶段运行入口 handleRun、事件处理构造 buildRunHandlers、SSE 订阅/续看 followStage，
- * 以及运行态视图状态（runningStage / streamText / streamThought / thoughtStage）与
+ * 以及**按 (阶段, 系统) 隔离**的运行态视图（多阶段可同时跑，来回切换不串显 / 不互清）与
  * 两类门禁对话框状态（exemption 反思带责豁免、sectionFill 缺章自愈）。
  *
  * 该逻辑深度耦合于「当前需求 / 系统 / 阶段总览 / 供应商模型 / 各类刷新回调」，
@@ -17,6 +33,8 @@ import { usePlane } from "../lib/plane";
 export interface StageRunDeps {
   selectedId: string | null;
   currentCodebaseId: string | null;
+  /** 工作台当前展示的阶段。传入后实时输出按它取视图，切换阶段即切到该阶段自己的缓冲。 */
+  viewingStage?: string | null;
   stages: StageInfo[];
   provider: string;
   model: string;
@@ -43,12 +61,29 @@ export interface ReflectionExemptionState {
   items: { text?: string; criterion?: string; comment?: string }[];
   suggestions: string[];
   reason: string;
+  /** 拦人的是哪个门禁：反思质量（默认）、结论值（评审判不合格 / 通过率不达标）或
+   *  代码引用完整性（产出写了清单外且仓库里核不到的 path:line）。
+   *  文案与提交字段不同：分别发 exempt_reason / accept_verdict / accept_refs。 */
+  kind?: "reflection" | "verdict" | "refs";
+  /** kind=verdict 时的原因码：verdict_reject / pass_rate_low / not_executed */
+  verdictCodes?: string[];
 }
 
 /** 缺章自愈环状态：待补章节清单 + 归属阶段 */
 export interface SectionFillState {
   stageId: string;
   entries: { section_id: string; guidance: string; kind?: string }[];
+}
+
+/**
+ * 确认门驳回反馈闭环状态：确认被结构类门禁（交互格式 / 章节形态 / 结论值）拦下时，
+ * 弹此对话框逐条展示驳回意见，并提供「带反馈重跑」一键入口
+ * （调用 handleRun(stageId, "gate_fix")；后端会把意见注入提示词定向修订既有产出）。
+ */
+export interface GateFixState {
+  stageId: string;
+  blockedBy: string;
+  issues: string[];
 }
 
 /**
@@ -71,7 +106,7 @@ export function useStageRun(deps: StageRunDeps) {
   // 控制面实例没有执行器：UI 按钮已禁用，这里再兜一层，防止命令面板等程序化入口绕过。
   const { executionAvailable } = usePlane();
   const {
-    selectedId, currentCodebaseId, stages, provider, model,
+    selectedId, currentCodebaseId, viewingStage, stages, provider, model,
     reviewScope, setReviewScope, openCodebaseSettings, setLedgerOpen,
     push, connectStageRun, refreshStages, refreshMeta, refreshLedger, gateGuide,
   } = deps;
@@ -83,17 +118,30 @@ export function useStageRun(deps: StageRunDeps) {
   // 「纯缺章」（kind=missing）、本阶段尚未自愈过时，弹此对话框提供「自动补章」一键入口
   // （调用 handleRun(stageId, "section_fill")）。
   const [sectionFill, setSectionFill] = useState<SectionFillState | null>(null);
+  // 确认门驳回反馈闭环入口（类型见 GateFixState）：确认被结构类门禁拦下时弹窗，
+  // 提供「带反馈重跑」一键入口（调用 handleRun(stageId, "gate_fix")）。
+  const [gateFix, setGateFix] = useState<GateFixState | null>(null);
   // 本次运行被需求锁拒绝的凭据（类型见 RunLockBlock）：
   // 只记「用户点了运行但没启动」这一事实，是否展示由 App 合并轮询结果后决定。
   const [runBlock, setRunBlock] = useState<RunLockBlock | null>(null);
-  const [streamText, setStreamText] = useState("");
-  // 本次运行的状态播报（banner / notice 事件）：阶段入口、评审范围、保存结果等。
-  // 与 streamText（文档正文）严格分离——它不算「实时产出」，否则阶段刚启动就会把
-  // 思考过程（S0）提前收起。用数组并按文本去重，兼容断线重连的缓冲补发。
-  const [streamBanners, setStreamBanners] = useState<string[]>([]);
-  // 本次运行的思考过程（thought 事件累加）+ 归属阶段：完成后仍可回看，但只在所属
-  // 阶段卡片展示；切换阶段 / 切换需求 / 再次运行都会重置，避免串显到别的阶段
-  const [streamThought, setStreamThought] = useState("");
+  // 实时视图按 (阶段, 系统) 分桶：并行跑 research + plan 时两条流各自累加，
+  // 工作台切到哪一阶段就取哪一桶，既不会串显，切回来还能接着看刚才的输出。
+  const [runViews, setRunViews] = useState<Record<string, StageRunView>>({});
+  // 本地正在跟随的 (阶段, 系统) 键；与后端「后台运行」无关，只表示前端有活跃流。
+  const [runningKeys, setRunningKeys] = useState<Record<string, boolean>>({});
+  const runningKeysRef = useRef<Record<string, boolean>>({});
+  // 后端探测到的在跑阶段（刷新页面后本地尚无订阅时也能显示「并行中」）。
+  // 键与 runningKeys 同构，值只在探测 / 订阅收尾时写，不做定时轮询。
+  const [remoteRunningKeys, setRemoteRunningKeys] = useState<Record<string, boolean>>({});
+  // 没有 viewingStage 的调用方（单测 / 嵌入场景）用手动焦点；跟随启动会把它指向该阶段。
+  const [manualFocusKey, setManualFocusKey] = useState<string>("::");
+  const focusKey = viewingStage ? runKey(viewingStage, currentCodebaseId) : manualFocusKey;
+  const currentView = runViews[focusKey] ?? EMPTY_RUN_VIEW;
+  const streamText = currentView.text;
+  const streamThought = currentView.thought;
+  const streamBanners = currentView.banners;
+  // thoughtStage 保留为「最近一次跟随的阶段」，供老调用方判断归属；
+  // 真正的视图归属已改由 focusKey 决定。
   const [thoughtStage, setThoughtStage] = useState<string | null>(null);
   // 并行运行的逐系统状态（key = codebase_id，空串=无系统）：扇出后由聚合状态轮询填充，
   // 供阶段卡片渲染「哪些系统在跑 / 已完成 / 被门禁拦下」。
@@ -121,6 +169,69 @@ export function useStageRun(deps: StageRunDeps) {
     followingRef.current.clear();
   }, []);
 
+  /** 只掐某阶段（含其订阅续看）的流：并行跑多阶段时，停止 A 不能把 B 的流也掐了。 */
+  const abortStageConnections = useCallback((stageId: string) => {
+    const prefix = `${stageId}::`;
+    for (const key of Array.from(connectionsRef.current.keys())) {
+      const bare = key.startsWith("sub::") ? key.slice(5) : key;
+      if (!bare.startsWith(prefix)) continue;
+      connectionsRef.current.get(key)?.abort();
+      connectionsRef.current.delete(key);
+      followingRef.current.delete(key);
+    }
+  }, []);
+
+  /** 按视图键写实时内容；键不存在时从空视图起，避免并行阶段互相覆盖。 */
+  const patchView = useCallback((
+    key: string,
+    patch: Partial<StageRunView> | ((prev: StageRunView) => StageRunView),
+  ) => {
+    setRunViews((prev) => {
+      const old = prev[key] ?? EMPTY_RUN_VIEW;
+      return { ...prev, [key]: typeof patch === "function" ? patch(old) : { ...old, ...patch } };
+    });
+  }, []);
+
+  const setKeyRunning = useCallback((key: string, on: boolean) => {
+    const next = { ...runningKeysRef.current, [key]: on };
+    runningKeysRef.current = next;
+    setRunningKeys(next);
+  }, []);
+
+  /** runningStage 是兼容口径（最近一次跟随的阶段）；多阶段判据请用 runningStageIds。 */
+  const syncRunningStage = useCallback(() => {
+    const active = Object.keys(runningKeysRef.current).filter((k) => runningKeysRef.current[k]);
+    setRunningStage(active.length ? stageOfKey(active[active.length - 1]) : null);
+  }, []);
+
+  const setStreamText = useCallback((v: string | ((prev: string) => string)) => {
+    patchView(focusKey, (prev) => ({
+      ...prev,
+      text: typeof v === "function" ? v(prev.text) : v,
+    }));
+  }, [focusKey, patchView]);
+
+  const setStreamThought = useCallback((v: string | ((prev: string) => string)) => {
+    patchView(focusKey, (prev) => ({
+      ...prev,
+      thought: typeof v === "function" ? v(prev.thought) : v,
+    }));
+  }, [focusKey, patchView]);
+
+  const setStreamBanners = useCallback((v: string[] | ((prev: string[]) => string[])) => {
+    patchView(focusKey, (prev) => ({
+      ...prev,
+      banners: typeof v === "function" ? v(prev.banners) : v,
+    }));
+  }, [focusKey, patchView]);
+
+  const runningStageIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [key, on] of Object.entries(runningKeys)) if (on) ids.add(stageOfKey(key));
+    for (const [key, on] of Object.entries(remoteRunningKeys)) if (on) ids.add(stageOfKey(key));
+    return Array.from(ids);
+  }, [runningKeys, remoteRunningKeys]);
+
   // 切换需求 → 掐断上一需求的流并重置运行态视图（A6：否则旧连接永不释放，
   // 其正文继续 append 到新需求看板，表现为串显 / 正文翻倍）。
   // 原由 loadRequirement 在切换时显式清空，现收拢到此 hook，按 selectedId 变化触发。
@@ -130,10 +241,12 @@ export function useStageRun(deps: StageRunDeps) {
     // 既漏掉新会话的开头事件，也会因高水位误杀新事件。
     cursorRef.current.clear();
     seenSeqRef.current.clear();
+    runningKeysRef.current = {};
+    setRunningKeys({});
+    setRemoteRunningKeys({});
+    setRunViews({});
+    setManualFocusKey("::");
     setRunningStage(null);
-    setStreamText("");
-    setStreamThought("");
-    setStreamBanners([]);
     setThoughtStage(null);
     // 占用凭据属于上一需求：留着会把「张工在跑」挂到另一个需求上
     setRunBlock(null);
@@ -145,7 +258,27 @@ export function useStageRun(deps: StageRunDeps) {
   // 卸载（刷新 / 路由离开）同样释放连接
   useEffect(() => () => abortAllConnections(), [abortAllConnections]);
 
-  const handleRun = async (stageId: string, fixMode?: "run" | "reflection_fix" | "section_fill" | null) => {
+  // 刷新页面后本地没有任何订阅，但后端仍可能有多个阶段在跑：开局探测一次，
+  // 让「并行中」胶囊与步骤条状态从第一帧就正确；不做轮询，避免给每个阶段常驻请求。
+  const stageIdsKey = stages.map((s) => s.id).join(",");
+  useEffect(() => {
+    if (!selectedId || !stageIdsKey) return;
+    let cancelled = false;
+    const ids = stageIdsKey.split(",").filter(Boolean);
+    void (async () => {
+      const pairs = await Promise.allSettled(ids.map(async (sid) => [
+        runKey(sid, currentCodebaseId),
+        !!(await api.getStageRunStatus(sid, selectedId, currentCodebaseId)).running,
+      ] as const));
+      if (cancelled) return;
+      const next: Record<string, boolean> = {};
+      for (const p of pairs) if (p.status === "fulfilled") next[p.value[0]] = p.value[1];
+      setRemoteRunningKeys(next);
+    })();
+    return () => { cancelled = true; };
+  }, [selectedId, currentCodebaseId, stageIdsKey]);
+
+  const handleRun = async (stageId: string, fixMode?: "run" | "reflection_fix" | "section_fill" | "gate_fix" | null) => {
     if (!selectedId || !executionAvailable) return;
     // review 阶段：必须先在「编辑需求 · 关联代码库」绑定可用代码库（含本地路径），否则引导去绑定
     // （后端 run_stage 有同款校验 + review_config_required 事件兜底）
@@ -189,11 +322,8 @@ export function useStageRun(deps: StageRunDeps) {
         return;
       }
     }
-    setRunningStage(stageId);
-    setStreamText("");
-    setStreamThought("");
-    setStreamBanners([]);
-    setThoughtStage(stageId);   // 思考内容归属本次运行的阶段（完成后在该阶段卡片可回看）
+    // 清屏 / 焦点 / 运行态都由 followStage 按 (阶段, 系统) 处理：
+    // 这里不能再动全局缓冲，否则并行中的其它阶段内容会被一起抹掉。
     // 新一轮运行先从「无占用」开始：上一轮的占用条若还挂着，会跟这次的运行态同屏矛盾
     setRunBlock(null);
     try {
@@ -219,8 +349,9 @@ export function useStageRun(deps: StageRunDeps) {
   }, [refreshStages, refreshMeta, refreshLedger]);
 
   // 构造阶段运行的事件处理（点击运行 / 重连订阅共用），保证两条路径 UI 表现一致
-  const buildRunHandlers = useCallback((stageId: string, markSettled?: () => void): RunHandlers => {
-    const seqKey = `${stageId}::${currentCodebaseId || ""}`;
+  const buildRunHandlers = useCallback((stageId: string, markSettled?: () => void, viewKey?: string): RunHandlers => {
+    const key = viewKey ?? runKey(stageId, currentCodebaseId);
+    const seqKey = key;
     // 同一 (阶段,系统) 只接受严格递增的事件序号；启动运行会在 followStage 里清空
     // 高水位，否则新一轮从 0 开始的事件会被上一轮的高水位全部误杀。
     const acceptSeq = (seq?: number) => {
@@ -231,11 +362,19 @@ export function useStageRun(deps: StageRunDeps) {
       return true;
     };
     return {
-    onChunk: (t, seq) => { if (acceptSeq(seq)) setStreamText((prev) => prev + t); },
-    onThought: (t, seq) => { if (acceptSeq(seq)) setStreamThought((prev) => prev + t); },
-    // 状态播报：只进状态条，绝不并进 streamText（否则会被误判为「实时产出已开始」）
-    onBanner: (t) => setStreamBanners((prev) =>
-      prev.includes(t) ? prev : [...prev, t]),
+    onChunk: (t, seq) => {
+      if (!acceptSeq(seq)) return;
+      patchView(key, (prev) => ({ ...prev, text: prev.text + t }));
+    },
+    onThought: (t, seq) => {
+      if (!acceptSeq(seq)) return;
+      patchView(key, (prev) => ({ ...prev, thought: prev.thought + t }));
+    },
+    // 状态播报：只进本阶段状态条，绝不并进正文（否则会被误判为「实时产出已开始」）
+    onBanner: (t) => patchView(key, (prev) => ({
+      ...prev,
+      banners: prev.banners.includes(t) ? prev.banners : [...prev.banners, t],
+    })),
     onError: (m) => { push("运行失败：" + m, "err"); },
     // 需求被别的执行占着（跨用户 / 跨节点）：本机没有可订阅的会话，不能当「已在跑」处理。
     // 这里只留凭据，展示交给 App 的单一占用条（避免「顶部一条 + 卡片一条」说同一件事）。
@@ -289,27 +428,28 @@ export function useStageRun(deps: StageRunDeps) {
       if (selectedId) await refreshAfterRun(selectedId, currentCodebaseId);
     },
     };
-  }, [push, gateGuide, openCodebaseSettings, setLedgerOpen, selectedId, refreshAfterRun, currentCodebaseId, refreshLedger, stages]);
+  }, [push, gateGuide, openCodebaseSettings, setLedgerOpen, selectedId, refreshAfterRun, currentCodebaseId, refreshLedger, stages, patchView]);
 
   // 统一的阶段运行连接：启动运行（subscribeOnly=false）或订阅续看（subscribeOnly=true）。
   // 与后端「后台执行」对齐——即使本连接断开（页面切换 / 刷新 / 关闭），后台任务仍跑完并落库；
   // 重新打开阶段时由下方 effect 探测后端运行状态并自动订阅续看。
-  const followStage = useCallback(async (stageId: string, subscribeOnly: boolean, fixMode?: "run" | "reflection_fix" | "section_fill" | null) => {
+  const followStage = useCallback(async (stageId: string, subscribeOnly: boolean, fixMode?: "run" | "reflection_fix" | "section_fill" | "gate_fix" | null) => {
     if (!selectedId) return;
     // 跟随键含系统：多代码库下各系统可并行运行同一阶段，去重/清理须互不干扰
-    const followKey = `${stageId}::${currentCodebaseId || ""}`;
-    // 进入跟随态：重置并展示运行视图
+    const followKey = runKey(stageId, currentCodebaseId);
+    // 进入跟随态：只标记本 (阶段, 系统)，不动其它并行阶段的运行态
     setRunningStage(stageId);
-    // 仅「启动运行」清空已有实时累积；「订阅续看」（subscribeOnly）保留已显示的实时内容，
-    // 否则每次续订 / 重连探测都会把正在滚动的实时输出清空，表现为「实时输出不展示内容」。
+    setKeyRunning(followKey, true);
+    setRemoteRunningKeys((prev) => ({ ...prev, [followKey]: false }));
+    // 仅「启动运行」清空**本键**已有实时累积；「订阅续看」保留已显示内容，
+    // 否则每次续订 / 重连探测都会把正在滚动的实时输出清空。
     if (!subscribeOnly) {
       // 新一轮运行从序号 0 开始：清掉上一轮的续看进度与去重高水位，
       // 否则新事件的 seq 会被旧高水位误判为重复而全部丢弃。
       cursorRef.current.delete(followKey);
       seenSeqRef.current.delete(followKey);
-      setStreamText("");
-      setStreamThought("");
-      setStreamBanners([]);
+      patchView(followKey, EMPTY_RUN_VIEW);
+      setManualFocusKey(followKey);
     }
     setThoughtStage(stageId);
     // 启动运行（subscribeOnly=false）与订阅续看（subscribeOnly=true）用不同键互斥：
@@ -342,6 +482,12 @@ export function useStageRun(deps: StageRunDeps) {
     // 旧的，只能手工刷新页面。所以流一旦自然结束、而本轮尚未刷新过，这里补一次。
     let settled = false;
     const markSettled = () => { settled = true; };
+    // 本轮是否**真的开出过事件流**。见 sse.onOpen 的说明：探测不到活跃任务 / 任务已清理
+    // 都是「什么都没连上就返回」的稳态，此时绝不能触发收尾刷新——刷新会生成新的
+    // stages 数组 → followStage 身份变化 → 上层「后端还在跑」的探测 effect 重跑 →
+    // 又走一次 subscribeOnly → 再刷新……形成自激刷新环（真实现象：整页持续闪烁、
+    // 后端被 /stages + /stage/output/* + /status + /tasks/active 打成刷屏）。
+    let opened = false;
     try {
       const st = stages.find((s) => s.id === stageId);
       await connectStageRun({
@@ -363,7 +509,8 @@ export function useStageRun(deps: StageRunDeps) {
         },
         signal: controller.signal,
         clientId: clientIdRef.current,
-        handlers: buildRunHandlers(stageId, markSettled),
+        onOpen: () => { opened = true; },
+        handlers: buildRunHandlers(stageId, markSettled, followKey),
       });
     } catch (e) {
       // 切需求 / 被新运行替换引发的取消不是异常，不打扰用户
@@ -373,17 +520,26 @@ export function useStageRun(deps: StageRunDeps) {
       if (connectionsRef.current.get(key) === controller) {
         connectionsRef.current.delete(key);
         followingRef.current.delete(key);
-        // 仅当本跟随对应阶段仍是当前 runningStage 时才清除（避免误清其它阶段的运行态）
-        setRunningStage((cur) => (cur === stageId ? null : cur));
+        // 只清本键：其它并行阶段仍在跑时保留它们的「运行中」状态与实时视图
+        setKeyRunning(followKey, false);
+        setRemoteRunningKeys((prev) => ({ ...prev, [followKey]: false }));
+        syncRunningStage();
         // 兜底刷新：流自然结束（非用户取消）但整轮没收到 done → 补一次，
         // 保证「阶段执行完即可看到新文档」。用户取消（切需求 / 重新运行 abort）不刷，
         // 那会把旧需求的请求打回来。
-        if (!settled && !controller.signal.aborted && selectedId) {
+        // `opened` 是硬前置：一次「没连上任何流」的订阅尝试（探测无活跃任务 / 404）
+        // 不构成「运行结束」，刷新它只会把上层探测引成自激环。
+        if (opened && !settled && !controller.signal.aborted && selectedId) {
           await refreshAfterRun(selectedId, currentCodebaseId);
         }
       }
     }
-  }, [selectedId, stages, provider, model, currentCodebaseId, connectStageRun, buildRunHandlers, push, refreshAfterRun]);
+  }, [selectedId, stages, provider, model, currentCodebaseId, connectStageRun, buildRunHandlers, push, refreshAfterRun, patchView, setKeyRunning, syncRunningStage]);
+
+  /** 并行组启动后，把**每个**已启动阶段都挂上自己的 SSE（原文按阶段分桶，不会互相覆盖）。 */
+  const followManyStages = useCallback((stageIds: string[]) => {
+    for (const sid of stageIds) void followStage(sid, true);
+  }, [followStage]);
 
   /**
    * 并行运行：一次把同一阶段在**所有已绑定系统**上跑起来（跨系统扇出）。
@@ -396,11 +552,11 @@ export function useStageRun(deps: StageRunDeps) {
   const handleRunAll = useCallback(async (stageId: string) => {
     if (!selectedId || !executionAvailable) return;
     const st = stages.find((s) => s.id === stageId);
-    setRunningStage(stageId);
+    // 只清本阶段的视图：其它阶段可能正在并行跑，不能跟着清空
+    const key = runKey(stageId, currentCodebaseId);
+    patchView(key, EMPTY_RUN_VIEW);
+    setRemoteRunningKeys((prev) => ({ ...prev, [key]: false }));
     setThoughtStage(stageId);
-    setStreamText("");
-    setStreamThought("");
-    setStreamBanners([]);
     setRunBlock(null);
     try {
       const res = await api.fanoutStageRun(stageId, selectedId, {
@@ -445,12 +601,16 @@ export function useStageRun(deps: StageRunDeps) {
       const inRun = [...res.started, ...res.already_running]
         .some((x) => (x.codebase_id || "") === cur);
       if (inRun) await followStage(stageId, true);
-      else setRunningStage(null);
+      else {
+        setKeyRunning(key, false);
+        syncRunningStage();
+      }
     } catch (e) {
-      setRunningStage(null);
+      setKeyRunning(key, false);
+      syncRunningStage();
       push("并行运行失败：" + (e as Error).message, "err");
     }
-  }, [selectedId, stages, provider, model, currentCodebaseId, followStage, push, executionAvailable]);
+  }, [selectedId, stages, provider, model, currentCodebaseId, followStage, push, executionAvailable, patchView, setKeyRunning, syncRunningStage]);
 
   /**
    * 停止该阶段所有系统正在运行的执行器子进程。
@@ -471,15 +631,18 @@ export function useStageRun(deps: StageRunDeps) {
       if (res.count) {
         // 已请求停止：立即释放本地订阅并收敛运行态，否则「已停止」仍显示实时输出、
         // 轮询也继续跑（旧实现只弹 Toast，什么都没清）。
-        abortAllConnections();
-        setRunningStage(null);
+        abortStageConnections(stageId);
+        const key = runKey(stageId, currentCodebaseId);
+        setKeyRunning(key, false);
+        setRemoteRunningKeys((prev) => ({ ...prev, [key]: false }));
+        syncRunningStage();
         setPollStage(null);
         setSystemRuns({});
       }
     } catch (e) {
       push("停止失败：" + (e as Error).message, "err");
     }
-  }, [selectedId, push, abortAllConnections, executionAvailable]);
+  }, [selectedId, push, abortStageConnections, setKeyRunning, syncRunningStage, currentCodebaseId, executionAvailable]);
 
   // 并行运行的聚合状态轮询：还有任一系统在跑就每 2.5s 拉一次；全部结束后停表并
   // 刷新一次阶段总览（非聚焦系统的产出状态由 refreshStages 带回来）。
@@ -516,16 +679,19 @@ export function useStageRun(deps: StageRunDeps) {
 
   return {
     runningStage, setRunningStage,
+    /** 并行运行的唯一判据：所有在跑阶段（本地跟随 + 后端探测）的 id。 */
+    runningStageIds,
     streamText, setStreamText,
     streamBanners, setStreamBanners,
     streamThought, setStreamThought,
     thoughtStage, setThoughtStage,
     exemption, setExemption,
     sectionFill, setSectionFill,
+    gateFix, setGateFix,
     // 需求占用：本次运行被锁拒绝的凭据 + 清除入口（展示由 App 合并轮询结果统一决定）
     runBlock, setRunBlock,
     // 并行运行：逐系统状态 + 一次扇出启动全部系统 + 一次停止全部执行器
     systemRuns, pollStage,
-    handleRun, handleRunAll, cancelRunAll, followStage,
+    handleRun, handleRunAll, cancelRunAll, followStage, followManyStages,
   };
 }

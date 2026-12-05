@@ -29,7 +29,8 @@ LEDGER_RESEARCH_FORMAT_KEY = "research_interaction_format"
 
 # 章节契约（section contract）门禁在 pending 清单里使用的键：本阶段声明了 required_sections
 # 却缺必备章节时，确认被拦。服务端据此返回 blocked_by="research_sections" 与逐项 guidance。
-# 通用机制：任意阶段声明 required_sections 都会被校验，当前仅 research 实证启用。
+# 通用机制：任意阶段声明 required_sections 都会被校验，当前 research（3 条）与
+# plan（现状分析含 Mermaid / 规模评估 2 条）实证启用。
 RESEARCH_SECTIONS_KEY = "research_sections"
 
 # 台账**未定稿**门禁（时序闸门）在 pending 清单里使用的键：还有绑定系统没完成来源阶段
@@ -56,6 +57,67 @@ CONTRACT_REGRESSION_KEY = "contract_regression"
 #   - build_change：根本没改码，却声称完成（存在性问题）。
 # 前者动作「补实现/修订契约」，后者动作「重跑构建」，不能共用文案。
 BUILD_CHANGE_KEY = "build_change"
+
+# 结论值门禁在 pending 清单里使用的键：章节契约只校「有没有这一章」，这里读
+# 「这一章写了什么值」——评审结论写「不通过」、执行通过率低于阈值时拦确认。
+# 判据唯一源 `stage_verdict.evaluate_verdict`（策略来自阶段定义的 verdict_policy）。
+# 允许带责放行（accept_verdict + 理由），留痕写入 stage_states 的 VERDICT_ACK_KEY。
+VERDICT_GATE_KEY = "stage_verdict"
+VERDICT_ACK_KEY = "verdict_ack"
+
+# ---------------------------------------------------------------------------
+# 代码事实清单（需求级派生产物，虚拟阶段 `code_facts`）
+# ---------------------------------------------------------------------------
+# 与台账同为「不在 stages 列表里的虚拟阶段」，但语义正交：台账是**跨系统约定**（需人工
+# 闭环、有文档确认面），事实清单是**单系统代码现状**（系统自己核得出，无人工确认面）。
+# 详见 forge/facts/。
+FACTS_STAGE_ID = "code_facts"
+
+# 阶段产出「代码引用完整性」门禁在 pending 清单里使用的键：产出正文引用了仓库里核不到、
+# 且上游事实清单里也没有的代码标识时拦确认。与 LEDGER_RESEARCH_FORMAT_KEY / VERDICT_GATE_KEY
+# 并列但判据不同：
+#   - research_interaction_format：只校来源阶段交互专章的**格式与证据**；
+#   - code_fact_alignment：校 plan / design / build / review / test **正文里的代码引用**；
+#   前者是「台账原料合不合格」，后者是「下游有没有拿既有代码的名号编造」。
+DOC_REFERENCE_KEY = "code_fact_alignment"
+# 带责放行留痕键（用户读过差异清单仍决定放行时写入，与 verdict_ack 同构）
+DOC_REFERENCE_ACK_KEY = "code_facts_ack"
+# 运行期注入水位线：本次产出**确实拿到过**清单时，由运行链路写入阶段状态
+# （`{"sig": 清单签名, "at": 时间, "chars": 投影长度}`）。确认门用它做**存量豁免**：
+# 没有这个标记的产出，是模型在「没有真引用可抄」的条件下写的，判它臆造等于事后追责。
+FACTS_STAMP_KEY = "facts_stamp"
+
+# 事实清单的**阶段级参与模式**（与台账的 ledger_mode 独立：一个阶段可以「对齐契约」但
+# 「不背引用门禁」——契约是跨系统的事，引用是本系统代码的事，两件事没有蕴含关系）。
+#   off     不注入、不判定；
+#   consume 只注入：把已核验事实清单投影进提示词（给模型可抄的真引用），不拦确认；
+#   strict  注入 + 判定：产出里出现「清单外且仓库核不到」的代码引用即拦确认。
+# 默认 consume：先把「有真引用可抄」这一步的收益拿到手，判定口径经实证后再逐阶段收紧。
+FACTS_MODE_OFF = "off"
+FACTS_MODE_CONSUME = "consume"
+FACTS_MODE_STRICT = "strict"
+FACTS_MODES = (FACTS_MODE_OFF, FACTS_MODE_CONSUME, FACTS_MODE_STRICT)
+FACTS_MODE_LABELS = {
+    FACTS_MODE_OFF: "不注入",
+    FACTS_MODE_CONSUME: "只注入",
+    FACTS_MODE_STRICT: "注入并核验引用",
+}
+
+# 代码事实清单策略（sdlc.yaml → sdlc.policies.code_facts 覆盖）。
+# 注意与 ledger_config 的关系：清单**不受** `interaction_ledger.enabled` 与
+# `is_multi_codebase` 影响——单库需求才是常态，杜撰引用在单库里同样发生。
+_CODE_FACTS_POLICY_DEFAULT = {
+    "enabled": True,            # 物化 + 注入总开关（关闭时投影恒为空串）
+    "source_stages": [],        # 事实来源阶段；空 = 由 default_workflow 顺序推导首阶段
+    "stage_modes": {},          # {stage_id: off|consume|strict}，与阶段定义里的 facts_mode 合并
+    "granularity": "symbol",    # symbol（引用类/方法须核到）| concept（只校文件路径存在性）
+    "min_facts": 1,             # 清单条目少于该值时**不判定**（空清单不足以证明产出在编造）
+    "max_flag": 12,             # 单轮最多回指几条臆造引用（防止反馈块本身撑爆提示词）
+    "max_facts": 120,           # 清单条目上限
+    "budget_chars": 6000,       # 模型窗口未声明 context_limit 时的投影预算（字符）
+    "budget_ratio": 0.35,       # 有窗口上限时占「代码库现状」预算的比例（与其余注入项分摊）
+    "inject_new": True,         # 是否投影 ④ 层「声明为新增」的目标路径
+}
 
 # 跨系统契约台账的**阶段级参与模式**（流程编排里可改，需求级覆盖 > 阶段定义 > 默认）。
 #   off     不参与：不向提示词注入投影、不做台账门禁、不被契约修订标脏；
@@ -87,9 +149,21 @@ REFLECTION_STALLED_KEY = "reflection_stalled"
 FIX_MODE_KEY = "fix_mode"
 CONFIRM_EXEMPTIONS_KEY = "confirm_exemptions"
 
+# 人工逐项确认过的条目文案（`- [x] ...` 主项文本，追加去重）。**唯一写入点**是
+# `confirm_pending_item`（用户在卡片上逐条点确认）。反思评审员据此区分「人工确认」
+# 与「模型自己写的 [x]」——后者不得作为验收达标的正向证据，否则作者可以给自己判卷。
+# 阶段级整份确认不写入本键：那是整篇接受，与「逐条拍板某条决策」不是同一件事。
+HUMAN_CONFIRMED_ITEMS_KEY = "human_confirmed_items"
+
 # 缺章自愈环（第三批）：单次自愈标记。置 True 表示本阶段已执行过一次自动补章（最多 1 次），
 # 再次触发自愈时由 run_stage 直接拒绝，避免无限循环。前端据此隐藏「自动补章」按钮。
 SECTION_FILL_KEY = "section_fill_applied"
+
+# 确认门驳回反馈闭环：确认被人工确认门（结构类门禁）拦下时，把驳回意见落在本键；
+# 下次 run_stage 读取并注入提示词（模型定向修复既有产出），新草稿落库后清除。
+# 只存「改产出能解决」的自阶段门禁（章节契约 / 交互格式 / 结论值）；上游待确认类
+# 阻塞不落——重跑本阶段解不了它，注入只会误导模型。
+GATE_FEEDBACK_KEY = "gate_feedback"
 
 # reflection_policy 默认值（sdlc.yaml 每阶段可覆盖；见 StageConfigMixin.reflection_policy）
 _REFLECTION_POLICY_DEFAULT = {
@@ -165,7 +239,7 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
     返回：
       seed / stages(id->def，已注入 prompt 并推导 order / input_doc_types) /
       stage_order(按 default_workflow 顺序的 stage 列表) /
-      ledger_config / reflection_reviewer_config（已与默认值合并）。
+      ledger_config / facts_config / reflection_reviewer_config（均已与默认值合并）。
 
     依赖由 default_workflow 顺序唯一推导：排在后面的阶段，其 input_doc_types =
     它之前全部生效阶段——catalog 不再写死依赖，运行时也不再从第二份来源推导
@@ -212,11 +286,35 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
     if len(order_ids) > 1 and not ledger_cfg.get("stale_from_stage"):
         ledger_cfg["stale_from_stage"] = order_ids[1]
 
+    # 代码事实清单：来源阶段同样按默认工作流顺序推导（首阶段的产出是唯一带「已核验代码
+    # 证据」的产物）；`stage_modes` 逐个归一化，非法值按未声明处理（回落默认 consume），
+    # 不让一个手滑的 yaml 值把某阶段变成「完全不注入」。
+    facts_cfg = dict(_CODE_FACTS_POLICY_DEFAULT)
+    raw_cfg = policies.get("code_facts") or {}
+    if isinstance(raw_cfg, dict):
+        for k in ("enabled", "granularity", "min_facts", "max_flag", "max_facts",
+                  "budget_chars", "budget_ratio", "inject_new", "gate"):
+            if k in raw_cfg:
+                facts_cfg[k] = raw_cfg[k]
+        modes = {}
+        for sid, mode in (raw_cfg.get("stage_modes") or {}).items():
+            v = str(mode or "").strip().lower()
+            if v in FACTS_MODES:
+                modes[str(sid)] = v
+        facts_cfg["stage_modes"] = modes
+    facts_cfg["enabled"] = bool(facts_cfg.get("enabled", True))
+    facts_cfg["gate"] = bool(facts_cfg.get("gate", False))
+    if str(facts_cfg.get("granularity") or "").strip().lower() not in ("symbol", "concept"):
+        facts_cfg["granularity"] = "symbol"
+    if order_ids and not (facts_cfg.get("source_stages") or []):
+        facts_cfg["source_stages"] = [order_ids[0]]
+
     return {
         "seed": seed,
         "stages": stages,
         "stage_order": [stages[sid] for sid in order_ids],
         "ledger_config": ledger_cfg,
+        "facts_config": facts_cfg,
         "reflection_reviewer_config": {
             **_REFLECTION_REVIEWER_DEFAULT,
             **(policies.get("reflection_reviewer") or {}),
@@ -293,6 +391,14 @@ class StageConfigMixin(StageContextMixin):
         self._config_service().ledger_config = value
 
     @property
+    def facts_config(self) -> Dict[str, Any]:
+        return self._config_service().facts_config
+
+    @facts_config.setter
+    def facts_config(self, value: Dict[str, Any]) -> None:
+        self._config_service().facts_config = value
+
+    @property
     def reflection_reviewer_config(self) -> Dict[str, Any]:
         return self._config_service().reflection_reviewer_config
 
@@ -352,6 +458,28 @@ class StageConfigMixin(StageContextMixin):
 
     def ledger_require_confirmed(self, stage_id: str, stage: Dict[str, Any] = None) -> bool:
         return self._config_service().ledger_require_confirmed(stage_id, stage)
+
+    # ---- 代码事实清单：全局策略与阶段级模式（判据唯一源在 ConfigService）----
+    def facts_enabled(self) -> bool:
+        return self._config_service().facts_enabled()
+
+    def facts_gate_enabled(self) -> bool:
+        return self._config_service().facts_strict_enabled()
+
+    def facts_source_stages(self) -> List[str]:
+        return self._config_service().facts_source_stages()
+
+    def facts_int(self, key: str, default: int, minimum: int = 0) -> int:
+        return self._config_service().facts_int(key, default, minimum)
+
+    def facts_policy_value(self, key: str, default: Any = None) -> Any:
+        return self._config_service().facts_policy_value(key, default)
+
+    def facts_mode(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        return self._config_service().facts_mode(stage_id, stage)
+
+    def facts_granularity(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        return self._config_service().facts_granularity(stage_id, stage)
 
     # ---- 验收反思闭环 ----
     def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:

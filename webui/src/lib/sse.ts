@@ -73,11 +73,20 @@ export interface ConnectStageRunOptions {
   /** 选中某一「系统」（代码库）运行阶段时传入：使 research/plan/design 聚焦该代码库，
    *  而非跨库合一。缺省为空 = 全部代码库（现有行为）。 */
   codebaseId?: string | null;
-  /** 运行模式：run（普通运行）/ reflection_fix（依据上一轮反思改进重跑，F2/F7）。
+  /** 运行模式：run（普通运行）/ reflection_fix（依据上一轮反思改进重跑，F2/F7）/
+   *  gate_fix（带确认门驳回反馈重跑；普通重跑同样会自动注入驳回反馈）。
    *  非空时作为 fix_mode 查询参数传给后端，驱动差分反馈注入与迭代序号递增。 */
-  fixMode?: "run" | "reflection_fix" | "section_fill" | null;
+  fixMode?: "run" | "reflection_fix" | "section_fill" | "gate_fix" | null;
   /** 取消信号：abort 后本流与它的自动续订链立即静默终止（A6）。 */
   signal?: AbortSignal;
+  /** 真的**开出一条事件流**时回调（响应 200 且有 body）。
+   *
+   * 为什么需要它：`connectStageRun` 有两条「什么也没连上」的早退路径——找不到活跃任务
+   * （probeActiveTask 空）、任务已被清理（404）。上层若把「函数返回」一律当作
+   * 「本轮运行结束」去刷新看板，就会在「探测不到任务」这种**稳态**下反复刷新，
+   * 而刷新又会改变上层依赖（stages / followStage 身份），形成自激刷新环——表现为
+   * 页面持续闪烁。有了这个回调，「连过」和「没连上」才分得开。 */
+  onOpen?: () => void;
   /** 同一浏览器标签页的稳定标识：服务端据此替换残留的旧订阅（A6）。 */
   clientId?: string;
   handlers: RunHandlers;
@@ -365,6 +374,8 @@ export async function connectStageRun(opts: ConnectStageRunOptions): Promise<voi
       handlers.onError?.(`订阅任务失败 HTTP ${res.status}`);
       return;
     }
+    // 到这里才算「连上了」：上层据此区分「流真的跑过」与「什么都没连上就返回」。
+    opts.onOpen?.();
 
     const prevCursor = cursor;
     const outcome = await consumeStageStream(res.body, opts, prevCursor);

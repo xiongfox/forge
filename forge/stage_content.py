@@ -69,12 +69,13 @@ class StageContentMixin:
             prompt_text, provider, cli=cli, cli_overhead=cli_overhead)
 
     async def _codebase_str(self, requirement_id: str, requirement_text: str = None,
-                            filter_ids=None,
-                            repo_budget_chars=None) -> str:
+                            filter_ids=None, repo_budget_chars=None,
+                            line_index: bool = True) -> str:
         """构造注入给 LLM 的代码库上下文。详见 ContentService。"""
         return await self._content_service().codebase_str(
             requirement_id, requirement_text=requirement_text,
-            filter_ids=filter_ids, repo_budget_chars=repo_budget_chars)
+            filter_ids=filter_ids, repo_budget_chars=repo_budget_chars,
+            line_index=line_index)
 
     async def _multi_codebase_guidance(self, requirement_id: str,
                                        filter_ids=None) -> str:

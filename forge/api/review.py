@@ -229,14 +229,13 @@ async def review_findings(requirement_id: str,
 
 
 @router.post("/api/requirements/{requirement_id}/review/findings/{finding_id}/adopt")
-async def adopt_finding(requirement_id: str, finding_id: str):
+async def adopt_finding(requirement_id: str, finding_id: str, request: Request = None):
     """流式采纳修复单条评审发现：严格范围受限地用 Claude Code 修改真实代码库。
 
     返回 text/event-stream：content/tool/diff/done/error/cleanup 事件。服务端按需求加锁，
     已有修复进行中时直接拒绝（逐条采纳）。无 Claude Code CLI / 未绑定代码库时返回清晰错误。
     """
     await _require_requirement_access(request, requirement_id)
-    from fastapi.responses import StreamingResponse
     # 先取发现，确认存在
     doc = await state.forge_db.get_review_findings(requirement_id)
     if not doc or doc.get("content_hash") is None:
@@ -283,7 +282,8 @@ class KeepFindingReq(BaseModel):
 
 
 @router.post("/api/requirements/{requirement_id}/review/findings/{finding_id}/keep")
-async def keep_finding(requirement_id: str, finding_id: str, req: Optional[KeepFindingReq] = None):
+async def keep_finding(requirement_id: str, finding_id: str, req: Optional[KeepFindingReq] = None,
+                       request: Request = None):
     """标记单条评审发现「保持现状」（不采纳建议、不改代码）。
 
     仅翻转该发现的 fix_status（kept / 撤销 revert 回 pending），不触碰代码库；

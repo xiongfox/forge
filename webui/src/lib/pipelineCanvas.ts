@@ -88,7 +88,7 @@ const STATE_MARKER: Record<string, { marker: string; hint: string }> = {
  */
 export function buildCanvasModel(
   stages: StageInfo[],
-  ctx: { runningStageId?: string | null } = {},
+  ctx: { runningStageId?: string | null; runningStageIds?: readonly string[] } = {},
 ): CanvasModel {
   const nodes: CanvasNode[] = [];
   const semanticEdges: SemanticEdge[] = [];
@@ -96,7 +96,10 @@ export function buildCanvasModel(
   const gateNodes = new Set<string>();
 
   for (const s of stages) {
-    const state = deriveStageState(s, { runningStageId: ctx.runningStageId ?? null });
+    const state = deriveStageState(s, {
+      runningStageId: ctx.runningStageId ?? null,
+      runningStageIds: ctx.runningStageIds,
+    });
     // 运行留痕（失败 / 中断 / 被拦截）与 8 态正交：只影响标记与回流边，不改写产出状态。
     const failed = s.last_run?.result === "failed" || s.last_run?.result === "interrupted";
     const blocked = s.last_run?.result === "blocked";

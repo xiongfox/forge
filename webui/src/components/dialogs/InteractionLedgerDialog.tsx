@@ -19,6 +19,7 @@ export type LedgerActions = Pick<
   | "onConfirm" | "onReingest" | "onRebuild" | "onClear"
   | "onDeleteEntry" | "onConfirmEntry" | "onResolveEntry" | "onMergeEntry"
   | "onEditEntry" | "onRejudge" | "onPromoteCandidate" | "onDismissCandidate" | "onSetScope"
+  | "onScanUnregistered"
 >;
 
 export function InteractionLedgerDialog({
@@ -57,6 +58,7 @@ export function InteractionLedgerDialog({
           onPromoteCandidate={actions.onPromoteCandidate}
           onDismissCandidate={actions.onDismissCandidate}
           onSetScope={actions.onSetScope}
+          onScanUnregistered={actions.onScanUnregistered}
         />
       ) : (
         <p className="text-[13px] text-muted-foreground">加载中…</p>

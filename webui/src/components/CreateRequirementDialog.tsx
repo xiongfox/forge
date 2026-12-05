@@ -23,7 +23,10 @@ export function CreateRequirementDialog({
   onClose: () => void;
   users?: User[];
   /** 粘贴文本方式创建（不带文档文件） */
-  onCreate: (title: string, content: string, collaborators?: string[]) => Promise<{ id: string }>;
+  onCreate: (
+    title: string, content: string, collaborators?: string[],
+    lifecycle?: { owner?: string; priority?: string; due?: string },
+  ) => Promise<{ id: string }>;
   /** 上传文档方式创建：一步式，sourceNames 仅用于标题兜底与日志 */
   onCreateFromDoc: (
     title: string, markdown: string, collaborators: string[], sourceNames: string[],
@@ -36,6 +39,10 @@ export function CreateRequirementDialog({
   const [uploadContent, setUploadContent] = useState("");
   const [sources, setSources] = useState<DocSource[]>([]);
   const [collaborators, setCollaborators] = useState<string[]>([]);
+  const [owner, setOwner] = useState("");
+  const [priority, setPriority] = useState("");
+  const [due, setDue] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
@@ -49,6 +56,10 @@ export function CreateRequirementDialog({
     setUploadContent("");
     setSources([]);
     setCollaborators([]);
+    setOwner("");
+    setPriority("");
+    setDue("");
+    setShowAdvanced(false);
     setErr("");
     setBusy(false);
   };
@@ -89,9 +100,13 @@ export function CreateRequirementDialog({
     setBusy(true);
     setErr("");
     try {
+      const lifecycle = { owner: owner.trim() || undefined, priority: priority || undefined, due: due || undefined };
+      const hasLifecycle = Boolean(lifecycle.owner || lifecycle.priority || lifecycle.due);
       const m = mode === "upload"
         ? await onCreateFromDoc(title.trim(), content, collaborators, sources.map((s) => s.name))
-        : await onCreate(title.trim(), content, collaborators);
+        : hasLifecycle
+          ? await onCreate(title.trim(), content, collaborators, lifecycle)
+          : await onCreate(title.trim(), content, collaborators);
       reset();
       onCreated(m.id);
       onClose();
@@ -181,6 +196,47 @@ export function CreateRequirementDialog({
           <p className="mt-1.5 text-[11px] text-muted-foreground">
             创建者（你）会自动加入协作人；只有被选中的成员才能在各自的需求列表中看到并参与本需求。
           </p>
+        </div>
+
+        {/* 高级选项（可选）：负责人 / 优先级 / 截止日期 */}
+        <div>
+          <button
+            type="button"
+            onClick={() => setShowAdvanced((v) => !v)}
+            className="text-[12px] font-medium text-fg-2 hover:text-foreground"
+          >
+            {showAdvanced ? "▾ 收起高级选项" : "▸ 高级选项（负责人 / 优先级 / 截止日期，可选）"}
+          </button>
+          {showAdvanced && (
+            <div className="mt-2 grid grid-cols-3 gap-3 rounded-lg border border-border bg-muted/20 p-3">
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-foreground">负责人</label>
+                <Input
+                  value={owner}
+                  onChange={(e) => setOwner(e.target.value)}
+                  placeholder="users:admin"
+                />
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-foreground">优先级</label>
+                <select
+                  value={priority}
+                  onChange={(e) => setPriority(e.target.value)}
+                  className="w-full rounded-lg border border-input bg-card px-3 py-2 text-[13px] text-foreground outline-none focus-visible:ring-2 focus-visible:ring-brand/20"
+                >
+                  <option value="">未指定</option>
+                  <option value="low">低</option>
+                  <option value="normal">普通</option>
+                  <option value="high">高</option>
+                  <option value="urgent">紧急</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-foreground">截止日期</label>
+                <Input type="date" value={due} onChange={(e) => setDue(e.target.value)} />
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between text-[11px] text-muted-foreground">

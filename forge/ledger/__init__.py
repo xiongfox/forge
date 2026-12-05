@@ -131,7 +131,6 @@ from .common import (
     _max_serial,
     _similar,
     _contract_core,
-    contract_body_without_direction,
     _match_binding_name,
 )
 from .flow import (
@@ -144,6 +143,7 @@ from .flow import (
     _extract_iface,
     iface_identity,
     ifaces_compatible,
+    same_iface,
     _derive_iface_code,
     _is_category_only,
     _classify_entry,
@@ -237,6 +237,16 @@ from .inspect import (
     decorate_entry,
     suspect_duplicates,
     system_pair_coverage,
+)
+from .contract import (
+    CORE_DIMS,
+    DIM_ALIASES,
+    entry_contract,
+    parse_contract_detail,
+)
+from .discover import (
+    clear_cache as clear_discover_cache,
+    unregistered_interactions,
 )
 from .verdict import (
     STATE_CONFIRMED,
@@ -397,6 +407,12 @@ __all__ = [
     "contract_sides",
     "code_direction_conflict",
     "iface_check_required",
+    "same_iface",
+    "entry_contract",
+    "parse_contract_detail",
+    "CORE_DIMS",
+    "DIM_ALIASES",
+    "unregistered_interactions",
     "iface_check_required_of",
     "iface_flag",
     "sides_from_bilateral",

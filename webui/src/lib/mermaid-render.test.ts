@@ -13,6 +13,7 @@ import { JSDOM } from "jsdom";
 import { describe, it, expect, beforeAll } from "vitest";
 import mermaid from "mermaid";
 import { buildPipelineFlowchart } from "./stageView";
+import { sanitizeMermaid, stripMermaidDecorations } from "./mermaidSetup";
 
 // mermaid 解析需要 DOM 环境；jsdom 下补齐全局，与 _runner.mjs 同构。
 beforeAll(() => {
@@ -58,6 +59,84 @@ const CASES: { name: string; chart: string }[] = [
   { name: "subgraph 特殊字符标题", chart: SUBGRAPH_SPECIAL },
   { name: "label <br/> 换行", chart: LABEL_BR },
 ];
+
+/** LLM 实际写出的多节点 class 语句（2026-11-24 事故：逗号后带空格，词法报 got 'SPACE'）。 */
+const CLASS_MULTI_SPACES = `flowchart LR
+  A[查询] --> B[下单]
+  B --> C[退款]
+  B --> D[发货]
+  B --> E[评价]
+  A --> F[日志]
+  C --> G[审核]
+  E --> H[通知]
+  F --> I[归档]
+  D --> J[补货]
+  classDef supported fill:#d4edda,stroke:#28a745,stroke-width:2px;
+  classDef pending fill:#fff3cd,stroke:#ffc107,stroke-width:2px;
+  class D, F, G, J supported
+  class E, H, I pending`;
+
+describe("mermaid: class 多节点语句（逗号空格）sanitize", () => {
+  it("原始写法确实无法解析（回归事故本体）", async () => {
+    await expect(mermaid.parse(CLASS_MULTI_SPACES)).rejects.toBeDefined();
+  });
+
+  it("sanitize 后解析通过，且逗号空格被压掉", async () => {
+    const fixed = sanitizeMermaid(CLASS_MULTI_SPACES);
+    expect(fixed).toContain("class D,F,G,J supported");
+    expect(fixed).toContain("class E,H,I pending");
+    // classDef 样式值里的空格合法，不受影响
+    expect(fixed).toContain("stroke-width:2px;");
+    await expect(mermaid.parse(fixed)).resolves.toBeDefined();
+  });
+
+  it("单节点 class 语句与缩进保持原样", () => {
+    const src = "flowchart LR\n  A --> B\n  class A supported\n  class B pending";
+    expect(sanitizeMermaid(src)).toBe(src);
+  });
+});
+
+describe("mermaid: 方/花括号标签含括号 sanitize", () => {
+  it("未引号标签含圆括号 → 加引号后可解析", async () => {
+    const src = 'flowchart LR\n  A[流程(OLD)] --> B[支付]';
+    await expect(mermaid.parse(src)).rejects.toBeDefined();
+    const fixed = sanitizeMermaid(src);
+    expect(fixed).toContain('A["流程(OLD)"]');
+    // 合法部分不动
+    expect(fixed).toContain("B[支付]");
+    await expect(mermaid.parse(fixed)).resolves.toBeDefined();
+  });
+
+  it("已带引号的标签不动", () => {
+    const src = 'flowchart LR\n  A["流程(OLD)"] --> B(圆角形状)';
+    expect(sanitizeMermaid(src)).toBe(src);
+  });
+});
+
+describe("mermaid: stripMermaidDecorations 降级", () => {
+  /** LLM 产出里「装饰语句本身坏掉」（如 class 引用了不存在的节点）的图：结构行完全合法。 */
+  const BROKEN_DECOR = `flowchart LR
+  A[查询] --> B[下单]
+  B --> C[退款]
+  %%{init: {"theme": "forest"}}%%
+  %% 注释行
+  classDef supported fill:#d4edda
+  class 支付,退款,不存在的节点 supported
+  style A fill:#fff
+  linkStyle 0 stroke:#f00
+  click A callback()`;
+
+  it("剥离后只剩结构且可解析", async () => {
+    const stripped = stripMermaidDecorations(BROKEN_DECOR);
+    expect(stripped).not.toContain("classDef");
+    expect(stripped).not.toContain("class ");
+    expect(stripped).not.toContain("style ");
+    expect(stripped).not.toContain("linkStyle");
+    expect(stripped).not.toContain("click");
+    expect(stripped).toContain("A[查询] --> B[下单]");
+    await expect(mermaid.parse(sanitizeMermaid(stripped))).resolves.toBeDefined();
+  });
+});
 
 describe("mermaid: 提示词要求的图均可解析", () => {
   for (const c of CASES) {

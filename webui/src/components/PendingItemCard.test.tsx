@@ -35,3 +35,20 @@ describe("PendingItemCard 采纳建议", () => {
     expect(screen.getByRole("button", { name: /确认并提交/ })).toBeEnabled();
   });
 });
+
+describe("PendingItemCard 需求级聚合来源徽章", () => {
+  it("来自其它绑定的条目显示「来自绑定」徽章（换绑定绕不过门禁的可见性）", () => {
+    render(
+      <PendingItemCard
+        item={{ ...base, codebase_id: "requirement_codebases:aa", codebase_name: "订单系统" }}
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("来自绑定：订单系统")).toBeTruthy();
+  });
+
+  it("当前绑定 / 绑定级阶段的条目（无 codebase_id）不显示来源徽章", () => {
+    render(<PendingItemCard item={{ ...base }} onConfirm={vi.fn()} />);
+    expect(screen.queryByText(/来自绑定/)).toBeNull();
+  });
+});

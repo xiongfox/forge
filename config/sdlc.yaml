@@ -46,6 +46,9 @@
 #   required_sections    章节契约门禁（确定性结构校验，仅声明阶段生效）
 #   reflection_policy     验收反思闭环策略（可选，覆盖全局默认）
 #   require_ledger_confirmed  旧字段：是否受跨系统契约台账门禁约束（等价 ledger_mode: require / 否 = consume）
+#   facts_mode            代码事实清单参与模式（可选）：off=不注入 / consume=注入白名单 /
+#                         strict=注入并按清单核验引用（P1 起生效）。缺省 consume；
+#                         全局关闭或阶段级覆盖见 policies.code_facts.stage_modes。
 #   ledger_mode           契约台账参与模式（可选，推荐）：
 #                           off     不涉及——不注入台账投影、不做门禁、不被契约修订标脏；
 #                           consume 只读对齐——注入已确认契约，但未闭环不拦（默认）；
@@ -77,7 +80,10 @@ sdlc:
       model: ''             # 空 = 同上
       execution_mode: ''    # self(自研) / shell(执行器)；空 = 跟随执行方案
       shell_cli: ''         # 验收用的 CLI：claude / codebuddy / trae / dsh；空 = 跟随
-      require_independent: false   # true = 裁判与生成同模型时在运行流显式告警
+      require_independent: true    # true = 裁判与生成同模型时在运行流显式告警。
+      # 默认开：本机只有 vllm/qwen3:14b 一个自研后端，六个阶段里五个是「自己写、自己判」，
+      # 这个告警是当前唯一能让人看见「结论来自自评」的信号（不阻断，只如实暴露）。
+      # 配了真正独立的裁判（另一 provider/model，或 acceptance_llm 走执行器）后告警自然消失。
       strict_evidence: true        # true = met=true 必须给出可定位依据
     interaction_ledger:
       enabled: true
@@ -94,12 +100,43 @@ sdlc:
       require_research_table: true
       require_direction: true
       require_evidence: true
+    # 代码事实清单（虚拟阶段 code_facts，需求级共享产物）：把上游产出里「已核验过」的代码引用
+    # 冻结成一份**可引用白名单**，投影进下游提示词，治「调研/规划/设计凭空写 path:line」。
+    # 与 interaction_ledger 的关键差异：清单**没有人工确认面**（系统派生、只读），且**不受
+    # 台账开关与多代码库条件影响**——单代码库需求同样会杜撰引用，恰恰是它最需要的场景。
+    code_facts:
+      enabled: true
+      # 引用判定的总闸：false 时连 strict 阶段也只注入不拦。留着它是为了「不改代码就能
+      # 收口」——判定要读仓库，仓库没 clone / 文件数超上限时会大量落到「无法判定」。
+      gate: true
+      # source_stages 不在此写死：由 default_workflow 顺序推导（首阶段产出即清单原料）。
+      # 只有 strict 才判假，且**刻意只给 design 上强拦**（阶段级 `facts_mode` 可覆盖）：
+      #   · plan 写的是概念级引用（「订单侧调支付预扣」），按符号判会把正常业务口径当造假，
+      #     要收紧就在该阶段声明 facts_granularity: concept（只校路径存在）；
+      #   · build 的正文多由执行器产出、常含新建文件，且它已有「构建变更一致性」这道硬门。
+      # 存量豁免：判定只认**带注入水位线的产出**（那次运行确实拿到过清单）。P0 之前写的、
+      # 或当时清单没料时写的产出一律不判——没料不等于造假。误杀可走 accept_refs 带责放行，
+      # 留痕在 state 的 code_facts_ack（记 reason / by / 判定计数）。
+      stage_modes: {design: strict}   # 阶段级模式覆盖：{阶段id: off|consume|strict}，缺省 consume
+      granularity: symbol      # symbol=逐条核到行号与符号；concept=只核概念级存在性
+      min_facts: 1             # 少于该条数时门禁视为「清单不足以支撑判定」而不作结论（P1 用）
+      max_flag: 12             # 单文档最多报多少条可疑引用（P1 用，避免刷屏打回）
+      max_facts: 120           # 清单条目上限：超出即截断并在状态里记 derive_error=truncated:N
+      budget_chars: 6000       # 无窗口上限（云端大模型）时投影块的字符上限
+      budget_ratio: 0.35       # 有窗口上限时按「代码库现状」预算的比例分摊
+      inject_new: true         # 是否投影 ④ 层（上游声明为新增的目标路径，无 ID、不可当既有证据）
   stage_catalog:
   - id: research
     name: Research · 需求调研
     label: 需求调研
     kind: doc
     execution_mode: self
+    # 待确认事项归属：requirement = 需求级（2026-12-01 诊断：换代码库绑定可绕过
+    # pending 门禁——11-20 两次「分钟级成功重跑」都是拦 A 绑定后跑 B 绑定）。
+    # 需求级归属下，同需求任一绑定的 research 待确认项未人工确认前，所有绑定
+    # 都不能运行 / 确认 research；人工确认痕跨绑定合并池（任一绑定确认即算确认）。
+    # 默认（未声明）为 codebase：只看当前绑定的产出，多绑定互不干扰。
+    pending_scope: requirement
     provider: vllm
     model: chat
     # 断言级自查（最小 loop 的 R2）：R1 起草后，用代码库事实断言表对结论逐条核对
@@ -110,6 +147,9 @@ sdlc:
     skills:
     - prime-codebase
     - ast-grep
+    # 公域素材：运行前抓取真实图片 / 动图并注入清单，产出可引用（正文 forge-media:<id>）。
+    # 抓取规格（检索词 / 数量 / 尺寸门限）在该 skill 的 front-matter 里，改策略不用改代码。
+    - media-harvest
     doc_type: research
     accept_role: 需求分析师 / 技术负责人
     acceptance:
@@ -143,7 +183,11 @@ sdlc:
     kind: doc
     execution_mode: self
     provider: vllm
-    model: chat-nothink
+    # 规划要判「规模档位（Epic/Feature/BugFix）」与「现状/缺口」——这是纯推理判断，
+    # 用免思考档（chat-nothink）时模型倾向于顺着模板填空，规模评估与缺口结论经常
+    # 与调研事实脱节。改用思考档（chat）；代价是单次耗时上升，若逼近执行器 wall
+    # 上限（FORGE_EXECUTOR_TIMEOUT=1800s）可改回 chat-nothink 并同步放宽超时。
+    model: chat
     roles:
     - product_designer
     skills:
@@ -155,17 +199,22 @@ sdlc:
     accept_role: 产品经理 / 业务方
     acceptance:
     - 已结合关联代码库做现状分析（定位 / 技术栈 / 既有能力与缺口）
+    - 现状分析里点名的既有模块 / 服务 / 文件都出自系统注入的《代码事实清单》；清单之外的名称须写成「新增」或标注「需代码核对」，不得凭空给出路径 / 行号当作既有代码
     - 现状与改动点已用流程图（现状）/ 时序图（改动点）可视化说明（Mermaid）
     - 需求背景、目标、用户场景清晰可执行
     - 已做规模评估（Epic/Feature 还是 BugFix/Enhancement）
     - 功能边界、约束、优先级明确
-    - 业务语言纪律（全文档适用，唯一例外见下）：方案、需求规划、功能清单、边界、优先级、验收项、待确认事项、已确认事项、确认结论均须用业务语言描述，禁止出现具体实现类名（如以 Util / Helper / Task / Job / Service 结尾的「具体类名」`YeshangCardPayService`）/ 方法名 / 字段名 / 枚举值（如 optType=11）/ 具体加解密或签名算法名（如 DES / MD5 / GZip / Base64）/ 框架内部组件名；唯一例外是「代码库现状分析」章节可点名既有技术栈与框架（如 Java / Spring / XXL-JOB）以及**高层业务概念层**的模块 / 服务 / 页面（如「支付服务」「订单模块」「收银台页面」）作为事实定位——但不得写出具体实现类名、方法名、字段名、枚举值或具体算法名（如 DES / MD5 / GZip / Base64 / CompletableFuture / ThreadPool.run() / payment.attach），也不得指定新建类库；台账已确认的跨系统契约接口名（如 /pos/pay）可引用，但不得自行新增技术细节。⚠️ 注意：「现状分析」允许的是**概念层**的技术栈 / 模块 / 服务（如「支付服务」「Java/Spring」），**不是**具体代码标识符；若现状分析里出现 `YeshangCardPayService` / `CompletableFuture` / `payment.attach` / `optType=11` / `DES` / `MD5` 这类具体标识符，仍属违规。违反上述禁令的产出视为不合格。
+    - 业务语言纪律（全文档适用，唯一例外见下）：方案、需求规划、功能清单、边界、优先级、验收项均须用业务语言描述，禁止出现具体实现类名（如以 Util / Helper / Task / Job / Service 结尾的「具体类名」`YeshangCardPayService`）/ 方法名 / 字段名 / 枚举值（如 optType=11）/ 具体加解密或签名算法名（如 DES / MD5 / GZip / Base64）/ 框架内部组件名；例外一是「代码库现状分析」章节可点名既有技术栈与框架（如 Java / Spring / XXL-JOB）以及**高层业务概念层**的模块 / 服务 / 页面（如「支付服务」「订单模块」「收银台页面」）作为事实定位——但不得写出具体实现类名、方法名、字段名、枚举值或具体算法名（如 DES / MD5 / GZip / Base64 / CompletableFuture / ThreadPool.run() / payment.attach），也不得指定新建类库；台账已确认的跨系统契约接口名（如 /pos/pay）可引用，但不得自行新增技术细节。⚠️ 注意：「现状分析」允许的是**概念层**的技术栈 / 模块 / 服务（如「支付服务」「Java/Spring」），**不是**具体代码标识符；若现状分析里出现 `YeshangCardPayService` / `CompletableFuture` / `payment.attach` / `optType=11` / `DES` / `MD5` 这类具体标识符，仍属违规。例外二是**澄清留痕区**（待确认事项 / 已确认事项 / 确认结论）：这三块是决策留痕而非方案正文，允许在业务表述之后以括号附注技术锚点（如「美团提货券（券类型码 57）」「优惠金额计算（字段 salePrice）」），不判违规；但整条只有标识符罗列、没有任何业务表述时仍属违规，方案正文（含现状分析之外的各章节）引用同类锚点也不构成豁免。另注意业务名词本身不是实现标识符——像「美团提货券」「售后回调」「拆单支付」这类券种 / 单据 / 业务动作名称属于业务语言，不得判为违规。违反上述禁令的产出视为不合格。
     - 当绑定多个代码库且开启跨系统契约台账时，规划方案须严格对齐台账投影中的「已确认（confirmed）」跨系统契约条目（直接采用，不得自行偏离）；台账存在未闭环（draft / conflict）条目时须先在账本面板归并 / 裁决 / 确认全部条目，否则方案缺乏对齐基准则不可作为下游基线
     required_sections:
     - id: status_analysis_with_diagram
       match: 现状分析|现状流程图|mermaid
       must_contain: mermaid
       guidance: 缺「代码库现状分析」章节或其中未含 Mermaid 图：第一部分须为《代码库现状分析》，且至少含「现状流程图（flowchart）」一张 ```mermaid 代码块（改动时序图也建议一并给出）
+    - id: scale_assessment
+      match: 规模评估|需求规模|规模判定
+      must_contain: Epic|Feature|BugFix|Enhancement|功能增强|缺陷修复|新功能
+      guidance: 缺《需求规模评估》章节：须明确判定为 Epic / Feature / BugFix / Enhancement 之一或组合（如「Feature + Enhancement」），并给出一句判定依据（影响面大小 / 是否新建能力 / 是否需拆多个故事）；该结论决定后续故事拆分与评审深度
     require_ledger_confirmed: true
   - id: design
     name: Design · 设计
@@ -191,6 +240,7 @@ sdlc:
     acceptance:
     - 已基于已确认的规划文档做方案设计
     - 含代码分析报告（现状切入点 / 改动范围）
+    - 代码分析报告与关键改动点里的既有代码引用（路径 / 行号 / 符号）都能在系统注入的《代码事实清单》中找到原文；清单外的引用只有两种合法写法：写明「新增」并给出完整目标路径，或在《待确认事项》里标「需代码核对」
     - 含接口契约、数据模型、关键改动点、风险与回滚
     - 含前端多端原型设计（Web 页面 / 小程序页面 / Android / iOS，及按需扩展的其它端）
     - 前端原型已与后端接口契约对齐，并在待确认事项中列出需用户拍板的关键决策
@@ -239,6 +289,7 @@ sdlc:
     accept_role: 开发负责人 / Reviewer
     acceptance:
     - 已按已确认的技术方案完成代码修改
+    - 改动落点与《代码事实清单》/ 技术方案一致：既有文件的相对路径未被凭空改写，方案声明为「新增」的文件确按该路径创建
     - 本地构建 / 编译通过（无新增报错）
     - 改动与技术方案一致，未擅自扩大范围
     - 关键逻辑有注释或单测支撑
@@ -291,6 +342,14 @@ sdlc:
     - id: regression_risk
       match: 回归风险
       guidance: 缺回归风险章节：列出本次改动可能影响的既有功能点，供测试阶段重点覆盖
+    # 结论值门禁（判据唯一源 stage_verdict.evaluate_verdict）：`must_contain` 里的
+    # 「不通过」是**形态**约束——一份结论写着「不通过」的报告照样能满足它。这里读结论的**值**：
+    # 判「不通过」不得按「已通过」确认；「有条件通过」不拦但作为告警回传（条件清单在报告里）。
+    # 确需放行时走 accept_verdict 带责确认（留痕 verdict_ack）。
+    verdict_policy:
+      section: 综合评审结论|评审结论
+      fail_values: [不通过]
+      warn_values: [有条件通过]
     phases:
     # 两个子阶段互不依赖（都只读同一份被评审变更），声明 needs: [] 让它们并发执行；
     # 正文仍按声明顺序落稿（静态审查在前、业务逻辑审查在后），不会因并发写乱文档。
@@ -337,6 +396,14 @@ sdlc:
     - id: failures
       match: 失败项|阻塞|问题清单
       guidance: 缺失败项与阻塞：逐条列出失败用例、报错信息、阻塞原因与影响，并标注是否阻塞级（阻塞级须在整体结论中说明是否可发布）
+    # 结论值门禁（判据唯一源 stage_verdict.evaluate_verdict）：章节契约只校「有没有执行结果章节」，
+    # 这里读**通过率的值**。分母为 0 时产出按约定写「未执行」而不是 0%——没有执行记录就没有
+    # 达标依据，不能因为「没写 0%」就当成通过。多处通过率（单测 / 集成 / 各端）取最低，
+    # 避免用高分维度掩盖短板。确需放行时走 accept_verdict 带责确认（会留痕）。
+    verdict_policy:
+      section: 执行结果|执行概览|执行摘要|测试结果
+      min_pass_rate: 90
+      rate_absent_fail_text: 未执行
     phases:
     - role: test_architect
       label: 测试架构

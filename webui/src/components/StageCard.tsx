@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Play, Check, RotateCcw, Pencil, Save, Maximize2, Lock, Loader2, AlertTriangle, Cpu, Settings2, ArrowDown, FileText, Sparkles, Download, FolderGit2, Wrench, Boxes, BookMarked, Wand2, Scale } from "lucide-react";
 import { cn, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
+import { replaceMermaidBlock } from "../lib/mermaidDoc";
 import { stageLabel, parallelSystemChips } from "../lib/stageView";
 import { deriveStageState } from "../lib/stageState";
 import { runNotice } from "../lib/runStatus";
@@ -29,6 +30,34 @@ function fmtTokens(n?: number): string {
   if (v >= 10000) return `${(v / 1000).toFixed(1)}k`;
   return v.toLocaleString("en-US");
 }
+
+// 门禁阻塞项 → 可执行动作文案：把「拦了什么」补成「第一步做什么」。
+// 与 useStageActions.ts 的 409 弹窗文案同源（同一批 blocked_by），保证看板常驻徽章
+// 与点击确认后的弹窗说同一句话，不让用户先看到「N 项阻塞」再看到另一套说法。
+const GATE_ACTION_HINTS: Record<string, string> = {
+  interaction_ledger: "去「跨系统交互契约台账」面板逐条确认未闭环条目",
+  ledger_provisional: "先跑完尚未调研的绑定系统，台账定稿后自动放行",
+  research_interaction_format: "回到 Research 补齐跨代码库交互专章与表格后重新确认",
+  research_sections: "按章节契约补齐缺失章节后重新确认",
+  stage_verdict: "修复不达标的产出后重跑，或带责放行（留痕）",
+  contract_regression: "把实现补回去，或在台账里把契约修订成代码里真实的接口",
+  build_change: "重跑构建阶段（git 工作区零变更不可豁免）",
+  code_fact_alignment: "重跑本阶段：驳回意见已带真实行号定位表，引用照代码事实清单抄；确需保留则带责放行",
+  reflection_stale: "重新反思一次以基于当前产出重判",
+  reflection_unmet: "修复未达标项后重跑，或带责豁免",
+};
+
+function gateActionHint(blockers: GateResult["blockers"]): string {
+  const hints: string[] = [];
+  for (const b of blockers ?? []) {
+    const key = b?.blocked_by;
+    if (key && GATE_ACTION_HINTS[key]) hints.push(GATE_ACTION_HINTS[key]);
+  }
+  // 去重保序，最多列 3 条动作，避免悬停提示变长文
+  const uniq = [...new Set(hints)].slice(0, 3);
+  return uniq.join("；") || "详见门禁结论";
+}
+
 
 // 控制台展示「实时产出」+「思考过程」（可折叠）。思考过程由后端以独立 thought 事件透传，
 // 不计入草稿正文。兼容兜底：剥离流中可能残留的 «THINK» / «OUT» 分隔标记（旧后端注入）。
@@ -399,7 +428,7 @@ export function StageCard({
   // 节点门禁结论三态（可见性，不改变按钮禁用）：后端 gate-results 端点已按指纹标 fresh。
   // 只在 scope=confirm 时展示；fresh&&passed 才是「通过」，失配一律「已过期」，无结论不显示。
   // 这样避免「绿灯但点下去被 409 拦」——前端不自行判定可确认性，后端才是裁决者。
-  const gateTone: { text: string; tone: "ok" | "warn" | "neutral"; title: string } | null = (() => {
+  const gateTone: { text: string; tone: "ok" | "warn" | "neutral"; title: string; firstAction?: string } | null = (() => {
     if (!gateResult || gateResult.scope !== "confirm") return null;
     const blockers = gateResult.blockers ?? [];
     if (!gateResult.fresh) {
@@ -411,8 +440,12 @@ export function StageCard({
         title: `执行节点于 ${gateResult.evaluated_at ?? "—"} 判定本阶段门禁全部通过` };
     }
     const names = blockers.map((b) => b.detail || b.code || b.blocked_by || "阻塞").slice(0, 3);
+    const action = gateActionHint(blockers);
+    // 第一条动作同时落在可见文案上——只放 title 等于「悬停才看得到」，用户常驻看到
+    // 「3 项阻塞」却不知道该干什么，正是拦截命中率长期偏低的交互成因。
     return { text: `节点门禁·${blockers.length} 项阻塞`, tone: "warn",
-      title: `执行节点判定尚有阻塞：${names.join("、") || "详见门禁结论"}` };
+      title: `执行节点判定尚有阻塞：${names.join("、") || "详见门禁结论"}。下一步：${action}`,
+      firstAction: action === "详见门禁结论" ? undefined : action.split("；")[0] };
   })();
   // 上一阶段（上游）仍未确认的待确认事项计数：确认本阶段前的门禁（后端 confirm_stage
   // 同款校验，409 兜底）。按「每阶段只展示自己的待确认 / 已确认事项」原则，这里只把计数
@@ -775,6 +808,16 @@ export function StageCard({
                 </span>
                 <span className="ml-2 text-muted-foreground">{runInfo.detail}</span>
               </div>
+              {/* 「产出未生效」必须自带出口：提示指向的问题就在这里解决（对比后采用），
+                  只写一句警告而不给点开的地方，用户只能自己去翻「历史版本」碰运气。 */}
+              {runInfo.kind === "conflict" && requirementId && (
+                <Button
+                  variant="outline" size="xs" className="ml-auto shrink-0"
+                  onClick={() => setRevisionOpen(true)}
+                >
+                  查看待决版本
+                </Button>
+              )}
             </div>
           )}
           {/* 需重跑的详细原因（上游 / 需求变更来源）属于修饰信息，单独展示，不改写主状态名 */}
@@ -930,6 +973,12 @@ export function StageCard({
                         pendingItems={stage.pending_items}
                         confirmedItems={stage.confirmed_items}
                         onAdoptPending={(t, inp) => onConfirmPending?.(t, inp)}
+                        onMermaidSave={(oldBlock, nextChart) => {
+                          // 在当前产出里定位替换该围栏块，走既有 handleSave（saveDraft →
+                          // 版本链 manual 留痕 / 反思标 stale / 下游标 stale 全部同源生效）。
+                          const next = replaceMermaidBlock(shownContent, oldBlock, nextChart);
+                          if (next != null) onSave(next);
+                        }}
                       />
                     </div>
                   )}
@@ -945,6 +994,10 @@ export function StageCard({
                     pendingItems={stage.pending_items}
                     confirmedItems={stage.confirmed_items}
                     onAdoptPending={(t, inp) => onConfirmPending?.(t, inp)}
+                    onMermaidSave={(oldBlock, nextChart) => {
+                      const next = replaceMermaidBlock(content ?? "", oldBlock, nextChart);
+                      if (next != null) onSave(next);
+                    }}
                   />
                 </div>
               )}
@@ -1528,9 +1581,16 @@ export function StageCard({
             {/* 节点门禁结论三态：只做可见性提示，不改变确认按钮的禁用逻辑（后端才是裁决者）。
                 无结论不显示；fresh&&passed=通过，fresh&&阻塞=有阻塞，失配=已过期。 */}
             {gateTone && (
-              <Badge tone={gateTone.tone} title={gateTone.title}>
-                {gateTone.tone === "ok" ? "✓ " : gateTone.tone === "warn" ? "⚠ " : "○ "}{gateTone.text}
-              </Badge>
+              <span className="inline-flex flex-wrap items-center gap-1.5">
+                <Badge tone={gateTone.tone} title={gateTone.title}>
+                  {gateTone.tone === "ok" ? "✓ " : gateTone.tone === "warn" ? "⚠ " : "○ "}{gateTone.text}
+                </Badge>
+                {gateTone.firstAction && (
+                  <span className="text-[11px] text-fg-3" title={gateTone.title}>
+                    下一步：{gateTone.firstAction}
+                  </span>
+                )}
+              </span>
             )}
 
             {/* 确认 / 重新确认：按当前是否已确认为切换；所有阶段统一受「本阶段待确认事项是否全部确认」门禁；

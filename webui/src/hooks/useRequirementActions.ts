@@ -19,6 +19,8 @@ type Push = (m: string, k?: "ok" | "err" | "info") => void;
 
 export interface RequirementActionsDeps {
   selectedId: string | null;
+  /** 清掉看板选中态：归档当前需求后调用，避免看板停留在已隐藏的需求上（幽灵看板） */
+  clearSelection: () => void;
   /** 当前系统作用域：重置需求后按同一作用域刷新台账，保持与重置前一致的视角 */
   currentCodebaseId: string | null;
   requirements: Requirement[];
@@ -36,7 +38,7 @@ export interface RequirementActionsDeps {
 
 export function useRequirementActions(deps: RequirementActionsDeps) {
   const {
-    selectedId, currentCodebaseId, requirements, setRequirements, setSummaries,
+    selectedId, clearSelection, currentCodebaseId, requirements, setRequirements, setSummaries,
     loadRequirement, refreshRequirements, refreshMeta,
     refreshStages, refreshLedger, refreshCodebases, push,
   } = deps;
@@ -77,8 +79,9 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
   const saveRequirementById = async (
     id: string, title: string, content: string,
     references?: RequirementReference[], collaborators?: string[],
+    lifecycle?: { owner?: string; priority?: string; due?: string; status?: string; closed_reason?: string },
   ) => {
-    const updated = await api.updateRequirement(id, title, content, references, collaborators);
+    const updated = await api.updateRequirement(id, title, content, references, collaborators, lifecycle);
     setRequirements((prev) =>
       prev.map((m) =>
         m.id === id
@@ -90,6 +93,11 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
               doc_name: updated.doc_name ?? null,
               references: (updated.references as RequirementReference[]) ?? references ?? m.references ?? [],
               collaborators: (updated.collaborators as string[]) ?? collaborators ?? m.collaborators ?? [],
+              owner: updated.owner,
+              priority: updated.priority,
+              due: updated.due,
+              status: updated.status,
+              closed_reason: updated.closed_reason,
               updated_at: updated.updated_at,
             }
           : m,
@@ -203,6 +211,37 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
     }
   };
 
+  // 关闭需求：status=closed（保留在列表，可筛选「已关闭」；与归档不同，不隐藏）
+  const closeRequirement = async (id: string, reason?: string) => {
+    const updated = await api.setRequirementStatus(id, { status: "closed", closed_reason: reason });
+    setRequirements((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, status: updated.status, closed_reason: updated.closed_reason } : m)),
+    );
+    push("需求已关闭", "ok");
+  };
+
+  // 重开需求：status=closed → open（关闭是双行道，不能让「关闭」变成单行道）
+  const reopenRequirement = async (id: string) => {
+    const updated = await api.setRequirementStatus(id, { status: "open" });
+    setRequirements((prev) =>
+      prev.map((m) => (m.id === id ? { ...m, status: updated.status, closed_reason: updated.closed_reason } : m)),
+    );
+    push("需求已重开", "ok");
+  };
+
+  // 归档需求（软删）：从列表隐藏，可在回收站恢复
+  const archiveRequirement = async (id: string, reason?: string) => {
+    await api.archiveRequirement(id, reason);
+    setRequirements((prev) => prev.filter((m) => m.id !== id));
+    setSummaries((prev) => prev.filter((s) => s.id !== id));
+    setEditDialogId(null);
+    // 归档的若是当前看板需求，必须清掉选中态——软删数据还在会被继续显示运行，
+    // 但列表里已找不到它，形成「幽灵看板」。清掉后回首页概览。
+    if (id === selectedId) clearSelection();
+    await refreshMeta();
+    push("需求已归档（可在侧栏回收站恢复）", "ok");
+  };
+
   return {
     createOpen, setCreateOpen,
     editDialogId, setEditDialogId, editDialogReq,
@@ -216,5 +255,8 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
     handleResetClick,
     closeResetDialog,
     handleResetOutputs,
+    closeRequirement,
+    reopenRequirement,
+    archiveRequirement,
   };
 }

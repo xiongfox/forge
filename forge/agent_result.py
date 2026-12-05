@@ -54,6 +54,34 @@ class ResultConflict(ValueError):
     """任务已有终态，且本次提交来自另一次执行。"""
 
 
+# 门禁阻塞项的展示上限（与 LoopForge gatemcp 的 findings `maxItems: 50` 对齐）。
+# 执行面自由拼装 blockers，不设限的话一次跑飞能把上千条写进库、再灌满前端列表。
+MAX_GATE_BLOCKERS = 50
+
+
+def cap_blockers(blockers: Any) -> List[Any]:
+    """把阻塞项裁到上限内，**超限必须显式说出来**。
+
+    为什么不用「静默截断」：界面会显示「共 50 个问题」，而实际 300 个——这是编数，
+    比不展示更糟（用户会以为改完 50 个就干净了）。所以超限时保留前 N 条，再追加一条
+    说明项，让「还有没列出来的」这件事本身可见。
+
+    非 dict 元素原样保留（历史数据里存在纯字符串 blocker，改类型会让老记录渲染崩）。
+    """
+    rows = list(blockers or [])
+    if len(rows) <= MAX_GATE_BLOCKERS:
+        return rows
+    kept = rows[:MAX_GATE_BLOCKERS]
+    kept.append({
+        "text": (f"另有 {len(rows) - MAX_GATE_BLOCKERS} 条阻塞项未列出"
+                 f"（单阶段上限 {MAX_GATE_BLOCKERS} 条），完整内容见执行日志。"),
+        "truncated": True,
+    })
+    logger.warning("门禁阻塞项超过上限：%d 条，已截断到 %d 条",
+                   len(rows), MAX_GATE_BLOCKERS)
+    return kept
+
+
 def _check_requirement(record: Dict[str, Any], expected: str, what: str) -> None:
     actual = norm_mid((record or {}).get("requirement_id") or "")
     if actual != expected:
@@ -286,6 +314,12 @@ async def apply_result(db, task: dict, payload: dict) -> Dict[str, Any]:
         _check_requirement(rec, requirement_id, "运行记录")
         await run_store.upsert_run(dict(rec))
     applied["runs"] = len(runs)
+    # 冲突是**服务端**判出来的（执行面不知道别人已经跑过），回填到本次运行记录上，
+    # 让「跑了但产出没进正文」这件事在运行维度可见（前端读 last_run.result_conflicts）。
+    # 执行面没上报运行记录时不 patch：不为补一个计数虚构一条只有 attempt_no 的残缺记录。
+    if conflicts:
+        await run_store.patch_run(
+            str(task.get("attempt_no") or ""), {"result_conflicts": len(conflicts)})
 
     # ---- ③ 评审发现 ----
     findings_map = writes.get("review_findings") or {}
@@ -315,20 +349,27 @@ async def apply_result(db, task: dict, payload: dict) -> Dict[str, Any]:
     # ---- ⑤ 门禁结论（只存结论，服务端不再算）----
     gate = payload.get("gate")
     if isinstance(gate, dict):
-        await db.save_gate_result(
+        saved = await db.save_gate_result(
             requirement_id,
             str(task.get("stage") or ""),
             str(task.get("codebase_id") or ""),
             bool(gate.get("passed")),
-            list(gate.get("blockers") or []),
+            cap_blockers(gate.get("blockers")),
             str(gate.get("evaluated_at") or datetime.now().isoformat()),
             str(gate.get("node_id") or task.get("lease_owner") or ""),
             gate.get("config_version"),
             gate.get("code_version"),
             input_fingerprint=gate.get("input_fingerprint"),
             scope=gate.get("scope"),
+            execution_id=execution_id,
         )
-        applied["gate"] = 1
+        # 迟到的旧结论被丢弃：本次上报不算数，但**不报错**——执行体本身没错，
+        # 只是它算的那份输入已经不是最新的了。库里留的是新结论。
+        if saved.get("discarded"):
+            applied["gate"] = 0
+            applied["gate_discarded"] = 1
+        else:
+            applied["gate"] = 1
 
     # ---- ⑤b 本地操作返回值（review_collect / ledger_recheck / reference_refresh）----
     # 这三类不改写产出正文，结果挂在执行任务上供调用方读取（GET /api/agent/tasks/{id}）。

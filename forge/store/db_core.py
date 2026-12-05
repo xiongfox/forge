@@ -1,7 +1,9 @@
 """ForgeDB 核心：连接 / 查询原语 / schema。"""
 
+import asyncio
 import os
 import logging
+import random
 
 from typing import (
     Dict,
@@ -19,6 +21,19 @@ from .common import (
 )
 
 logger = logging.getLogger(__name__)
+
+# SurrealDB 事务冲突的错误文案（不同版本措辞略有差异，统一按短语匹配）。
+# 只匹配「事务级冲突」，不匹配任何业务错误：误判的代价是多重试几次无副作用的查询，
+# 漏判的代价是丢一份产出。
+_CONFLICT_HINTS = (
+    "read or write conflict",
+    "failed to commit transaction",
+    "this transaction can be retried",
+)
+
+# 冲突重试次数：并发窗口是毫秒级，3 次指数退避（50/100/200ms + 抖动）已远超实际需要；
+# 再多就说明库存层面有问题，应该让调用方看到错误而不是无限重试。
+_CONFLICT_RETRIES = 3
 
 class ForgeDBCore:
     """连接管理、查询原语与 schema 初始化。"""
@@ -58,21 +73,54 @@ class ForgeDBCore:
             or isinstance(e, OSError)
         )
 
-    async def _exec(self, fn):
+    @staticmethod
+    def _is_conflict_error(e: Exception) -> bool:
+        """是否 SurrealDB 的**事务级**读/写冲突（可安全重试的那类失败）。
+
+        现象：并发写同一批记录时（典型：阶段级并行后，两个系统/两个阶段同时写回
+        产出），后提交的事务被服务端拒绝，报
+        `Failed to commit transaction due to a read or write conflict. This
+        transaction can be retried`。
+
+        为什么必须在这里吸收：它**不是**业务错误，那次事务整体未提交，所以重试
+        不产生重复副作用；但若上抛，控制面直接 500，而此时版本链的 revision 已经
+        落库（`_attach_revision` 先写版本、再写状态），结果是「有产出、没状态」——
+        用户在另一侧完全看不到这份产出，且 pending / 门禁都按「没跑过」算。
+        （实测：售后系统的 research 就这样从 stage_states 里消失，只剩版本链。）
+        """
+        msg = str(e).lower()
+        return any(h in msg for h in _CONFLICT_HINTS)
+
+    async def _exec(self, fn, *, conflict_retries: int = _CONFLICT_RETRIES,
+                    conflict_backoff: float = 0.05):
         """执行一次 DB 操作（fn 接收 db 并返回协程）。
 
-        连接层错误时重置连接并重连重试一次，保留原「每次调用都重连」的容错性，
-        同时把高频读写的连接开销从 O(调用数) 降到 O(1 次连接)。
+        两类瞬时错误在此吸收，其它异常原样上抛：
+        - 连接层错误（断连 / 关闭）：重置连接后重试**一次**（保持历史语义）；
+        - 事务冲突（并发写同一批记录）：指数退避重试，最多 `conflict_retries` 次。
+        两者都不改变调用的幂等前提：失败的事务没有生效，重试等价于「第一次没发生」。
         """
-        try:
-            db = await self._get_client()
-            return await fn(db)
-        except Exception as e:
-            if self._is_conn_error(e):
-                self._connected = False
+        conn_retried = False
+        conflicts = 0
+        while True:
+            try:
                 db = await self._get_client()
                 return await fn(db)
-            raise
+            except Exception as e:
+                if self._is_conn_error(e) and not conn_retried:
+                    conn_retried = True
+                    self._connected = False
+                    continue
+                if conflicts < conflict_retries and self._is_conflict_error(e):
+                    conflicts += 1
+                    # 抖动是必要的：两个并发写同时醒来会再次撞在一起，
+                    # 固定退避等于把冲突变成周期性重放。
+                    delay = conflict_backoff * (2 ** (conflicts - 1)) * (0.5 + random.random())
+                    logger.warning("DB 事务冲突，第 %d 次重试（%.0fms 后）：%s",
+                                   conflicts, delay * 1000, str(e)[:100])
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
     @staticmethod
     def _rid_obj(rid) -> RecordID:
@@ -166,7 +214,9 @@ class ForgeDBCore:
             # 不属于任何单个供应商的全局开关。理由见 store/db_providers.py 模块头。
             await db.query("DEFINE TABLE IF NOT EXISTS providers SCHEMALESS;")
             await db.query("DEFINE TABLE IF NOT EXISTS provider_settings SCHEMALESS;")
-            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks / roles / config_snapshots / providers / provider_settings 表就绪")
+            # 效果度量基线：按 scope 存一份累计快照 + 打基线时间，供「基线以来」增量对比
+            await db.query("DEFINE TABLE IF NOT EXISTS metric_baselines SCHEMALESS;")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks / roles / config_snapshots / providers / provider_settings / metric_baselines 表就绪")
             self._schema_ready = True
         except Exception as e:
             logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")

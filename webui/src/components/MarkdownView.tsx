@@ -1,16 +1,149 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, FileText, Link2 } from "lucide-react";
+import { Check, FileText, ImageOff, Link2, Loader2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { segmentPending, type PendingSectionSegment } from "../lib/pendingDisplay";
+import { buildMermaidBlockMap } from "../lib/mermaidDoc";
 import { PendingItemCard } from "./PendingItemCard";
+import { Button } from "./ui";
 import { Mermaid } from "./Mermaid";
+import { getToken } from "../lib/api";
 import type { RequirementReference, PendingItem } from "../lib/api";
 
 // react-markdown v9 的 MarkdownHooks 把 remarkPlugins 放进 useEffect 依赖；每次渲染传
 // 新数组会让整篇文档重新 parse。SSE 每个 chunk 触发一次父级重渲染 → O(chunks × doc)。
 const REMARK_PLUGINS = [remarkGfm];
+
+// 正文图片（Markdown `![alt](src)`）：两种来源分开对待。
+//
+// 1. `forge-media:<asset_id>` —— 阶段运行前由系统从公域抓取并落库的真实素材
+//    （见 forge/media_service.py）。地址改写成 `/api/media/<id>` 取二进制；
+//    图注显示 alt（内含系统注入的来源域名），读者可回溯原始页面。
+// 2. 其它地址 —— 历史产出 / 人工编辑留下的直链或相对路径，多为模型编造
+//    （如 placeholder_front.jpg）。裸 <img> 加载失败时浏览器只丢一个破图标 + alt，
+//    读者分不清「文档本来就没配图」与「查看器坏了」，所以统一兜底成缺图说明条。
+const FORGE_MEDIA_PREFIX = "forge-media:";
+
+// react-markdown 默认的 urlTransform 只认 http/https/mailto/tel 等已知协议，
+// 自定义的 `forge-media:` 会被清成空串（图变一张空图）。这里放行自己的前缀，
+// 其余一律交给默认实现——安全边界不因为多了一个前缀而放宽。
+const urlTransform = (url: string): string =>
+  url.startsWith(FORGE_MEDIA_PREFIX) ? url : defaultUrlTransform(url);
+
+// 素材二进制必须走「带鉴权的 fetch → blob URL」：
+// `<img src="/api/media/x">` 发不出 Authorization 头，而 /api 全局受会话保护 → 一律 401。
+// 按内容寻址（id = 内容哈希）意味着同一 id 的字节永不变化，所以模块级缓存可以长期复用。
+// 刻意不 revokeObjectURL：revoke 会让已渲染的 <img> 变成空图；几十张图的 blob
+// 常驻内存（几十 MB 上限）是这个页面的可控代价。
+const mediaBlobCache = new Map<string, string>();
+const mediaInflight = new Map<string, Promise<string>>();
+
+function loadMediaBlob(assetId: string): Promise<string> {
+  const hit = mediaBlobCache.get(assetId);
+  if (hit) return Promise.resolve(hit);
+  const pending = mediaInflight.get(assetId);
+  if (pending) return pending;
+  const task = (async () => {
+    const token = getToken();
+    const r = await fetch(`/api/media/${encodeURIComponent(assetId)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const url = URL.createObjectURL(await r.blob());
+    mediaBlobCache.set(assetId, url);
+    return url;
+  })();
+  mediaInflight.set(assetId, task);
+  // 失败后从 inflight 摘掉，下次渲染可以重试（不缓存失败态：素材可能是稍后才落库的）
+  task.catch(() => undefined).finally(() => mediaInflight.delete(assetId));
+  return task;
+}
+
+function DocImage({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
+  const raw = typeof src === "string" ? src.trim() : "";
+  const isForgeMedia = raw.startsWith(FORGE_MEDIA_PREFIX);
+  // 素材 id 只允许字母数字与 -_（与服务端 media_rid 的白名单一致），其它一律当直链
+  const assetId = isForgeMedia ? raw.slice(FORGE_MEDIA_PREFIX.length) : "";
+  const [mediaUrl, setMediaUrl] = useState<string | null>(
+    () => (isForgeMedia && assetId ? mediaBlobCache.get(assetId) ?? null : null),
+  );
+  // 一开始不知道能否加载：先尝试请求，onError 后再切成说明块（避免每次渲染都闪现占位）。
+  const [failed, setFailed] = useState(!raw || (isForgeMedia && !assetId));
+  // SSE 流式刷新 / 人工编辑会让同一位置的图片换地址：组件实例被复用，失败态必须跟着地址重置，
+  // 否则「先失败、后改对」的图片永远停在缺图提示上。
+  useEffect(() => {
+    if (!raw) {
+      setFailed(true);
+      return;
+    }
+    if (!isForgeMedia) {
+      setFailed(false);
+      return;
+    }
+    if (!assetId) {
+      setFailed(true);
+      return;
+    }
+    let alive = true;
+    setFailed(false);
+    setMediaUrl(mediaBlobCache.get(assetId) ?? null);
+    loadMediaBlob(assetId)
+      .then((u) => { if (alive) setMediaUrl(u); })
+      .catch(() => { if (alive) setFailed(true); });
+    return () => { alive = false; };
+  }, [raw, isForgeMedia, assetId]);
+
+  const requestSrc = isForgeMedia ? mediaUrl : raw;
+  // 素材还在拉取中：给骨架而不是破图
+  if (isForgeMedia && !failed && !requestSrc) {
+    return (
+      <span className="my-3 flex items-center gap-2 rounded-lg border border-dashed border-border bg-muted/30 px-3 py-6 text-[12px] text-muted-foreground">
+        <ImageOff className="h-3.5 w-3.5 shrink-0 opacity-50" aria-hidden />
+        <span className="truncate">图片加载中…{alt ? `（${alt}）` : ""}</span>
+      </span>
+    );
+  }
+  if (failed) {
+    // 用 span 而非 div：react-markdown 会把独占一行的图片包进 <p>，块级元素嵌在 <p> 里
+    // 会触发出错（DOM 非法）。display:flex 让 span 表现为块级，排版效果一致。
+    return (
+      <span
+        title={raw ? `原始地址：${raw}` : "文档未给出图片地址"}
+        className="my-2 flex items-center gap-2 rounded-lg border border-dashed border-border bg-muted/40 px-3 py-1.5 text-[12px] leading-5 text-muted-foreground"
+      >
+        <ImageOff className="h-3.5 w-3.5 shrink-0" aria-hidden />
+        <span className="shrink-0 font-medium text-foreground">图片不可用</span>
+        <span className="truncate">{alt || "未命名图片"}</span>
+        {raw && (
+          <span className="ml-auto hidden shrink-0 truncate font-mono text-[11px] opacity-70 sm:inline">
+            {raw}
+          </span>
+        )}
+      </span>
+    );
+  }
+  const img = (
+    <img
+      src={requestSrc ?? undefined}
+      alt={alt || ""}
+      title={title}
+      loading="lazy"
+      onError={() => setFailed(true)}
+      className="max-w-full rounded-lg border border-border"
+    />
+  );
+  if (!isForgeMedia) return <span className="my-3 block">{img}</span>;
+  // 素材必须带出处：来源域名由系统注入的 alt 承载（不是模型自由发挥）
+  return (
+    <span className="my-3 block">
+      {img}
+      {alt && (
+        <span className="mt-1 block text-[11px] leading-4 text-muted-foreground">{alt}</span>
+      )}
+    </span>
+  );
+}
 
 // Markdown 渲染样式：prose + 代码块深色 + 表格描边。
 // 支持引用芯片：正文中的 [文字](ref:<id>) 渲染为可点击芯片——外部链接新标签页打开，
@@ -22,18 +155,23 @@ export const MarkdownView = memo(function MarkdownView({
   onAdoptPending,
   pendingItems,
   confirmedItems,
+  onMermaidSave,
 }: {
   content: string;
   className?: string;
   references?: RequirementReference[];
   // 正文「待确认事项 / 已确认事项」章节内联采纳入口：未确认且含建议的事项，一键采纳（沿用建议原文确认）。
   // 不传则不渲染采纳按钮（如需求文档 / 全屏预览等只读场景）。
-  onAdoptPending?: (text: string, input?: string) => void;
+  onAdoptPending?: (text: string, input?: string) => void | Promise<void>;
   // 后端结构化的待确认 / 已确认事项（含评审范围 4 要素等不在文档正文里的独立事实源）。
   // 传入后，正文「待确认事项 / 已确认事项」章节统一以该权威列表渲染交互卡片（待确认 + 已确认合并到文档正文，
   // 不再另设下方卡片区重复展示）；不传（只读场景）则退回章节内 checkbox 解析渲染。
   pendingItems?: PendingItem[];
   confirmedItems?: PendingItem[];
+  // mermaid 图手工纠正的保存链路：oldBlock 是正文里该图的完整围栏块，nextChart 是
+  // 修正后的源码。调用方负责「替换 + 落库」（如 StageCard → saveDraft，走版本链 /
+  // 反思过期等既有语义）；不传则 Mermaid 编辑器仅支持本地预览修正（只读场景）。
+  onMermaidSave?: (oldBlock: string, nextChart: string) => void;
 }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -53,10 +191,20 @@ export const MarkdownView = memo(function MarkdownView({
     }
   };
 
+  // mermaid 围栏块索引（块内源码 → 围栏块全文）：手工纠正保存时据此在原文档定位替换。
+  // onMermaidSave 是调用方每次渲染可能新建的函数，走 ref 同步最新引用——若进 mdComponents
+  // 依赖会触发整篇文档重新 parse（SSE 高频刷新下的性能红线，见顶部注释）。
+  const mermaidMap = useMemo(() => buildMermaidBlockMap(content), [content]);
+  const mermaidSaveRef = useRef(onMermaidSave);
+  mermaidSaveRef.current = onMermaidSave;
+
   // components 对象同样不能每次渲染新建：只在引用列表 / 复制态变化时重建
   const mdComponents = useMemo(() => ({
     pre({ children }: any) {
       return <>{children}</>;
+    },
+    img({ src, alt, title }: any) {
+      return <DocImage src={src} alt={alt} title={title} />;
     },
     a({ href, children, ...props }: any) {
       const h = href || "";
@@ -113,9 +261,14 @@ export const MarkdownView = memo(function MarkdownView({
           </code>
         );
       }
-      // Mermaid 代码块：渲染为可视化图表
+      // Mermaid 代码块：渲染为可视化图表；有保存链路时支持图内手工纠正
       if ((c || "").includes("language-mermaid")) {
-        return <Mermaid chart={String(children).replace(/\n$/, "")} />;
+        const chart = String(children).replace(/\n$/, "");
+        const block = mermaidMap.get(chart);
+        const save = block && mermaidSaveRef.current
+          ? (next: string) => mermaidSaveRef.current!(block, next)
+          : undefined;
+        return <Mermaid chart={chart} onSave={save} />;
       }
       return (
         <pre className={cn("my-3 overflow-auto rounded-lg border border-border bg-slate-950 p-4 text-[13px] leading-5 text-slate-100 shadow-sm", c || "")}>
@@ -139,7 +292,7 @@ export const MarkdownView = memo(function MarkdownView({
     td({ children }: any) {
       return <td className="border-b border-border px-3 py-2 align-top">{children}</td>;
     },
-  }), [references, copiedId]);
+  }), [references, copiedId, mermaidMap]);
 
   const segments = useMemo(() => segmentPending(content), [content]);
   // 「待确认 / 已确认」两种模式各自只渲染一次：用后端权威列表（pendingItems / confirmedItems）
@@ -151,7 +304,8 @@ export const MarkdownView = memo(function MarkdownView({
   segments.forEach((seg, idx) => {
     if (typeof seg === "string") {
       rendered.push(
-        <ReactMarkdown key={idx} remarkPlugins={REMARK_PLUGINS} components={mdComponents}>
+        <ReactMarkdown key={idx} remarkPlugins={REMARK_PLUGINS} components={mdComponents}
+          urlTransform={urlTransform}>
           {seg}
         </ReactMarkdown>,
       );
@@ -205,8 +359,11 @@ function PendingSectionView({
   mode?: "pending" | "confirmed";
   pendingItems?: PendingItem[];
   confirmedItems?: PendingItem[];
-  onAdoptPending?: (text: string, input?: string) => void;
+  onAdoptPending?: (text: string, input?: string) => void | Promise<void>;
 }) {
+  // 批量采纳：把「N 项待确认」从 N 次逐条阅读+点击压缩成一次点击。
+  // 只采纳「有建议且不需要用户输入」的项——needs_input 需要用户填真实资料，绝不代劳。
+  const [adoptingAll, setAdoptingAll] = useState(false);
   const resolvedMode: "pending" | "confirmed" = mode || seg?.mode || "pending";
   const title = resolvedMode === "pending" ? "待确认事项" : "已确认事项";
   // 组装分组：优先用后端权威列表；后端列表为空（如阶段内容暂未就绪 / 解析遗漏）时，
@@ -234,6 +391,25 @@ function PendingSectionView({
       })),
     }));
   }
+  // 批量采纳范围：待确认组里所有「非 needs_input」项。needs_input 需用户提供真实资料，
+  // 不在此代劳——这是「自述不算证据」纪律在交互层的体现。
+  const batchItems = resolvedMode === "pending" && groups.length > 0
+    ? groups[0].entries.filter((e) => !e.checked && !e.item.needs_input).map((e) => e.item)
+    : [];
+  const adoptAll = async () => {
+    if (!onAdoptPending || adoptingAll || batchItems.length === 0) return;
+    setAdoptingAll(true);
+    try {
+      // 顺序调用现有单条确认逻辑：乐观更新 / 权威同步 / 台账路由 / 反思重验全部复用，
+      // 不另造一套「批量确认」后端路径，避免两条链路语义漂移。
+      for (const item of batchItems) {
+        await onAdoptPending(item.text);
+      }
+    } finally {
+      setAdoptingAll(false);
+    }
+  };
+
   return (
     <div className="my-3">
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
@@ -246,9 +422,26 @@ function PendingSectionView({
       )}
       {groups.map((g, gi) => (
         <div key={gi} className="mt-2">
-          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
-            {`**${g.label}**`}
-          </ReactMarkdown>
+          <div className="flex items-center justify-between gap-2">
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
+              {`**${g.label}**`}
+            </ReactMarkdown>
+            {gi === 0 && batchItems.length > 1 && onAdoptPending && (
+              <Button
+                size="sm"
+                disabled={adoptingAll}
+                title={`一键采纳 ${batchItems.length} 项带建议的事项；需输入项与逐条自定义意见请单独处理`}
+                onClick={() => void adoptAll()}
+              >
+                {adoptingAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Check className="h-3.5 w-3.5" />
+                )}
+                {adoptingAll ? "采纳中…" : `全部采纳（${batchItems.length}）`}
+              </Button>
+            )}
+          </div>
           <div className="space-y-2">
             {g.entries.map((e, ei) => (
               <PendingItemCard

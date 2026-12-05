@@ -113,6 +113,10 @@ sequenceDiagram
   participant O as 订单服务
   O->>P: 创建支付
 ```
+
+## 需求规模评估
+判定为 Feature + Enhancement：订单与支付链路只需扩展现有能力，不新建独立服务，
+影响面限于单一系统，无需拆分为多个 Epic。
 """
 
 PLAN_NO_MERMAID = """# 产品规划文档（PRD）

@@ -64,9 +64,10 @@ export function buildSystemStatuses(params: {
   codebaseStatuses: Record<string, SystemStatus>;
   stages: StageInfo[];
   runningStage: string | null;
+  runningStageIds?: readonly string[];
   currentCodebaseId: string | null;
 }): Record<string, SystemStatus> {
-  const { codebases, codebaseStatuses, stages, runningStage, currentCodebaseId } = params;
+  const { codebases, codebaseStatuses, stages, runningStage, runningStageIds, currentCodebaseId } = params;
   const out: Record<string, SystemStatus> = {};
   for (const cb of codebases) {
     let s: SystemStatus | undefined = codebaseStatuses[cb.id];
@@ -77,7 +78,8 @@ export function buildSystemStatuses(params: {
           ? "done" : "running");
     }
     // 正在运行且作用域正是本系统：产出尚未落库也应显示「进行中」
-    if (s === "waiting" && !!runningStage && currentCodebaseId === cb.id) s = "running";
+    if (s === "waiting" && currentCodebaseId === cb.id
+      && (!!runningStage || !!runningStageIds?.length)) s = "running";
     out[cb.id] = s;
   }
   return out;
@@ -121,14 +123,42 @@ const PARALLEL_STATUS_LABEL: Record<ParallelRunStatus, string> = {
 };
 
 /**
+ * 后端状态 → 胶囊语义。
+ *
+ * 两个数据源的状态词表**不同**：旧的本地运行会话回 `running/done/error/blocked`，
+ * 而 Agent 任务（并行组 / 扇出改走任务通道后的权威来源）回
+ * `pending/claimed/running/done/failed/blocked/cancelled/interrupted`。
+ * 少一张映射表，`pending`/`claimed` 会落进「未知 → idle」，真并行时胶囊显示「未运行」、
+ * 「停止全部」入口也不出现——等于把修好的并行又藏起来。
+ *
+ * `cancelled` 归 idle：它既不是完成也不是失败，而 `ParallelRunStatus` 是闭集（新增取值
+ * 会漏配色），系统确实没在跑、也没产出，按未运行呈现并靠 tooltip 的 error 说明。
+ */
+const PARALLEL_STATUS_ALIAS: Record<string, ParallelRunStatus> = {
+  idle: "idle",
+  // 旧会话态
+  running: "running",
+  done: "done",
+  error: "error",
+  blocked: "blocked",
+  // Agent 任务态
+  pending: "running",
+  claimed: "running",
+  failed: "error",
+  interrupted: "error",
+  cancelled: "idle",
+};
+
+/**
  * 阶段卡片上的「并行进度」逐系统条目。
  *
  * 两条展示纪律：
  * - 只有 >=2 个绑定系统才谈得上并行（单系统与普通「运行」等价，多一排状态只是噪音）；
  * - 仅在存在并行活动（任一系统非 idle）时返回条目——否则单系统日常运行会平白多出一排灰点。
  *
- * 状态取值来自后端 `/status/all` 的聚合结果；未知取值一律按 idle 处理（后端新增状态
- * 不应让前端崩或误显示为「完成」）。
+ * 状态取值来自后端 `/status/all`：Agent 任务态优先，旧本地会话态兜底。两套词表都经
+ * `PARALLEL_STATUS_ALIAS` 归一；真·未知取值一律按 idle 处理（后端新增状态不应让前端崩
+ * 或误显示为「完成」）。
  */
 export function parallelSystemChips(
   codebases: CodebaseBinding[] | undefined,
@@ -139,9 +169,8 @@ export function parallelSystemChips(
   // 先把状态归一化，再据归一化结果判断「是否存在并行活动」——否则未知状态会在
   // 「算不算活动」与「最终怎么显示」两处得出不一致的结论。
   const rows = cbs.map((c) => {
-    const raw = (systemRuns?.[c.id]?.status || "idle") as ParallelRunStatus;
-    const status: ParallelRunStatus =
-      raw in PARALLEL_STATUS_LABEL ? raw : "idle";
+    const raw = String(systemRuns?.[c.id]?.status || "idle").toLowerCase();
+    const status: ParallelRunStatus = PARALLEL_STATUS_ALIAS[raw] ?? "idle";
     return { id: c.id, name: c.name, status, label: PARALLEL_STATUS_LABEL[status] };
   });
   return rows.some((r) => r.status !== "idle") ? rows : [];
@@ -178,6 +207,8 @@ export interface PipelineGroupMember {
   id: string;
   parallel?: boolean;
   layer?: number;
+  /** 阶段是否**显式**声明过 `needs`（哪怕声明成 `[]`）；缺省 = 用户还没排依赖 */
+  needs_declared?: boolean;
 }
 
 export interface PipelineStageGroup<T extends PipelineGroupMember> {
@@ -188,6 +219,26 @@ export interface PipelineStageGroup<T extends PipelineGroupMember> {
   /** 层号（同一段内恒定；缺失时用段内首个成员的 layer，再兜底 0） */
   layer: number;
   members: T[];
+}
+
+/**
+ * 这一段要不要折成「并行泳道」（可整段一键起跑）。
+ *
+ * 判据不能只看 `layer > 0`：`needs` **没有默认依赖**（见 `pipeline_service.py`：
+ * 「未声明即无上游」），所以管道刚建好时所有阶段都落在第 0 层。只认 `layer > 0`
+ * 会让泳道在默认管道里永远不出现——连「并行运行本组」入口都点不到。
+ *
+ * 第 0 层要靠 `needs_declared` 区分两种含义完全不同的同层：
+ * - 用户**显式**写了 `needs: []` → 「我就是要它第一层就跑」= 真并行，折泳道；
+ * - 从未声明过 → 用户还没排依赖，此时把全部阶段折成一条大泳道纯属噪音，
+ *   而且一次「并行运行本组」会把整条管道全放出去，逐行平铺才对。
+ */
+export function isParallelLane<T extends PipelineGroupMember>(
+  g: PipelineStageGroup<T>,
+): boolean {
+  if (!g.parallel || g.members.length < 2) return false;
+  if (g.layer > 0) return true;
+  return g.members.every((m) => !!m.needs_declared);
 }
 
 export function groupPipelineStages<T extends PipelineGroupMember>(

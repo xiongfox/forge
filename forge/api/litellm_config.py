@@ -95,7 +95,6 @@ async def api_litellm_status():
     （litellm_config.yaml 的 model_list，仅服务执行器路径 / 回落）。
     """
     import urllib.request
-    from ..llm_client import DEFAULT_PROXY_URL
 
     base = DEFAULT_PROXY_URL.rstrip("/")                       # .../v1
     root = base[:-3] if base.endswith("/v1") else base         # 健康检查在代理根路径，不带 /v1

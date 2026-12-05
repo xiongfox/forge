@@ -12,6 +12,8 @@ from ..doc_roles import (
     resolve_doc_role as _doc_agent_type,
     resolve_persona,
 )
+from ..facts.common import stamp_facts_injection
+from ..media_service import assets_block_for_stage
 from .common import estimate_tokens
 from .guidance import (
     _DOC_OUTPUT_RULES,
@@ -32,10 +34,19 @@ class RunnersDocMixin:
                        code_changes: str = "", codebase_id: str = None, fix_feedback: str = ""):
         requirement_content = await self._requirement_content(requirement_id)
         # 注入预算随模型窗口缩放（否则大仓库素材会独吞窗口、挤掉任务描述 → 见 stage_repo 注释）
+        repo_budget = self._repo_budget(provider)
+        # 代码事实清单（`{code_facts}`）：只读**已物化**的投影，不在运行链路上重扫仓库。
+        # 算在 `{codebase}` 之前是有依赖的：清单非空时要把仓库段里的「声明行号索引」关掉，
+        # 否则同一份「可抄的行号」在提示词里出现两遍（且双份口径，模型会挑宽松的那个）。
+        code_facts = await self.render_code_facts(
+            requirement_id, codebase_id=codebase_id, stage_id=stage.get("id") or "",
+            stage=stage, repo_budget=repo_budget)
+        # 注入水位线（存量豁免依据，见 forge/facts/common.stamp_facts_injection）
+        stamp_facts_injection(self, code_facts, codebase_id)
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
             filter_ids=[codebase_id] if codebase_id else None,
-            repo_budget_chars=self._repo_budget(provider))
+            repo_budget_chars=repo_budget, line_index=not code_facts)
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
         prompt_tpl, prompt_src = await self._prompt_tpl(stage, "main", requirement_id)
         # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
@@ -58,11 +69,13 @@ class RunnersDocMixin:
                               interaction_ledger=await self.render_interaction_ledger(
                                   requirement_id, codebase_id=codebase_id,
                                   stage_id=stage.get("id") or ""),
+                              # 已核验的代码引用白名单（空串 = 该阶段不注入，模板里该节整体消失）
+                              code_facts=code_facts,
                               multi_codebase_guidance=await self._multi_codebase_guidance(
                                   requirement_id, filter_ids=[codebase_id] if codebase_id else None),
                               pending_format_guide=_PENDING_FORMAT_GUIDE)
         acceptance = await self._effective_acceptance(stage, requirement_id)
-        prompt += f"\n\n# 验收标准（产出须满足，供人工确认）\n" + "\n".join(f"- {c}" for c in acceptance)
+        prompt += "\n\n# 验收标准（产出须满足，供人工确认）\n" + "\n".join(f"- {c}" for c in acceptance)
         # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按已渲染提示词实测反算：
         # 自研路径同样有 context_limit 预检，技能正文无上限时会与其余注入一起把窗口挤爆，
         # 而报错只提「提示词超限」，很难定位到是技能段落造成的。
@@ -86,6 +99,16 @@ class RunnersDocMixin:
         )
         # 注入「本阶段引用的文档」与需求级「参考资料」（需求点 1 / 2）
         prompt = await self._append_references(prompt, requirement_id, stage)
+        # 公域素材清单：阶段引用了 media-harvest skill 时，运行前先抓取并落库，
+        # 这里只把「真实存在的素材」注入，模型只能从清单里挑（避免编造图片地址）。
+        # 判断与抓取都在 media_service（本层是薄转发层，不承载业务判断）。
+        media_block = await assets_block_for_stage(
+            getattr(self, "forge_db", None),
+            getattr(self, "_effective_skills", None),
+            stage, requirement_id,
+        )
+        if media_block:
+            prompt += "\n\n" + media_block
         # F1 闭环：修复性重跑时注入上一轮未达标项 + 上一轮产出（在既有稿上修订而非重写）
         if fix_feedback:
             prompt += "\n\n" + fix_feedback
@@ -93,9 +116,10 @@ class RunnersDocMixin:
         # 看不出是哪一块撑爆的；这里把模板 / 需求 / 代码库 / 技能逐项记进日志。
         logger.info(
             "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
-            "代码库 %d / 技能 %d / 输出规范 %d / 上游输入 %d",
+            "代码库 %d / 事实清单 %d / 技能 %d / 输出规范 %d / 上游输入 %d",
             stage["id"], len(prompt), estimate_tokens(prompt),
             len(prompt_tpl), len(requirement_content or ""), len(codebase or ""),
+            len(code_facts or ""),
             len(skills_ctx), len(_DOC_OUTPUT_RULES),
             sum(len(v or "") for v in inputs.values()))
         # 人格三级优先级：阶段 persona_override > 关联内置角色 > 默认角色。
@@ -128,10 +152,16 @@ class RunnersDocMixin:
             )
         requirement_content = await self._requirement_content(requirement_id)
         # 注入预算随模型窗口缩放（理由同 _run_doc）
+        repo_budget = self._repo_budget(provider)
+        # 事实清单与 role 无关（清单是需求级的），提到调度前只算一次；理由同 realized。
+        code_facts = await self.render_code_facts(
+            requirement_id, codebase_id=codebase_id, stage_id=stage.get("id") or "",
+            stage=stage, repo_budget=repo_budget)
+        stamp_facts_injection(self, code_facts, codebase_id)
         codebase = await self._codebase_str(
             requirement_id, requirement_content,
             filter_ids=[codebase_id] if codebase_id else None,
-            repo_budget_chars=self._repo_budget(provider))
+            repo_budget_chars=repo_budget, line_index=not code_facts)
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
         acceptance = await self._effective_acceptance(stage, requirement_id)
         # 以下注入项与子阶段 role 无关：提到调度之前只算一次。
@@ -179,6 +209,8 @@ class RunnersDocMixin:
                 realized=realized,
                 # 跨系统交互契约台账投影（Design 子阶段据此对齐接口契约 / 数据模型）
                 interaction_ledger=ledger_proj,
+                # 代码事实清单（Design / Plan 写「证据：path:line(符号)」时的唯一可抄来源）
+                code_facts=code_facts,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按本子阶段已渲染提示词

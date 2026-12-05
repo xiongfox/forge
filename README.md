@@ -416,6 +416,25 @@ Build 是唯一直接改磁盘的阶段。完整沙箱（容器 / 资源限额�
 现统一走 `repo_state.local_dir()`（与 `local_state` 的 `no_path` 口径同源，先 strip 再判空），
 `tests/test_content_service.py` / `test_research_service.py` / `test_repo_state.py` 三处锁住。
 
+### 5.8 公域素材：产出里的图必须能追溯到素材库
+
+阶段产出经常需要真实外观图（实拍、版型、结构细节）。让模型自己「想象」图片地址的结果是
+一堆破图：`![正面图](placeholder_front.jpg)` 这类占位名必然取不到，读者只会以为查看器坏了。
+
+现在的链路是「先入库，再引用」：
+
+1. **控制面抓取**（`media_service.harvest_assets_for_stage`）：运行前按需求名检索公域图片，
+   下载后过尺寸门限与 SSRF 校验，内容寻址落盘 `data/media/`，元数据进 `media_assets` 表。
+2. **清单随快照下发**：执行节点不持有数据库凭据，素材清单由控制面写进快照，节点只读。
+3. **正文只有一种合法写法**：`![描述（来源：host）](forge-media:<id>)`。前端 `MarkdownView`
+   把 `forge-media:` 解析成 `GET /api/media/<id>`，并用 `fetch` + blob 带 Authorization
+   （`<img src>` 发不出鉴权头，裸用会 401 静默无图）。
+4. **开关只认阶段声明**：阶段 `skills` 里配了 `media-harvest` 才抓。不在代码里按阶段 id 或
+   `kind` 推断——自定义阶段默认没有技能，任何「按用途猜」的兜底都会在用户改一次配置后静默失效。
+
+素材池按需求共享，池内已有足够素材时不重复抓取；检索规格（检索词模板、数量、尺寸门限）
+在 `config/skills/media-harvest/SKILL.md` 的 front-matter，改策略不用改代码。
+
 ---
 
 ## 6. 确认门数据模型（StageStateStore）

@@ -29,10 +29,12 @@ from ..stage_config import (
     LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+    HUMAN_CONFIRMED_ITEMS_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..repo_state import cached_local_state
 from ..ledger import ledger_auto_ingest_allowed
+from ..ledger.evidence import invalidate_bindings as _invalidate_evidence_index
 from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import (
     StageStateStore, ForgeDB, record_id_to_str, norm_mid, _sys_suffix,
@@ -233,6 +235,18 @@ async def list_codebases(requirement_id: str):
 
 
 
+def _drop_evidence_index() -> None:
+    """绑定增删改后让证据索引（进程级「仓库里有哪些文件」缓存）失效。
+
+    不失效的后果：换绑到另一个目录 / 解绑后重跑 research，核验还在用旧目录的文件清单，
+    真实存在的引用会被判成「臆造路径」。只清缓存、不做别的——清缓存失败不该让绑定接口 500。
+    """
+    try:
+        _invalidate_evidence_index(None)
+    except Exception as e:
+        logger.warning(f"证据索引失效失败（不影响绑定变更）：{e}")
+
+
 @router.post("/api/requirements/{requirement_id}/codebases")
 async def add_codebase(requirement_id: str, req: CodebaseBindingReq, request: Request = None):
     await _require_requirement_access(request, requirement_id)
@@ -240,7 +254,6 @@ async def add_codebase(requirement_id: str, req: CodebaseBindingReq, request: Re
     if not req.git_url or not req.git_url.strip():
         raise HTTPException(status_code=400, detail="git 地址不能为空")
     rid = f"requirement_codebases:{uuid.uuid4().hex[:12]}"
-    from datetime import datetime
     # requirement_id 归一化后入库（与 list_codebase_bindings 的 _norm_mid 同口径），
     # 响应体也返回归一化值，避免调用方拿裸 id 再查询又对不上。
     data = {
@@ -257,6 +270,7 @@ async def add_codebase(requirement_id: str, req: CodebaseBindingReq, request: Re
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"绑定代码库失败: {e}")
     # 代码库绑定变化 → 所有已执行阶段基于旧代码库生成，需重新运行并再次确认
+    _drop_evidence_index()
     try:
         marked = await orchestrator.mark_all_stages_stale(requirement_id, "codebase")
         logger.info(f"代码库绑定新增（{rid}）：已标记 {marked} 个阶段 stale")
@@ -278,6 +292,7 @@ async def delete_codebase(requirement_id: str, cb_id: str, request: Request = No
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"解绑代码库失败: {e}")
     # 代码库绑定变化 → 所有已执行阶段基于旧代码库生成，需重新运行并再次确认
+    _drop_evidence_index()
     try:
         marked = await orchestrator.mark_all_stages_stale(requirement_id, "codebase", cb_id)
         logger.info(f"代码库解绑（{cb_id}）：已标记 {marked} 个阶段 stale")
@@ -314,6 +329,7 @@ async def update_codebase(requirement_id: str, cb_id: str, req: CodebaseBindingR
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新代码库绑定失败: {e}")
     # 代码库绑定变化 → 所有已执行阶段基于旧代码库生成，需重新运行并再次确认
+    _drop_evidence_index()
     try:
         marked = await orchestrator.mark_all_stages_stale(requirement_id, "codebase", cb_id)
         logger.info(f"代码库绑定更新（{cb_id}）：已标记 {marked} 个阶段 stale")
@@ -342,12 +358,30 @@ async def list_requirements(request: Request):
     """
     user = getattr(request.state, "user", None)
     reqs = await db.list_requirements()
+    # 归档需求默认不进列表（软删语义）；通过回收站查看 / 恢复。
+    reqs = [r for r in reqs if (r or {}).get("status") != "archived"]
     if not (user and user.get("role") == "admin"):
         uid = user.get("id") if user else None
         reqs = [r for r in reqs if uid and uid in _norm_collaborators(r)]
     return {"requirements": reqs}
 
 
+
+
+@router.get("/api/requirements/archived")
+async def list_archived_requirements(request: Request):
+    """回收站：列出被软删（status=archived）的需求，供前端恢复。
+
+    与列表口径一致按协作可见性过滤：归档不改协作人，谁能看到原需求谁就能恢复。
+    路由必须注册在 `/api/requirements/{requirement_id}` 之前——否则 "archived"
+    会被当作 requirement_id 捕获 → 404。
+    """
+    user = getattr(request.state, "user", None)
+    reqs = await db.list_archived_requirements()
+    if not (user and user.get("role") == "admin"):
+        uid = user.get("id") if user else None
+        reqs = [r for r in reqs if uid and uid in _norm_collaborators(r)]
+    return {"requirements": reqs}
 
 
 @router.get("/api/requirements/summary")
@@ -362,6 +396,8 @@ async def requirements_summary(request: Request):
     is_admin = bool(user and user.get("role") == "admin")
     uid = user.get("id") if user else None
     requirements = await db.list_requirements()
+    # 归档需求不进进度汇总（与列表口径一致）
+    requirements = [r for r in requirements if (r or {}).get("status") != "archived"]
     if not is_admin:
         requirements = [r for r in requirements if uid and uid in _norm_collaborators(r)]
     out = []
@@ -446,8 +482,9 @@ async def requirements_summary(request: Request):
                 if not content:
                     continue
                 try:
-                    stage_pending = max(
-                        stage_pending, len(orchestrator.extract_pending_items(content)))
+                    # 与门禁同一判据：只认人工确认痕（模型自勾选同样计入待我处理）
+                    stage_pending = max(stage_pending, len(orchestrator.derive_pending_items(
+                        content, r.get(HUMAN_CONFIRMED_ITEMS_KEY))))
                 except Exception:
                     continue
             if stage_pending:
@@ -502,8 +539,12 @@ class CreateRequirementReq(BaseModel):
     content: str
     # 协作人员（users 表 record id 列表）；不传则为空列表
     collaborators: Optional[List[str]] = None
-
-
+    # 负责人（users 表 record id）；不传则留空
+    owner: Optional[str] = None
+    # 优先级：low / normal / high / urgent；不传默认 normal
+    priority: Optional[str] = None
+    # 截止时间（ISO 8601 日期）；不传则无截止
+    due: Optional[str] = None
 
 
 class UpdateRequirementReq(BaseModel):
@@ -514,6 +555,14 @@ class UpdateRequirementReq(BaseModel):
     references: Optional[List[dict]] = None
     # 协作人员（users 表 record id 列表）；不传则不改动既有协作人。
     collaborators: Optional[List[str]] = None
+    # 生命周期字段（均可选，仅更新传入字段）：
+    owner: Optional[str] = None
+    priority: Optional[str] = None
+    due: Optional[str] = None
+    # 状态：open / closed / archived；不传不改动
+    status: Optional[str] = None
+    # 关闭/归档原因（status 为 closed/archived 时建议填写）
+    closed_reason: Optional[str] = None
 
 
 
@@ -688,6 +737,9 @@ async def _create_requirement_core(
     request: Request, title: str, content: str,
     collaborators: Optional[List[str]] = None,
     doc_md: Optional[str] = None,
+    owner: Optional[str] = None,
+    priority: Optional[str] = None,
+    due: Optional[str] = None,
 ) -> Dict[str, Any]:
     """创建需求主记录 + 播种阶段模板；doc_md 非空时同步落盘为 Markdown 文档。
 
@@ -707,6 +759,7 @@ async def _create_requirement_core(
     requirement = await db.create_requirement(
         mid, title, content, collaborators=collabs,
         clarification=init_clarification(title, content),
+        owner=owner, priority=priority, due=due,
     )
     doc_name: Optional[str] = None
     if doc_md is not None:
@@ -733,7 +786,8 @@ async def _create_requirement_core(
 async def create_requirement(req: CreateRequirementReq, request: Request):
     """粘贴 / 纯文本方式新建需求（不带文档文件）。"""
     requirement = await _create_requirement_core(
-        request, req.title, req.content, req.collaborators)
+        request, req.title, req.content, req.collaborators,
+        owner=req.owner, priority=req.priority, due=req.due)
     return {"success": True, "requirement": requirement}
 
 
@@ -786,7 +840,9 @@ async def update_requirement(requirement_id: str, req: UpdateRequirementReq, req
     访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
-    if req.title is None and req.content is None and req.references is None and req.collaborators is None:
+    if (req.title is None and req.content is None and req.references is None
+            and req.collaborators is None and req.owner is None and req.priority is None
+            and req.due is None and req.status is None and req.closed_reason is None):
         requirement = await db.get_requirement(requirement_id)
         if requirement is None:
             raise HTTPException(status_code=404, detail=f"需求不存在: {requirement_id}")
@@ -800,7 +856,9 @@ async def update_requirement(requirement_id: str, req: UpdateRequirementReq, req
     collabs = await _sanitize_collaborators(req.collaborators)
     requirement = await db.update_requirement(
         requirement_id, title=req.title, content=req.content,
-        references=req.references, collaborators=collabs)
+        references=req.references, collaborators=collabs,
+        owner=req.owner, priority=req.priority, due=req.due,
+        status=req.status, closed_reason=req.closed_reason)
     # 需求名称变更 → Markdown 文档文件名联动重命名（文件内容不变）
     if req.title is not None and old_title is not None and req.title != old_title:
         try:
@@ -962,17 +1020,27 @@ async def upload_requirement_doc(requirement_id: str, request: Request, file: Up
 
 
 @router.delete("/api/requirements/{requirement_id}")
-async def delete_requirement(requirement_id: str, request: Request):
-    """删除需求实体，并级联清掉它的全部需求级记录（阶段状态 / 代码库绑定 / 覆盖层 /
-    评审配置 / 评审发现 / 评审范围确认 / 交互契约台账）。
+async def delete_requirement(requirement_id: str, request: Request,
+                             reason: Optional[str] = Query(None),
+                             permanent: bool = Query(False)):
+    """删除需求。默认**软删**（status=archived），保留全部关联数据，可在回收站恢复。
 
-    级联清理不可省：这些记录都以需求 id 为归属，需求实体一旦消失就再没有任何入口能
-    命中它们，只能永久留在库里（历史缺口曾积下 77 条孤儿阶段状态）。
-    清理是尽力而为——单表失败只告警，不阻断需求删除本身。
+    - `permanent=true`（仅 admin）才走物理删除 + 级联清空阶段状态 / 代码库绑定 / 台账等。
+      软删不触发任何级联清理，阶段产出与确认记录原样保留，恢复即回到原状。
+    - `reason`：软删的归档原因，落入 closed_reason，供回收站展示。
     访问权：admin 或该需求的协作人。
     """
     await _require_requirement_access(request, requirement_id)
     mid = norm_mid(requirement_id)
+    if not permanent:
+        try:
+            archived = await db.archive_requirement(mid, reason=reason)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"归档需求失败: {e}")
+        return {"success": True, "id": mid, "archived": True,
+                "status": archived.get("status"), "closed_reason": archived.get("closed_reason")}
+    # 物理删除：仅 admin 可执行
+    _require_admin(request)
     purged = {}
     try:
         await delete_requirement_doc(mid)
@@ -988,6 +1056,23 @@ async def delete_requirement(requirement_id: str, request: Request):
         await orchestrator.refresh_custom_stages()
     except Exception as e:
         logger.warning(f"刷新自定义阶段缓存失败（{mid}）: {e}")
-    return {"success": True, "id": mid, "purged": purged}
+    return {"success": True, "id": mid, "archived": False, "purged": purged}
+
+
+@router.post("/api/requirements/{requirement_id}/restore")
+async def restore_requirement(requirement_id: str, request: Request):
+    """从回收站恢复被软删（status=archived）的需求，回到 open 状态。
+
+    关联数据（阶段状态 / 台账 / 代码库绑定）在软删时未被触碰，恢复即原样可见。
+    访问权：admin 或该需求的协作人。
+    """
+    await _require_requirement_access(request, requirement_id)
+    mid = norm_mid(requirement_id)
+    try:
+        restored = await db.update_requirement(mid, status="open")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"恢复需求失败: {e}")
+    return {"success": True, "id": mid, "restored": True,
+            "status": restored.get("status")}
 
 

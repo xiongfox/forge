@@ -143,7 +143,9 @@ async def test_confirm_stage_raises_provisional_key():
     orch = make_orchestrator()
     _seed(orch, order="confirmed", pay="draft")
     await orch.sync_ledger_from_research(REQ, CB_ORDER)
-    orch.state.put("plan", CB_ORDER, "# 规划\n\n## 现状分析\n```mermaid\nflowchart LR\n A-->B\n```\n",
+    orch.state.put("plan", CB_ORDER,
+                   "# 规划\n\n## 现状分析\n```mermaid\nflowchart LR\n A-->B\n```\n\n"
+                   "## 需求规模评估\n判定为 Feature。\n",
                    status="draft")
     try:
         await orch.confirm_stage(REQ, "plan", by="human", codebase_id=CB_ORDER,

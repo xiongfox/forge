@@ -18,5 +18,10 @@ webui/dist
 designs
 docs
 tests
+# 只排除「项目说明类」Markdown。绝不能写成裸的 `*.md`：阶段提示词（config/stage_content/
+# *.prompt.md，10 份）与技能方法论（config/skills/**/SKILL.md，37 份 + references）
+# 全是 Markdown，一起被排除后镜像里既没有阶段提示词也没有技能正文，阶段会静默退化成
+# 通用提示词 —— 容器能起来、能跑，产出质量塌陷且没有任何报错。
 *.md
+!config/**/*.md
 LICENSE

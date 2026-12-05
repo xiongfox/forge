@@ -169,10 +169,12 @@ describe("编辑需求 · 布局与元信息", () => {
     expect(screen.getByText("协作人员")).toBeInTheDocument();
   });
 
-  it("保存副作用提示紧跟在统一保存的内容编辑区之后（组 1 内），而非弹窗最底部", () => {
+  it("保存副作用提示只在有未保存改动时出现，且位于「即时生效的设置」之前", () => {
     setup();
-    const callout = screen.getByText(/对应需求的所有已执行阶段会被标记为/);
-    // 该提示出现在「即时生效的设置」分区之前（即组 1 内）
+    // 常驻警告等于没有警告：无改动时不显示，改了内容才出现并说明因果。
+    expect(screen.queryByText(/需重新运行并确认/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("需求标题"), { target: { value: "改过的标题" } });
+    const callout = screen.getByText(/本次改动保存后/);
     const instant = screen.getByText("即时生效的设置");
     expect(callout.compareDocumentPosition(instant, Node.DOCUMENT_POSITION_FOLLOWING) &
       Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

@@ -26,11 +26,11 @@ from .deps import (
 )
 from .. import auth as auth_mod
 from ..stage_config import (
-    CONTRACT_REGRESSION_KEY,
+    CONTRACT_REGRESSION_KEY, DOC_REFERENCE_KEY,
     LEDGER_PROVISIONAL_KEY, LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
     RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
-    BUILD_CHANGE_KEY,
+    BUILD_CHANGE_KEY, VERDICT_GATE_KEY,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..ledger import ledger_auto_ingest_allowed
@@ -93,6 +93,14 @@ class ConfirmRequest(BaseModel):
     # （只解回归这一条，其余门禁照常拦；留痕写入阶段状态 contract_regression_ack）。
     accept_regression: Optional[bool] = None
     accept_regression_reason: Optional[str] = None
+    # 结论值门禁的带责放行：评审判「不通过」/ 通过率低于阈值但仍要确认时显式置 True 并给理由
+    # （只解这一条；留痕写入阶段状态 verdict_ack，可回溯「谁接受了不合格的评审」）。
+    accept_verdict: Optional[bool] = None
+    accept_verdict_reason: Optional[str] = None
+    # 代码引用完整性的带责放行：strict 阶段判出臆造引用、但仍要确认时显式置 True 并给理由
+    # （只解这一条；留痕写入阶段状态 code_facts_ack，可回溯「谁在知道有 N 条假引用的前提下确认」）。
+    accept_refs: Optional[bool] = None
+    accept_refs_reason: Optional[str] = None
 
 
 # 409 的 blocked_by 优先级（可操作性由高到低）：结构类必须改产出、不可豁免；
@@ -100,6 +108,14 @@ class ConfirmRequest(BaseModel):
 # 不能靠「谁最后写谁赢」。
 _BLOCKED_BY_PRIORITY = (
     (RESEARCH_SECTIONS_KEY, "research_sections"),
+    # 结论值门禁与章节契约同属「本阶段产出不合格、必须改产出」：结论写「不通过」/
+    # 通过率不达标时，先于可豁免的反思门报出来（否则用户被引导去点豁免，却始终
+    # 看不到真正的问题）。与章节契约的先后不影响可操作性，二者都只能改产出。
+    (VERDICT_GATE_KEY, "stage_verdict"),
+    # 引用完整性与结论值同属「本阶段产出写了不成立的东西、必须改产出」：臆造的类名/行号
+    # 不会因用户点一下就变真。排在结论值之后、交互格式之前——两者都只能改产出，先后
+    # 只影响弹窗文案选哪一条主因，不影响是否放行。
+    (DOC_REFERENCE_KEY, "code_fact_alignment"),
     (LEDGER_RESEARCH_FORMAT_KEY, "research_interaction_format"),
     # 台账未定稿（还有系统没调研完）排在「条目未闭环」之前：调研没齐备时逐条确认是伪动作，
     # 用户面对的是单侧编造的说法，无从判断真假。
@@ -109,6 +125,17 @@ _BLOCKED_BY_PRIORITY = (
     (CONTRACT_REGRESSION_KEY, "contract_regression"),
     # 变更一致性排在回归核验之后：改了码但契约弄丢（回归）比「根本没改码」（变更）更值得先看
     (BUILD_CHANGE_KEY, "build_change"),
+)
+
+# 节点上报的 blocker 里、还原 pending 时必须一并带回来的字段。
+# 判据只有一处（gate_service 构造 pending 的键），这里只是字段透传清单：
+# 漏一个字段就等于「门禁判出来的那条理由」在双轨路径上凭空消失。
+_GATE_PENDING_PASSTHROUGH = (
+    "issues", "sections", "codes", "conclusion", "pass_rate", "min_pass_rate",
+    "systems", "cleared",
+    # 引用完整性门禁的结构化明细：漏掉任何一个，双轨路径下「哪条引用是编的」就查不到，
+    # 409 只剩一句「有 N 条臆造」而没有可改清单。
+    "refs", "counts", "coverage", "truncated",
 )
 
 
@@ -141,13 +168,21 @@ async def _validated_gate_pending(requirement_id: str, stage: str,
             key = b.get("code") or "unknown"
             if b.get("upstream_stage"):
                 key = b["upstream_stage"]
-            pending[key] = {
+            info = {
                 "name": b.get("detail") or key,
                 "blocked_by": b.get("blocked_by"),
                 "items": b.get("items") or [],
                 "entries": b.get("entries") or [],
                 "reason": b.get("detail") or "",
             }
+            # 逐条意见原样还原：`issues`（research 交互格式）/ `sections`（章节契约）/
+            # 结论值门的 codes·conclusion·pass_rate 都不在 items 里。以前只还原
+            # items/entries，等于把「门禁判出来的具体理由」丢在还原这一步——
+            # 双轨路径下带反馈重跑注入的就只剩一小部分，用户看到「反馈只带了一条」。
+            for extra in _GATE_PENDING_PASSTHROUGH:
+                if b.get(extra) is not None:
+                    info[extra] = b[extra]
+            pending[key] = info
         return pending
     except Exception as e:
         logger.warning("读取门禁结论失败，回落服务端判据：%s", e)
@@ -167,6 +202,93 @@ def _dominant_blocked_by(pending: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def _ref_alternative(r: Dict[str, Any]) -> str:
+    """把判定算出的「真实替代」折成一句话；没算出来就返回空串。
+
+    替代只来自 `facts/verify.attach_suggestions`（`suggest_paths` + `locate_ref_lines`），
+    这里只做文案拼装。**绝不在此现编行号**：反馈块给一个看起来对的假行号，比不给更糟——
+    模型会照抄，然后被同一道门禁再判一次。
+    """
+    sp = next((p for p in (r.get("suggest_path") or []) if p), "")
+    if sp and r.get("suggest_line"):
+        sym = r.get("suggest_symbol") or ""
+        return f"证据：{sp}:{r['suggest_line']}" + (f"({sym})" if sym else "")
+    fl = r.get("fact_lines") or []
+    if fl and r.get("path"):
+        return f"{r['path']} 清单里已核过的行号是 {'、'.join(str(x) for x in fl)}"
+    return ""
+
+
+def _self_gate_feedback(pending: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """从确认门 409 的 pending 里挑「重跑本阶段能解决」的结构类门禁，生成驳回反馈。
+
+    闭环机制的第一环：确认门拦下时把驳回意见落到阶段状态（GATE_FEEDBACK_KEY），
+    下次 run_stage 读出并注入提示词，让模型定向修复而不是空白重写再撞一次同样的门。
+    范围刻意收窄到「改产出能解决」的四类自阶段门禁（章节契约 / 交互格式 / 结论值 /
+    代码引用完整性）：
+    上游待确认、台账未定稿、契约回归这类重跑本阶段解不了的阻塞不落——注入只会误导模型。
+
+    **三类都要落，且一类都不许因字段形态不同而丢失**：同一份 pending 有两个来源——
+    服务端现算（`issues` / `sections` / `items` 齐全）与节点上报还原（字段可能只带
+    `items`）。只看 `issues` 的话，双轨路径下交互格式那一整类意见会被静默丢弃，
+    用户看到的就是「反馈重跑只带上了（剩下的）那一条」。
+    """
+    fb: Dict[str, Any] = {}
+    fmt_info = pending.get(LEDGER_RESEARCH_FORMAT_KEY)
+    if fmt_info:
+        issues = [s for s in (fmt_info.get("issues") or []) if s]
+        if not issues:
+            # 节点上报还原路径：fmt 门禁的 items 与 issues 同源（gate_service 由同一份
+            # issues 生成 items），按 items[].text 还原，语义不变。
+            issues = [i.get("text") for i in (fmt_info.get("items") or [])
+                      if isinstance(i, dict) and i.get("text")]
+        if issues:
+            fb["issues"] = issues
+    sec_info = pending.get(RESEARCH_SECTIONS_KEY)
+    if sec_info:
+        entries = [s for s in (sec_info.get("entries") or []) if isinstance(s, dict)]
+        if entries:
+            fb["sections"] = [
+                {"section_id": s.get("section_id"), "guidance": s.get("guidance", ""),
+                 "kind": s.get("kind")}
+                for s in entries
+            ]
+        else:
+            # 还原路径没 entries 时退回 items 文案：宁可少结构化，不可整类丢掉。
+            texts = [i.get("text") for i in (sec_info.get("items") or [])
+                     if isinstance(i, dict) and i.get("text")]
+            if texts:
+                fb["sections"] = [{"section_id": None, "guidance": t, "kind": None}
+                                  for t in texts]
+    verdict_info = pending.get(VERDICT_GATE_KEY)
+    if verdict_info:
+        fb["items"] = [i.get("text") for i in (verdict_info.get("items") or []) if i.get("text")]
+        fb["verdict_codes"] = verdict_info.get("codes") or []
+        fb["conclusion"] = verdict_info.get("conclusion")
+        fb["pass_rate"] = verdict_info.get("pass_rate")
+    refs_info = pending.get(DOC_REFERENCE_KEY)
+    if refs_info:
+        # 走 `issues` 这条既有通道：`_build_gate_feedback_block` 对 issues 里每条都会
+        # 跑一次「真实行号定位表」（locate_ref_lines + evidence_line）。臆造引用正需要
+        # 它——模型上一轮就是因为没看到真行号才自己估了一个。
+        lines = []
+        for r in (refs_info.get("refs") or []):
+            if not isinstance(r, dict):
+                continue
+            txt = f"{r.get('token') or ''}：{r.get('reason') or '仓库里核不到这条引用'}".strip("：")
+            alt = _ref_alternative(r)
+            lines.append(f"{txt}{('（' + alt + '）') if alt else ''}")
+        if refs_info.get("truncated"):
+            lines.append(f"另有 {refs_info['truncated']} 条同类引用未列出，同样需要改")
+        if lines:
+            fb["issues"] = (fb.get("issues") or []) + lines
+    if not fb:
+        return None
+    fb["blocked_by"] = _dominant_blocked_by(pending) or "unknown"
+    fb["at"] = datetime.now().isoformat()
+    return fb
+
+
 
 
 @router.post("/api/stage/confirm/{stage}")
@@ -181,6 +303,10 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
     exempt_reason = body.exempt_reason if body else None
     accept_regression = bool(body.accept_regression) if body else False
     accept_regression_reason = body.accept_regression_reason if body else None
+    accept_verdict = bool(body.accept_verdict) if body else False
+    accept_verdict_reason = body.accept_verdict_reason if body else None
+    accept_refs = bool(body.accept_refs) if body else False
+    accept_refs_reason = body.accept_refs_reason if body else None
     # allow_without_run=True：build 等配置了 confirm_without_run 的阶段，即使从未在
     # forge 内运行（无 draft）也允许直接确认——使用者可能已通过外部工具完成。
     # 双轨判据：优先消费节点上报的有效门禁结论（pending_override），无结论/指纹失配
@@ -194,6 +320,10 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
                                               exempt_reason=exempt_reason,
                                               accept_regression=accept_regression,
                                               accept_regression_reason=accept_regression_reason,
+                                              accept_verdict=accept_verdict,
+                                              accept_verdict_reason=accept_verdict_reason,
+                                              accept_refs=accept_refs,
+                                              accept_refs_reason=accept_refs_reason,
                                               pending_override=pending_override)
     except UpstreamPendingError as e:
         # 409：上一阶段（上游）尚有未确认的待确认事项。detail 带结构化清单，
@@ -229,25 +359,64 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
         if fmt_info:
             # research 产出未达验收标准（缺专章 / 缺指定表头 / 对端名匹配不上）：
             # 与「上游待确认」不同，这是本阶段自身产出不合格，需要补产出而不是逐条确认。
+            # 双轨路径（节点上报还原）没有 `issues` 字段时按 items 文案还原：否则
+            # `issues` 为空，前端拿不到任何意见、连「带反馈重跑」都不弹——拦截只剩
+            # 一句没有下文的话。
+            fmt_issues = [s for s in (fmt_info.get("issues") or []) if s]
+            if not fmt_issues:
+                fmt_issues = [i.get("text") for i in (fmt_info.get("items") or [])
+                              if isinstance(i, dict) and i.get("text")]
             detail.update({
                 "code": 409,
                 "blocked_by": "research_interaction_format",
-                "issues": fmt_info.get("issues") or [],
+                "issues": fmt_issues,
             })
         sections_info = e.pending.get(RESEARCH_SECTIONS_KEY)
         if sections_info:
             # 章节契约门禁：本阶段必备章节缺失（结构项，确定性校验）。与交互格式门禁同属
             # 「本阶段自身产出不合格」，但给出的是「缺哪章、怎么补」的精确清单。
-            sec_entries = sections_info.get("entries") or []
+            sec_entries = [s for s in (sections_info.get("entries") or []) if isinstance(s, dict)]
+            sec_issues = [s.get("guidance", "") for s in sec_entries if s.get("guidance")]
+            if not sec_issues:
+                sec_issues = [i.get("text") for i in (sections_info.get("items") or [])
+                              if isinstance(i, dict) and i.get("text")]
             detail.update({
                 "code": 409,
                 "blocked_by": "research_sections",
-                "issues": [s.get("guidance", "") for s in sec_entries],
+                "issues": sec_issues,
                 # 结构化条目（含 kind）：前端据此判定是否可「自动补章」——
                 # 仅当所有失败项 kind=="missing"（纯缺章）时才提供自愈入口；
                 # 任一 malformed（有标题但形态不符）则需人工补写，不兜底自动。
                 "entries": [{"section_id": s.get("section_id"), "guidance": s.get("guidance", ""),
                              "kind": s.get("kind")} for s in sec_entries],
+            })
+        verdict_info = e.pending.get(VERDICT_GATE_KEY)
+        if verdict_info:
+            # 结论值门禁：章节契约只校形态，这里读结论值与通过率。两条出路必须分得清——
+            # 改产出（重跑 / 补齐）或带责放行（accept_verdict + 理由），不能只给一句
+            # 「不通过」让人自己去猜动作。codes 供前端区分文案（判定不合格 / 通过率低 / 未执行）。
+            detail.update({
+                "code": 409,
+                "blocked_by": "stage_verdict",
+                "items": verdict_info.get("items") or [],
+                "verdict_codes": verdict_info.get("codes") or [],
+                "conclusion": verdict_info.get("conclusion"),
+                "pass_rate": verdict_info.get("pass_rate"),
+                "min_pass_rate": verdict_info.get("min_pass_rate"),
+            })
+        refs_info = e.pending.get(DOC_REFERENCE_KEY)
+        if refs_info:
+            # 代码引用完整性门禁：正文把仓库里不存在的类/路径/行号写成了既有代码。
+            # `refs` 是可判定明细（token + 为什么假 + 系统给的真实替代），前端据此逐条列，
+            # 而不是只报「有 N 条」。两条出路：改产出（重跑定向修）或带责放行（accept_refs）。
+            detail.update({
+                "code": 409,
+                "blocked_by": "code_fact_alignment",
+                "refs": refs_info.get("refs") or [],
+                "counts": refs_info.get("counts") or {},
+                "coverage": refs_info.get("coverage"),
+                "truncated": refs_info.get("truncated") or 0,
+                "items": refs_info.get("items") or [],
             })
         reg_info = e.pending.get(CONTRACT_REGRESSION_KEY)
         if reg_info:
@@ -292,13 +461,24 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
         dominant = _dominant_blocked_by(e.pending)
         if dominant:
             detail["blocked_by"] = dominant
+        # 确认门驳回反馈闭环（落库）：把「重跑本阶段能解决」的驳回意见写到阶段状态，
+        # 下次运行注入提示词定向修复。落库失败只告警——409 响应本身不能被它拖垮。
+        feedback = _self_gate_feedback(e.pending)
+        if feedback:
+            try:
+                await state.set_gate_feedback(requirement_id, stage, feedback,
+                                              codebase_id=codebase_id)
+            except Exception as fb_err:
+                logger.warning("确认门驳回反馈落库失败（不影响 409 响应）：%s", fb_err)
         raise HTTPException(status_code=409, detail=detail)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     return {"success": True, "stage": stage, "status": "confirmed",
-            "external_confirm": bool(st.get("external_confirm"))}
+            "external_confirm": bool(st.get("external_confirm")),
+            # 「有条件通过」不拦确认，但这句条件必须跟着响应回到界面，否则等于没说
+            "verdict": st.get("verdict") if isinstance(st, dict) else None}
 
 
 # ============ 重新反思（F5 保鲜） ============

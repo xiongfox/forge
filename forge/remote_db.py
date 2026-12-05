@@ -77,6 +77,10 @@ class RemoteForgeDB:
         self._states_by_rid: Dict[str, Dict[str, Any]] = {}
         self._index_states(self.snapshot.get("states") or [])
 
+        # 公域素材清单：抓取与落库都在控制面完成（「GET /api/media/<id>」先查库再读文件），
+        # 节点只读这份快照。节点自己抓的图既没有入库记录、前端也取不到，故 save 不落库。
+        self._media: List[Dict[str, Any]] = copy.deepcopy(self.snapshot.get("media") or [])
+
         review = self.snapshot.get("review") or {}
         self._review_findings = copy.deepcopy(review.get("findings") or {})
         self._review_scope = copy.deepcopy(review.get("scope") or {})
@@ -166,6 +170,19 @@ class RemoteForgeDB:
     # ------------------------------------------------------------------
     # 需求 / 绑定
     # ------------------------------------------------------------------
+    # ---- 公域素材（只读快照）----
+    async def list_media(self, requirement_id, limit: int = 100) -> List[Dict[str, Any]]:
+        """本需求的素材池，来自控制面下发的快照（抓取已在控制面完成并落库）。"""
+        return [dict(m) for m in self._media[:limit]]
+
+    async def save_media(self, rec: Dict[str, Any]) -> Optional[dict]:
+        """节点侧不落库：返回 None，让调用方把该候选当作「未入库」跳过。
+
+        不抛异常是刻意的——`harvest` 的抓取循环对单个候选失败是「跳过继续」，
+        抛异常会把整轮素材准备打断（最终提示词里连已有清单都拿不到）。
+        """
+        return None
+
     async def get_requirement(self, requirement_id) -> Optional[dict]:
         mid = norm_mid(requirement_id)
         if self._requirement is None:

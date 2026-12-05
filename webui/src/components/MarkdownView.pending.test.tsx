@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { MarkdownView } from "./MarkdownView";
 import { markPendingConfirmed } from "../lib/pendingMark";
 import type { PendingItem } from "../lib/api";
@@ -61,12 +61,22 @@ function setup(onAdopt = vi.fn()) {
 describe("MarkdownView 待确认事项交互", () => {
   it("后端权威列表渲染：每个待确认项只出现一次，且采纳按钮可点击并回传原文", () => {
     const { onAdopt } = setup();
-    const adoptBtns = screen.getAllByRole("button", { name: /采纳/ });
-    // 两个待确认项各一个采纳按钮（去重后不重复渲染）
+    const adoptBtns = screen.getAllByRole("button", { name: "采纳" });
+    // 两个待确认项各一个单条采纳按钮（批量「全部采纳」按钮名称不同，不在此列）
     expect(adoptBtns).toHaveLength(2);
     adoptBtns.forEach((b) => expect((b as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(adoptBtns[0]);
     expect(onAdopt).toHaveBeenCalledWith("控制器实际路径需确认", undefined);
+  });
+
+  it("批量采纳：一次点击确认全部非 needs_input 事项", async () => {
+    const { onAdopt } = setup();
+    const batchBtn = screen.getByRole("button", { name: /全部采纳/ });
+    expect(batchBtn.textContent).toContain("全部采纳（2）");
+    fireEvent.click(batchBtn);
+    await waitFor(() => expect(onAdopt).toHaveBeenCalledTimes(2));
+    expect(onAdopt).toHaveBeenCalledWith("控制器实际路径需确认");
+    expect(onAdopt).toHaveBeenCalledWith("Tab 切换后 URL 是否带 terminalType");
   });
 
   it("「确认此项」按钮可点击并回传事项原文", () => {

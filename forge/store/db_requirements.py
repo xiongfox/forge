@@ -27,11 +27,27 @@ class RequirementsRepoMixin:
         # P2-1：列表不返回正文 content（避免大负载）；正文改由 per-id GET 按需取回。
         # clarification 体量小（≤5 题），随列表返回，供前端渲染「澄清提示」徽标。
         res = await self._exec(lambda db: db.query(
-            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, clarification FROM requirements ORDER BY created_at DESC"
+            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, clarification, owner, priority, due, status, closed_reason FROM requirements WHERE status != 'archived' OR status = NONE ORDER BY created_at DESC"
         ))
         records = parse_records(res)
         for r in records:
             # surrealdb SDK 可能返回 RecordID 对象，统一转字符串
+            if r.get("id") is not None and not isinstance(r["id"], str):
+                r["id"] = record_id_to_str(r["id"])
+        return records
+
+    async def list_archived_requirements(self) -> List[dict]:
+        """回收站：仅 status=archived 的软删需求（关联数据全保留，可恢复）。
+
+        与 list_requirements 严格互补——后者 `WHERE status != 'archived' OR status = NONE`，
+        这里 `WHERE status = 'archived'`，两者并集才是全量需求，避免回收站漏项。
+        按 updated_at 倒序：最近归档的排最前，符合「刚删的想找回」的使用场景。
+        """
+        res = await self._exec(lambda db: db.query(
+            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, clarification, owner, priority, due, status, closed_reason FROM requirements WHERE status = 'archived' ORDER BY updated_at DESC"
+        ))
+        records = parse_records(res)
+        for r in records:
             if r.get("id") is not None and not isinstance(r["id"], str):
                 r["id"] = record_id_to_str(r["id"])
         return records
@@ -49,11 +65,17 @@ class RequirementsRepoMixin:
 
     async def create_requirement(self, requirement_id: str, title: str, content: str,
                              collaborators: Optional[List[str]] = None,
-                             clarification: Optional[Dict[str, Any]] = None) -> dict:
+                             clarification: Optional[Dict[str, Any]] = None,
+                             owner: Optional[str] = None,
+                             priority: Optional[str] = None,
+                             due: Optional[str] = None,
+                             status: Optional[str] = None) -> dict:
         now = datetime.now().isoformat()
         data = {"name": title, "content": content, "created_at": now, "updated_at": now,
                 "doc_path": None, "doc_name": None,
-                "collaborators": list(collaborators or [])}
+                "collaborators": list(collaborators or []),
+                "owner": owner, "priority": priority, "due": due,
+                "status": status or "open"}
         # 澄清轮（独立字段，绝不写回 content，见 forge/clarification.py）：None 不写，
         # 避免给未触发澄清的需求凭空种一个空字段。
         if clarification is not None:
@@ -68,13 +90,19 @@ class RequirementsRepoMixin:
                              content: Optional[str] = None,
                              references: Optional[List[dict]] = None,
                              collaborators: Optional[List[str]] = None,
-                             clarification: Optional[Dict[str, Any]] = None) -> dict:
-        """更新需求的标题/原文/参考引用/协作人员/澄清（均可选，仅更新传入字段）。返回更新后的完整记录。
+                             clarification: Optional[Dict[str, Any]] = None,
+                             owner: Optional[str] = None,
+                             priority: Optional[str] = None,
+                             due: Optional[str] = None,
+                             status: Optional[str] = None,
+                             closed_reason: Optional[str] = None) -> dict:
+        """更新需求的标题/原文/参考引用/协作人员/澄清/生命周期字段（均可选，仅更新传入字段）。返回更新后的完整记录。
 
         references：需求级「文件引用」列表（外部接口 / 三方平台地址 / 参考文件等），
         结构见 server 端 RequirementReference。仅当显式传入时才覆盖，避免误清空既有引用。
         collaborators：协作人员（users 表 record id 列表），仅当显式传入时才覆盖。
         clarification：澄清字段（intake 澄清轮），仅当显式传入时才覆盖。
+        owner / priority / due / status / closed_reason：需求生命周期字段（见 db 层注释）。
         """
         now = datetime.now().isoformat()
         data: Dict[str, Any] = {"updated_at": now}
@@ -82,6 +110,22 @@ class RequirementsRepoMixin:
             data["clarification"] = clarification
         if title is not None:
             data["name"] = title
+        if owner is not None:
+            data["owner"] = owner
+        if priority is not None:
+            data["priority"] = priority
+        if due is not None:
+            data["due"] = due
+        if status is not None:
+            data["status"] = status
+            # 关闭/归档时记录时间；重新打开时清空关闭原因与时间
+            if status in ("closed", "archived"):
+                data["closed_at"] = now
+            else:
+                data["closed_at"] = None
+                data["closed_reason"] = None
+        if closed_reason is not None:
+            data["closed_reason"] = closed_reason
         if content is not None:
             data["content"] = content
             # P1 孤儿引用回收：正文中的 (ref:<id>) 标记是引用关系的唯一事实源。
@@ -145,6 +189,21 @@ class RequirementsRepoMixin:
         """
         await self._q("DELETE $rid", {"rid": self._rid_obj(norm_mid(requirement_id))})
         return True
+
+    async def archive_requirement(self, requirement_id: str,
+                                  reason: Optional[str] = None) -> dict:
+        """软删：标记 status=archived，不物理删除，保留全部关联数据（阶段/台账/副本）。
+
+        与 delete_requirement（物理删）分离：常规「删除」入口应走软删，物理删仅供
+        管理员显式清库。归档原因可选，落入 closed_reason 供回收站展示。
+        """
+        now = datetime.now().isoformat()
+        await self._q("UPDATE $rid MERGE $data", {
+            "rid": self._rid_obj(norm_mid(requirement_id)),
+            "data": {"status": "archived", "archived_at": now,
+                     "closed_reason": reason, "updated_at": now},
+        })
+        return await self.get_requirement(requirement_id)
 
     async def update_reference_snapshot(self, requirement_id: str,
                                         ref_id: str, snapshot: dict) -> dict:

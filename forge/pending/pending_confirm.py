@@ -11,7 +11,8 @@ from typing import (
     Optional,
 )
 from ..code_review import REVIEW_STAGE_ID
-from ..stage_config import LEDGER_STAGE_ID
+from ..stage_config import HUMAN_CONFIRMED_ITEMS_KEY, LEDGER_STAGE_ID
+from ..pending_text import HUMAN_CONFIRMED_CAP, item_main_text
 from ..stage_constants import (
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
@@ -419,6 +420,7 @@ class PendingConfirmMixin:
         if not idxs:
             raise ValueError(f"未在阶段 {stage} 中找到待确认项：{item_text}")
 
+        confirmed_texts: List[str] = []
         if not is_reconfirm:
             # 把每个匹配项（主项 + 其缩进 / 子行）从「待确认事项」搬到「已确认事项」章节，
             # 使文档中「已确认结论」与「仍待确认决策」严格分居两个章节，消除标题歧义。
@@ -433,6 +435,7 @@ class PendingConfirmMixin:
                 # 从 lines 删除该块（主项 + 子行），倒序删除保持下标有效
                 for k in range(end - 1, idx - 1, -1):
                     del lines[k]
+            confirmed_texts = [item_main_text(blk[0]) for blk in moved_blocks]
             # 迁移块追加到「## 已确认事项」（不存在则新建于文末）
             self._append_confirmed_section(lines, moved_blocks)
         else:
@@ -441,8 +444,10 @@ class PendingConfirmMixin:
             for idx in sorted(set(idxs), reverse=True):
                 block_lines, end = self._collect_item_block(lines, idx)
                 block_lines[0] = re.sub(r"\[\s\]", "[x]", block_lines[0], count=1)
-                lines[idx:end] = self._to_confirmed_block(
+                new_block = self._to_confirmed_block(
                     block_lines, (confirmation_input or "").strip())
+                lines[idx:end] = new_block
+                confirmed_texts.append(item_main_text(new_block[0]))
         new_content = "\n".join(lines)
         if not is_ledger:
             # 迁移走最后一条后，「## 待确认事项」章节可能只剩标题 + 空行。这里不是 save_draft
@@ -486,6 +491,20 @@ class PendingConfirmMixin:
             state["confirmed_content"] = new_content
         if state.get("draft_content") is not None:
             state["draft_content"] = new_content
+        # 来源留痕：这些条目是**人**逐条点确认的，记进 human_confirmed_items。
+        # 反思评审员只认这份记录为正向证据，模型自己在产出里写的 `[x]` 不算
+        # （见 pending_text.split_confirmed_by_source）。写在这里而不是阶段确认，
+        # 是因为整篇确认不等于逐条拍板：人可能没读那一条。
+        try:
+            human_items = [str(t) for t in (state.get(HUMAN_CONFIRMED_ITEMS_KEY) or [])
+                           if str(t or "").strip()]
+            for t in confirmed_texts:
+                if t and match_decision_text(t, human_items) is None:
+                    human_items.append(t)
+            if human_items:
+                state[HUMAN_CONFIRMED_ITEMS_KEY] = human_items[-HUMAN_CONFIRMED_CAP:]
+        except Exception as e:  # noqa: BLE001 —— 留痕失败不能让确认本身失败
+            logger.warning(f"人工确认来源留痕失败（确认仍生效）: {e}")
         state["updated_at"] = datetime.now().isoformat()
         if is_ledger:
             # 全部条目闭环 → 台账整体转 confirmed（供看板 / 门禁统一判定）；

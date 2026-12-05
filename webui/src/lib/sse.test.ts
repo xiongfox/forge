@@ -101,8 +101,37 @@ describe("connectStageRun · SSE 生命周期（A6）", () => {
     expect(fetchMock.mock.calls.filter(([u, i]: any[]) => String(u) === "/api/agent/tasks" && i?.method === "POST").length).toBe(1);
   });
 
-  it("订阅续看带 client_id / after_seq，且豁免普通超时并透传 signal", async () => {
-    const fetchMock = taskFetch();
+  // onOpen 的用途：上层据此区分「流真的跑过」与「什么都没连上就返回」。
+  // 后者（探测不到活跃任务 / 404）是稳态，不能触发收尾刷新——否则刷新会改掉
+  // 上层的依赖，形成自激刷新环（真实现象：整页持续闪烁）。
+  it("连上事件流 → onOpen 恰好回调一次", async () => {
+    const fetchMock = taskFetch({ stream: () => [{ content: "A" }, { done: true }] });
+    vi.stubGlobal("fetch", fetchMock);
+    const onOpen = vi.fn();
+
+    await connectStageRun({ stage: "research", requirementId: "r1", handlers: makeHandlers(), onOpen });
+
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it("订阅续看找不到活跃任务 → 直接返回，且不回调 onOpen", async () => {
+    const fetchMock = taskFetch({ active: () => jsonRes({ detail: "没有" }, 404) });
+    vi.stubGlobal("fetch", fetchMock);
+    const onOpen = vi.fn();
+    const h = makeHandlers();
+
+    await connectStageRun({
+      stage: "research", requirementId: "r1", subscribeOnly: true,
+      handlers: h, onOpen,
+    });
+
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(h.onError).not.toHaveBeenCalled();
+    // 没有活跃任务时连流都不该提出去
+    expect(fetchMock.mock.calls.filter(([u]: any[]) => String(u).includes("/stream?")).length).toBe(0);
+  });
+
+  it("订阅续看带 client_id / after_seq，且豁免普通超时并透传 signal", async () => {    const fetchMock = taskFetch();
     vi.stubGlobal("fetch", fetchMock);
     const ctrl = new AbortController();
 

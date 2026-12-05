@@ -28,7 +28,9 @@ import { ProviderConfigDialog } from "./components/dialogs/ProviderConfigDialog"
 import { ReflectionExemptionDialog } from "./components/dialogs/ReflectionExemptionDialog";
 import { ResetRequirementDialog } from "./components/dialogs/ResetRequirementDialog";
 import { SectionFillDialog } from "./components/dialogs/SectionFillDialog";
+import { GateFixDialog } from "./components/dialogs/GateFixDialog";
 import { Button, Badge, Spinner, useToast, hasOpenModal, Callout } from "./components/ui";
+import { RecycleBinDialog } from "./components/RecycleBinDialog";
 import { api, type GateResult } from "./lib/api";
 import { PlaneProvider, usePlane } from "./lib/plane";
 import { useAuth } from "./hooks/useAuth";
@@ -369,7 +371,18 @@ function AppInner() {
     handlePromoteCandidate,
     handleDismissCandidate,
     handleSetScope,
+    handleScanUnregistered,
   } = useLedger({ selectedId, currentCodebaseId, push, refreshStages });
+
+  // 回收站：归档是软删，必须有 UI 入口把需求找回来，否则等于数据丢失
+  const [recycleBinOpen, setRecycleBinOpen] = useState(false);
+
+  // 归档当前需求后清掉看板选中态（轻量版 handleBackToOverview：不清侧栏折叠偏好）
+  const clearSelectionForArchive = useCallback(() => {
+    setPendingSelectId(null);
+    setSelectedId(null);
+    setCurrentCodebaseId(null);
+  }, [setSelectedId, setCurrentCodebaseId]);
 
   // 需求域（新建 / 编辑正文 / 上传文档 / 重置产出）及其弹窗开关、目标 id
   // 已抽入 useRequirementActions hook，按原名对外暴露，调用点零改动。
@@ -384,8 +397,12 @@ function AppInner() {
     handleResetClick,
     closeResetDialog,
     handleResetOutputs,
+    closeRequirement,
+    reopenRequirement,
+    archiveRequirement,
   } = useRequirementActions({
     selectedId,
+    clearSelection: clearSelectionForArchive,
     currentCodebaseId,
     requirements,
     setRequirements,
@@ -451,20 +468,23 @@ function AppInner() {
   // 已抽入 useStageRun hook，按原名对外暴露，调用点零改动。
   const {
     runningStage, setRunningStage,
+    runningStageIds,
     streamText, setStreamText,
     streamBanners,
     streamThought, setStreamThought,
     thoughtStage, setThoughtStage,
     exemption, setExemption,
     sectionFill, setSectionFill,
+    gateFix, setGateFix,
     // 需求占用：本次运行被锁拒绝的凭据（展示由下方 lockView 与轮询结果合并成一条）
     runBlock, setRunBlock,
     // 并行运行（跨系统扇出）：逐系统状态 + 一次启动全部系统 + 一次停止全部
     systemRuns,
-    handleRun, handleRunAll, cancelRunAll, followStage,
+    handleRun, handleRunAll, cancelRunAll, followStage, followManyStages,
   } = useStageRun({
     selectedId,
     currentCodebaseId,
+    viewingStage,
     stages,
     provider,
     model,
@@ -508,6 +528,7 @@ function AppInner() {
     setEditingDirty,
     setViewingStage,
     setSectionFill,
+    setGateFix,
     exemption,
     setExemption,
     push,
@@ -560,7 +581,7 @@ function AppInner() {
   const activeStage = pickActiveStage(stages, viewingStage, currentStageId);
   // 顶栏 / 中间看板的状态徽标与右侧步骤条共用 8 态派生（含 SSE 运行态）
   const activeStageState = activeStage
-    ? deriveStageState(activeStage, { runningStageId: runningStage })
+    ? deriveStageState(activeStage, { runningStageId: runningStage, runningStageIds })
     : null;
   const { activeIdx, prevStage, nextStage } = stageNeighbors(stages, activeStage);
   // 流程编排不合法（空阶段 / 失效依赖 / 环）：主区只给一处提示卡片，界面上不重复出现。
@@ -575,7 +596,7 @@ function AppInner() {
   const pipelineCustomized = !!selectedSummary?.pipeline
     && (selectedSummary.pipeline.custom_count > 0 || selectedSummary.pipeline.disabled_count > 0);
   const systemStatuses: Record<string, SystemStatus> = buildSystemStatuses({
-    codebases, codebaseStatuses, stages, runningStage, currentCodebaseId,
+    codebases, codebaseStatuses, stages, runningStage, runningStageIds, currentCodebaseId,
   });
   // 切换系统作用域后看板主体现状：当前展示阶段的产出明确归属另一个系统时，看板应清空
   // （显示空态 + 提示基于本系统运行），而非残留上一个系统的产出。
@@ -718,19 +739,40 @@ function AppInner() {
     openLlmConfig,
   ]);
 
-  // 后端运行态感知：打开某阶段时，若后端该阶段正在后台运行，自动订阅其事件流
+  // 后端运行态感知：打开某阶段时，若该阶段**还有 Agent 任务在跑**，自动订阅其事件流
   // （断线 / 刷新 / 关闭页面后重新打开均可续看；运行本身不依赖本连接，落库照常）。
   // 放在 activeStage 声明之后，避免反向引用导致的 TDZ。
+  //
+  // 三个必须守住的点（这里曾经自激成刷新环，真实现象是「整页持续闪烁 + 后端被
+  // /stages、/stage/output/*、/stage/run/*/status、/agent/tasks/active 打成刷屏」）：
+  //
+  // 1. **问对通道**：前端订阅的是 Agent 任务通道，判据就必须是
+  //    `GET /api/agent/tasks/active`。早先问的是本机 `run_manager` 的
+  //    `/api/stage/run/{stage}/status`——它答的是「旧的本地执行通道有没有会话」，
+  //    与前端能订阅的东西互不可见：要么永远判「没在跑」（该续看的续不上），
+  //    要么判「在跑」却连不上（本地会话根本没有 Agent 任务）。后者的收尾刷新会改掉
+  //    本 effect 的依赖（stages → followStage 身份），于是再次进入本 effect，成环。
+  // 2. **不依赖 followStage 身份**：它依赖 stages，每次 refreshStages 都是新函数，
+  //    把 effect 挂在它上面等价于「每次刷新都重跑一次」，环就闭合了。改由 ref 取最新值。
+  // 3. **冷却**：同一 (阶段, 系统) 短时间内只探测一次，给「上游哪天又引入刷新」
+  //    留一道硬上限，绝不可能退化成每帧一次。
+  const followStageRef = useRef(followStage);
+  useEffect(() => { followStageRef.current = followStage; }, [followStage]);
+  const probeAtRef = useRef<Map<string, number>>(new Map());
   useEffect(() => {
     const sid = activeStage?.id;
     if (!sid || !selectedId) return;
+    const key = `${sid}::${currentCodebaseId || ""}`;
+    const now = Date.now();
+    if (now - (probeAtRef.current.get(key) ?? 0) < 3000) return;
+    probeAtRef.current.set(key, now);
     let cancelled = false;
     (async () => {
       try {
-        const st = await api.getStageRunStatus(sid, selectedId, currentCodebaseId);
+        const active = await api.getActiveTask(sid, selectedId, currentCodebaseId);
         if (cancelled) return;
-        if (st.running) {
-          await followStage(sid, true);
+        if (active) {
+          await followStageRef.current(sid, true);
         } else {
           // 后端已无该阶段在跑任务：兜底清掉本地运行态，确保「实时产出」面板在阶段执行 /
           // 重新执行结束（或中断）后一定隐藏。否则若本次 SSE 流未正常收尾（如执行器进程
@@ -743,7 +785,7 @@ function AppInner() {
       }
     })();
     return () => { cancelled = true; };
-  }, [activeStage?.id, selectedId, followStage]);
+  }, [activeStage?.id, selectedId, currentCodebaseId, setRunningStage]);
 
   // 右侧「阶段文档」点击 → 全屏查看该阶段产出（只读）
   const handleViewDoc = (id: string) => {
@@ -827,6 +869,7 @@ function AppInner() {
           collapsed={sidebarCollapsed}
           onToggle={() => setSidebarCollapsed((c) => !c)}
           onBackToOverview={selectedId ? handleBackToOverview : undefined}
+          onOpenRecycleBin={() => setRecycleBinOpen(true)}
         />
 
         {/* 窄屏抽屉遮罩：点击空白处收起需求列表（z 低于抽屉 z-50、高于主区） */}
@@ -950,7 +993,9 @@ function AppInner() {
                     />
                   </div>
 
-                  {/* 段 3：视图开关（专注模式），与系统操作区分开 */}
+                  {/* 段 3：视图开关（专注模式），与系统操作区分开。
+                      刻意不提供「并行阶段切换器」：多阶段并行执行时工作台视图保持固定，
+                      不随运行中的阶段来回跳。各阶段进度只在步骤条 / 卡片的状态徽标上呈现。 */}
                   <Button
                     size="icon"
                     variant={focusMode ? "primary" : "ghost"}
@@ -1018,7 +1063,7 @@ function AppInner() {
                     stage={activeStage}
                     content={content[activeStage.id] ?? null}
                     scopeMismatch={scopeMismatch}
-                    running={runningStage === activeStage.id}
+                    running={runningStageIds.includes(activeStage.id)}
                     streamText={streamText}
                     streamBanners={thoughtStage === activeStage.id ? streamBanners : []}
                     streamThought={thoughtStage === activeStage.id ? streamThought : ""}
@@ -1124,6 +1169,7 @@ function AppInner() {
               requirementName={selectedRequirement?.name}
               codebaseName={codebases.find((c) => c.id === currentCodebaseId)?.name ?? null}
               runningStageId={runningStage}
+              runningStageIds={runningStageIds}
             />
           ) : loading ? (
             <StageStepperSkeleton />
@@ -1173,6 +1219,7 @@ function AppInner() {
           onPromoteCandidate: handlePromoteCandidate,
           onDismissCandidate: handleDismissCandidate,
           onSetScope: handleSetScope,
+          onScanUnregistered: handleScanUnregistered,
         }}
       />
 
@@ -1226,6 +1273,14 @@ function AppInner() {
         onFill={(sid) => { setSectionFill(null); handleRun(sid, "section_fill"); }}
       />
 
+      {/* 确认门驳回反馈闭环：确认被结构类门禁拦下时，展示驳回意见并提供「带反馈重跑」
+          （意见 + 上一轮产出注入提示词定向修订；普通重跑同样会自动注入已落库的意见） */}
+      <GateFixDialog
+        gateFix={gateFix}
+        onClose={() => setGateFix(null)}
+        onRerun={(sid) => { setGateFix(null); handleRun(sid, "gate_fix"); }}
+      />
+
       {/* 管理员阶段模板管理（一级入口：顶栏「阶段模板」/ 首页「管理默认模板」；
           另有 ⌘K 键盘路径与阶段定制弹窗的「改默认模板」上下文跳转）：
           系统内置阶段的内容模板，仅作为新需求模板 */}
@@ -1255,6 +1310,11 @@ function AppInner() {
           // （跨需求看不到实时正文，但编排页有逐阶段状态徽标，且运行本就与连接解耦）。
           codebaseId={pipelineReqId === selectedId ? currentCodebaseId : null}
           canRun
+          onGroupLaunched={(ids) => {
+            // 只有当前看板需求的工作台能订阅：定制别的需求时不挂流，
+            // 避免把 A 需求的事件写进 B 需求的实时视图。
+            if (pipelineReqId === selectedId) followManyStages(ids);
+          }}
           onChanged={async () => {
             // 定制的就是当前看板需求时，阶段总览 / 步骤条需跟着变；
             // 定制其它需求只需刷新需求摘要（进度 Badge 随有效阶段数变化）
@@ -1299,12 +1359,25 @@ function AppInner() {
         onCreated={handleCreated}
       />
 
+      {/* 回收站：恢复归档需求后刷新主列表与摘要，让需求重新出现在侧栏 */}
+      <RecycleBinDialog
+        open={recycleBinOpen}
+        onClose={() => setRecycleBinOpen(false)}
+        onRestored={async () => {
+          await refreshRequirements();
+          await refreshMeta();
+        }}
+      />
+
       <RequirementEditDialog
         requirement={editDialogReq}
         users={users}
         initialCodebasesExpanded={editCodebasesExpanded}
         onClose={closeEditDialog}
         onSave={saveRequirementById}
+        onCloseRequirement={closeRequirement}
+        onReopenRequirement={reopenRequirement}
+        onArchiveRequirement={archiveRequirement}
         onUploadDoc={async (id, markdown, sourceName) => {
           // 与 CodebasePanel 一致：文档导入即时落盘，不等「保存修改」。
           // FormData 文件名必须是 .md（原始 docx/pdf 早已在浏览器侧转换完毕）。

@@ -47,6 +47,8 @@ class FakeDB:
 
     async def save_gate_result(self, *a, **kw):
         self.gates.append({"args": a, "kwargs": kw})
+        # 与真实实现同形：返回实际生效的那一条（含 discarded 标记），调用方据此计数
+        return {"passed": a[3] if len(a) > 3 else None, "discarded": False}
 
     async def update_agent_task(self, task_id, patch):
         self.tasks[task_id] = {**self.tasks.get(task_id, {}), **patch}

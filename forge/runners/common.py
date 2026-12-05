@@ -3,9 +3,11 @@
 这些是模块级状态与纯函数（不依赖编排器实例），被 shell 运行器与 API 取消端点直接引用。
 """
 
+import asyncio
 import logging
 import os
 import re
+import signal
 import tempfile
 import threading
 
@@ -73,11 +75,89 @@ _EXEC_PROCS: Dict[tuple, "asyncio.subprocess.Process"] = {}
 
 _EXEC_CANCEL: Dict[tuple, bool] = {}
 
+# 执行器是否自成会话首进程（POSIX）。启动时传 start_new_session=True，pgid == pid，
+# 于是 `killpg` 能覆盖 CLI 自己 fork 出来的工具子进程。
+EXEC_SESSION_ISOLATED = hasattr(os, "killpg")
+
+# 凭据类环境变量名（负向名单）。CLI_ALLOWED_ENV 是正向白名单，正常不该出现这些键；
+# 这道过滤防的是「将来有人为了排查，临时往白名单里加了一个 *_API_KEY」——那一加就会
+# 把它透传给所有执行器。凭据只允许由 `_build_cli_env` 之后的**显式注入**产生。
+_CREDENTIAL_ENV_RE = re.compile(
+    r"(^|_)(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|MASTER_KEY)($|_)",
+    re.IGNORECASE)
+_CREDENTIAL_PREFIX_RE = re.compile(
+    r"^(AWS|AZURE|GCP|GOOGLE|ALIYUN|TENCENT|HUAWEI|OPENAI|ANTHROPIC|DEEPSEEK|MOONSHOT)_",
+    re.IGNORECASE)
+
+
+def looks_like_credential(name: str) -> bool:
+    """环境变量名是否「像凭据」。宁可多拦：多拦的后果是 CLI 少一个变量，
+    漏放的后果是把用户的密钥交给一个不该看见它的执行器。"""
+    return bool(_CREDENTIAL_ENV_RE.search(name)
+                or _CREDENTIAL_PREFIX_RE.match(name))
+
+
+def _inherited_env() -> Dict[str, str]:
+    """从父进程继承的基础环境：白名单 ∩ 非凭据（两层过滤，刻意的冗余）。
+
+    只从零构造、不全量透传是既有事实；负向名单是补一道「白名单被误扩展」的兜底。
+    """
+    return {
+        k: os.environ[k] for k in CLI_ALLOWED_ENV
+        if k in os.environ and not looks_like_credential(k)
+    }
+
+
+def _signal_exec_group(proc, sig) -> bool:
+    """向执行器**所在进程组**发信号；返回 False 表示没有组可发，调用方需回退单进程。
+
+    为什么必须按组：CLI 执行器（claude / codebuddy / codex）不是叶子进程，它会 fork
+    出 bash / git / node 去干活。SIGTERM / SIGKILL 只作用于「直接子进程」，孙进程会被
+    init 收养继续跑——继续写同一个工作区、继续烧 token，下一次重跑还会和它抢文件。
+    实测（`os.fork` 两层，杀中间层）：孙进程存活，且不会收到任何信号。
+
+    只在直接子进程仍存活时发组信号：`proc.pid` 同时是 pgid，父进程一退出这个号就可能
+    被内核复用给别人的进程组，那时 killpg 会误杀无关进程。父还活着就说明组归我们。
+    """
+    if not EXEC_SESSION_ISOLATED or proc.returncode is not None:
+        return False
+    pid = getattr(proc, "pid", None)
+    if pid is None:          # 替身对象没有 pid（真 Process 必有）→ 交给单进程路径
+        return False
+    try:
+        os.killpg(pid, sig)
+        return True
+    except ProcessLookupError:
+        return False          # 组已空
+    except PermissionError as e:
+        logger.warning(f"向执行器进程组 {pid} 发信号失败（回退单进程）：{e}")
+        return False
+
+
+def _terminate_exec(proc) -> None:
+    """优雅终止：先给整组 SIGTERM，组不可用才退回单进程 terminate。"""
+    if _signal_exec_group(proc, signal.SIGTERM):
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        pass
+
+
+# 对外别名（API 取消端点按公开名引用，避免跨模块直接引私有名）。
+terminate_exec = _terminate_exec
+
+
 def _escalate_kill(proc) -> None:
     """取消 / 超时升级钩子：SIGTERM 未生效时发 SIGKILL 强杀（B2）。
 
-    子进程已退出（returncode 非 None）时静默跳过；句柄失效抛 ProcessLookupError 也忽略。
+    子进程已退出（returncode 非 None）时静默跳过——**不用 killpg 兜底**：父进程退出后
+    pgid 可能已被内核复用，那时按组杀会误伤无关进程（宁可留孤儿也不制造误杀）。
+
+    ⚠️ 顺序：先杀整组再杀单进程。反过来的话，父进程一死就再也找不到组，孙进程跑掉。
     """
+    if _signal_exec_group(proc, signal.SIGKILL):
+        return
     try:
         if proc.returncode is None:
             proc.kill()
@@ -121,7 +201,7 @@ def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
     - 真正的 LiteLLM 别名（如 ollama/qwen3:14b）只放在 ANTHROPIC_DEFAULT_SONNET_MODEL
       等 *_DEFAULT_* 变量里，由 CLI 在发请求时按档位映射回该别名，再经代理路由到本地模型。
     """
-    env: Dict[str, str] = {k: os.environ[k] for k in CLI_ALLOWED_ENV if k in os.environ}
+    env: Dict[str, str] = _inherited_env()
     # 局部导入：本模块被 cli_executors 间接复用时不产生导入环
     from ..cli_executors import get_executor, uses_gateway
     ex = get_executor(cli)
@@ -292,10 +372,7 @@ def request_executor_cancel(requirement_id: str, stage: str,
     if proc is None or proc.returncode is not None:
         return False
     _EXEC_CANCEL[key] = True
-    try:
-        # 先 SIGTERM 优雅退出；若 KILL_GRACE_SECONDS 后仍存活，由 _escalate_kill 升级为 SIGKILL。
-        proc.terminate()
-    except ProcessLookupError:
-        pass
+    # 先 SIGTERM 优雅退出（整组）；若 KILL_GRACE_SECONDS 后仍存活，由 _escalate_kill 升级。
+    _terminate_exec(proc)
     threading.Timer(KILL_GRACE_SECONDS, _escalate_kill, args=(proc,)).start()
     return True

@@ -45,6 +45,30 @@ TASK_TYPES = frozenset({
 })
 
 
+def _gate_write_allowed(prev: Dict[str, Any], evaluated_at: str,
+                        execution_id: Optional[str]) -> bool:
+    """新结论能否覆盖旧的（`gate_results` 是单 slot，UPSERT 无条件覆盖）。
+
+    纯函数，便于单测——这条判据一旦写错会把所有门禁结论拒之门外（界面永远「未验证」），
+    所以不塞进 SQL 的 WHERE 里靠数据库行为兜底。
+
+    放行（任一成立）：
+    1. **同 execution_id**：重传 / outbox 补发，天然幂等；
+    2. **旧记录没有 evaluated_at**：升级前的记录，无从比较，允许覆盖；
+    3. **新的不早于旧的**：正常推进。
+    其余视为「另一次执行的迟到包」，丢弃。
+    """
+    prev_eid = str(prev.get("execution_id") or "")
+    if execution_id and prev_eid and str(execution_id) == prev_eid:
+        return True
+    prev_ts = str(prev.get("evaluated_at") or "")
+    if not prev_ts:
+        return True
+    if not evaluated_at:
+        return False
+    return str(evaluated_at) >= prev_ts
+
+
 def _norm_task(rec: Optional[dict]) -> Optional[dict]:
     """record id 归一化为字符串（前端按 id 拼 URL，透传 RecordID 会变成 [object Object]）。"""
     if not isinstance(rec, dict):
@@ -349,8 +373,34 @@ class AgentRepoMixin:
                                passed: bool, blockers: List[dict],
                                evaluated_at: str, node_id: str,
                                config_version: str = None, code_version: str = None,
-                               input_fingerprint: str = None, scope: str = None) -> dict:
+                               input_fingerprint: str = None, scope: str = None,
+                               execution_id: str = None) -> dict:
+        """写入门禁结论；**拒绝被更早的结论覆盖**，返回实际生效的那一条（附 `discarded`）。
+
+        为什么需要这个判据：表按 `(需求, 阶段, 系统)` 只有一个 slot，UPSERT 是无条件覆盖。
+        两个执行体先后收尾时，**先跑完但后上报**的那个会把新结论冲掉——界面上平白出现
+        一排红色的阻塞项。confirm 侧有输入指纹兜底（不会因此错放行），但「显示成有阻塞」
+        本身就是错误信息。
+
+        为什么不做成 SQL 条件更新：SurrealQL 的 `WHERE evaluated_at <= $ts` 遇到历史记录
+        的 `evaluated_at` 为空时比较结果为假，会让这类记录**永远写不进去**（锁死）。
+        这里读后比、再写，写者只有「结果上报」一条路径，而且任务已有终态保护，
+        并发窗口内最后写赢——与改动前行为一致，只是把「明显过时」的挡在门外。
+
+        放行条件（任一）：同 `execution_id`（重传/补发幂等）／旧记录无 `evaluated_at`／
+        新的不早于旧的。拿不到 `evaluated_at` 的调用方按「现在」处理，避免因缺时间字段
+        把结论永久拒之门外。
+        """
         rid = self._gate_rid(requirement_id, stage, codebase_id)
+        prev = await self.get_gate_result(requirement_id, stage, codebase_id)
+        if prev is not None and not _gate_write_allowed(
+                prev, evaluated_at, execution_id):
+            logger.warning(
+                "门禁结论被判过期写入并丢弃：%s/%s 新 evaluated_at=%s（execution=%s）"
+                " 旧 evaluated_at=%s（execution=%s）",
+                requirement_id, stage, evaluated_at, execution_id,
+                prev.get("evaluated_at"), prev.get("execution_id"))
+            return {**prev, "discarded": True}
         data = {
             "requirement_id": norm_mid(requirement_id),
             "stage": stage,
@@ -365,6 +415,9 @@ class AgentRepoMixin:
             # 老记录没有这两个字段 → None，confirm 据此回落服务端现算（单机不回归）。
             "input_fingerprint": input_fingerprint,
             "scope": scope,
+            # 是哪一次执行算出来的。指纹相同 ≠ 同一次执行（同输入重跑），
+            # 靠这个字段才能分辨「重传」和「另一次执行」。
+            "execution_id": execution_id,
         }
         await self._q("UPSERT $rid CONTENT $data", {"rid": self._rid_obj(rid), "data": data})
         return data

@@ -238,7 +238,7 @@ function isolatedCfg() {
   };
 }
 
-function renderRunnable(cfg: unknown) {
+function renderRunnable(cfg: unknown, onGroupLaunched: (ids: string[]) => void = vi.fn()) {
   vi.spyOn(api, "getPipelineConfig").mockResolvedValue(
     cfg as Awaited<ReturnType<typeof api.getPipelineConfig>>);
   const push = vi.fn();
@@ -252,6 +252,7 @@ function renderRunnable(cfg: unknown) {
       push={push}
       codebaseId={null}
       canRun
+      onGroupLaunched={onGroupLaunched}
     />,
   );
   return push;
@@ -441,13 +442,16 @@ describe("DAG 编排", () => {
     vi.spyOn(api, "getStageRunStatus").mockResolvedValue({
       running: false, status: "done", started_at: null, event_count: 0, error: null,
     });
-    const push = renderRunnable(pipelineCfg(true));
+    const onGroupLaunched = vi.fn();
+    const push = renderRunnable(pipelineCfg(true), onGroupLaunched);
     await waitFor(() => expect(screen.queryByText("加载流程配置…")).toBeNull());
 
     fireEvent.click(screen.getByText("并行运行本组"));
     await waitFor(() => expect(runSpy).toHaveBeenCalledWith("r1", ["b", "c"], null));
     await waitFor(() => expect(push).toHaveBeenCalledWith(
       "并行运行 2 个阶段：启动 2", "ok"));
+    // 每个已起跑阶段都要回主工作台挂独立 SSE，否则工作台来回切换时只有一处有实时正文
+    expect(onGroupLaunched).toHaveBeenCalledWith(["b", "c"]);
   });
 
   /**

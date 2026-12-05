@@ -45,6 +45,7 @@ STORE_FORBIDDEN = (
     "forge.stage_ledger",
     "forge.stage_runners",
     "forge.stage_pending",
+    "forge.facts",
 )
 
 SHIM_MODULES = {
@@ -77,6 +78,8 @@ EXPECTED_MRO = [
     "StageReflectionMixin",
     "StageLedgerMixin",
     "LedgerStateMixin",
+    # 代码事实清单：紧贴台账之后（它复用台账的绑定与条目，但有自己的 `self.ctx` 锁槽）。
+    "CodeFactsMixin",
     "StagePipelineMixin",
     # 状态容器基类：凡是用 `self.ctx` 的 Mixin 都继承它，因此它必然排在
     # 这些类之后。2026-11-18 引入时 StagePipelineMixin 从「最末」前移到
@@ -280,6 +283,13 @@ THIN_FORWARDERS = {
             "ledger_require_evidence",
             "ledger_mode",
             "ledger_require_confirmed",
+            "facts_enabled",
+            "facts_gate_enabled",
+            "facts_source_stages",
+            "facts_int",
+            "facts_policy_value",
+            "facts_mode",
+            "facts_granularity",
             "reflection_policy",
         },
     ),
@@ -387,6 +397,24 @@ THIN_FORWARDERS = {
             "_append_references",
             "_scope_boundary_block",
             "_build_exemption_block",
+        },
+    ),
+    # 代码事实清单：整条链路（物化 / 归并 / 投影 / pin）都在服务里，Mixin 只发号解锁。
+    "CodeFactsMixin": (
+        "forge.facts.mixin", "forge.facts.service.CodeFactsService",
+        {
+            "_facts_service",
+            "_facts_lock",
+            "derive_code_facts",
+            "get_code_facts_state",
+            "get_code_facts",
+            "code_facts_signature",
+            "render_code_facts",
+            "check_doc_references",
+            "absorb_build_changes",
+            "check_build_context_files",
+            "pin_code_fact",
+            "unpin_code_fact",
         },
     ),
 }

@@ -6,6 +6,7 @@
 """
 
 import logging
+from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Query, Request
@@ -52,6 +53,65 @@ async def get_run_metrics(
             "pending_fields": list(PENDING_FIELDS),  # 数据源在 P0-5/6/8，本轮未采集
         },
     }
+
+
+def _baseline_scope(requirement_id: Optional[str]) -> str:
+    """全局基线与单需求基线分开存，避免给 A 需求打基线却影响 B 的对比。"""
+    return requirement_id or "all"
+
+
+@router.post("/api/effect-metrics/baseline")
+async def set_effect_metrics_baseline(
+    request: Request,
+    requirement_id: Optional[str] = Query(None, description="只给该需求打基线；缺省为全局基线"),
+):
+    """把当前累计指标快照记为基线，从这一刻起算「基线以来」的增量。
+
+    仅 admin：基线会决定后续效果结论，普通成员不能重置口径。
+    重复调用 = 重新计时（覆盖旧基线）。
+    """
+    _require_admin(request)
+    store = run_manager.run_store
+    stats = await store.stats(requirement_id) if store else {}
+    payload = {
+        "captured_at": datetime.now().isoformat(),
+        "stats": stats,
+        "requirement_id": requirement_id,
+    }
+    getter = getattr(db, "set_metric_baseline", None)
+    if not callable(getter):
+        return {"available": False, "reason": "当前存储不支持度量基线"}
+    saved = await getter(_baseline_scope(requirement_id), payload)
+    return {"success": True, "baseline": saved}
+
+
+@router.get("/api/effect-metrics/baseline")
+async def get_effect_metrics_baseline(
+    request: Request,
+    requirement_id: Optional[str] = Query(None),
+):
+    """读取当前基线（未设置返回 null），供复查时确认对比起点。"""
+    _require_admin(request)
+    getter = getattr(db, "get_metric_baseline", None)
+    if not callable(getter):
+        return {"available": False, "baseline": None,
+                "reason": "当前存储不支持度量基线"}
+    return {"available": True,
+            "baseline": await getter(_baseline_scope(requirement_id))}
+
+
+@router.delete("/api/effect-metrics/baseline")
+async def delete_effect_metrics_baseline(
+    request: Request,
+    requirement_id: Optional[str] = Query(None),
+):
+    """清除基线，回到「只有历史累计」的状态。"""
+    _require_admin(request)
+    deleter = getattr(db, "delete_metric_baseline", None)
+    if not callable(deleter):
+        return {"available": False, "reason": "当前存储不支持度量基线"}
+    await deleter(_baseline_scope(requirement_id))
+    return {"success": True}
 
 
 @router.get("/api/effect-metrics")
@@ -103,7 +163,7 @@ async def get_effect_metrics(
         except Exception as e:
             logger.warning(f"需求 {rid} 契约核验失败（跳过）: {e}")
 
-    return effect_metrics.assemble(
+    report = effect_metrics.assemble(
         states=states,
         run_stats=run_stats,
         regression_reports=reports,
@@ -115,3 +175,21 @@ async def get_effect_metrics(
             "max_requirements": max_requirements,
         },
     )
+    # 没打基线时只给累计值，并明确说明它不能证明改动效果——避免再次出现
+    # 「指标没变 = 改进没效果」这类把历史累计误当实验组的结论。
+    baseline = None
+    getter = getattr(db, "get_metric_baseline", None)
+    if callable(getter):
+        try:
+            baseline = await getter(_baseline_scope(requirement_id))
+        except Exception as e:
+            logger.warning(f"读取效果度量基线失败（跳过对比）: {e}")
+    since_stats: dict = {}
+    if baseline and baseline.get("captured_at") and store:
+        try:
+            since_stats = await store.stats(requirement_id, since=baseline["captured_at"])
+        except Exception as e:
+            logger.warning(f"计算基线以来运行指标失败（跳过对比）: {e}")
+    report["comparison"] = effect_metrics.baseline_comparison(
+        baseline, run_stats, since_stats)
+    return report

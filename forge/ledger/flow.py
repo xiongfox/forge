@@ -240,6 +240,33 @@ def _paths_compatible(a: Tuple[str, ...], b: Tuple[str, ...]) -> bool:
     # 逐段比，`*` 视为通配——参数段位置一致但名字不同（{orderId} / :id）不算不同端点
     return all(x == y or "*" in (x, y) for x, y in zip(short, tail))
 
+def same_iface(a: str, b: str) -> bool:
+    """两段接口描述是否**确证是同一条交互**（`ifaces_compatible` 的严格版）。
+
+    两个函数回答的问题不同，不能互相替代：
+      - `ifaces_compatible`：「会不会是同一条」（怀疑重复时用）——识别不出身份也算「可能是」；
+      - `same_iface`：「是不是同一条」（判断「台账记过没有」时用）——识别不出身份即 False。
+
+    方向相反会带来完全不同的误报代价：前者放过一条提示只是少看一眼，后者误判「已覆盖」
+    会让真正漏写的交互永远不被发现。因此这里宁可漏报（返回 False → 多报一条待补），
+    也不在键为空 / 类型不同 / 路径都不完整时猜「同一条」。
+    """
+    ka, va = iface_identity(a)
+    kb, vb = iface_identity(b)
+    if not ka or not kb or ka != kb or not va or not vb:
+        return False
+    if ka == "rest":
+        return _paths_compatible(tuple(x for x in va.split("/") if x),
+                                 tuple(x for x in vb.split("/") if x))
+    if ka == "mq":
+        return va == vb
+    ca, _, ma = va.partition(".")
+    cb, _, mb = vb.partition(".")
+    if ca != cb:
+        return False
+    return not (ma and mb and ma != mb)
+
+
 def iface_identity(text: str) -> Tuple[str, str]:
     """接口身份 `(kind, key)`，kind ∈ `rest` / `mq` / `rpc` / 空串（识别不出）。
 

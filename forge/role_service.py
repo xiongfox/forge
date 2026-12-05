@@ -82,6 +82,66 @@ def _normalize_tools(tools) -> List[str]:
     return out
 
 
+# ----------------------------------------------------------------------
+# 人格里的「工具引用」校验
+# ----------------------------------------------------------------------
+# 为什么需要：人格里写「必须使用 `search_code` / `find_files` 打开文件」时，模型会
+# 真的去调这些工具（不存在），或者在没有文件系统的自研 runner 里**编造**「我看过这个
+# 文件」的结论——后者比调不通更危险，因为产出看起来完全正常。实测：code_analyst 人格
+# 曾声明四个不存在的工具，而 design 阶段是 `execution_mode: self`（无工具、无文件系统）。
+#
+# 校验口径刻意收窄：只看**同一行里带「工具 / 技能 / 检索 / 调用 / 搜索」等上下文**的
+# 反引号 snake_case 标识符。这样 `safeDays` 这类字段名、`supported` 这类 Mermaid class
+# 不会被误报，而 `search_code` 这种「像工具名又谈工具」的写法一定被抓到。
+_KNOWN_TOOL_NAMES = frozenset({
+    # Claude Code 执行器可交给模型的工具（`allowed_tools` 里的名字，小写比较）
+    "read", "write", "edit", "multiedit", "glob", "grep", "ls", "bash",
+    "task", "todowrite", "webfetch", "websearch", "notebookedit",
+})
+
+_TOOL_CONTEXT_RE = re.compile(r"工具|技能|检索|调用|搜索")
+_TOOL_TOKEN_RE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
+
+# 已告警过的 (role, tokens)：注册表每次装载都会校验，同一问题不必刷屏。
+_REPORTED_TOOL_ISSUES: set = set()
+
+
+def persona_tool_issues(prompt: str) -> List[str]:
+    """人格里引用的、forge 并不提供的工具名（按出现顺序去重）。空列表 = 没问题。"""
+    issues: List[str] = []
+    for line in (prompt or "").splitlines():
+        if not _TOOL_CONTEXT_RE.search(line):
+            continue
+        for name in _TOOL_TOKEN_RE.findall(line):
+            if name.lower() not in _KNOWN_TOOL_NAMES and name not in issues:
+                issues.append(name)
+    return issues
+
+
+def validate_registry(registry: Dict[str, Dict[str, Any]]) -> Dict[str, List[str]]:
+    """整份注册表的工具引用校验：`{role_id: [不存在的工具名, ...]}`（只含有问题的角色）。"""
+    out: Dict[str, List[str]] = {}
+    for rid, rec in (registry or {}).items():
+        bad = persona_tool_issues((rec or {}).get("system_prompt") or "")
+        if bad:
+            out[rid] = bad
+    return out
+
+
+def _report_tool_issues(registry: Dict[str, Dict[str, Any]]) -> None:
+    """装载时把工具引用问题写进日志（同一问题只报一次）。"""
+    for rid, tokens in validate_registry(registry).items():
+        key = (rid, tuple(tokens))
+        if key in _REPORTED_TOOL_ISSUES:
+            continue
+        _REPORTED_TOOL_ISSUES.add(key)
+        logger.warning(
+            "角色 %s 的人格引用了 forge 不提供的工具：%s。请改成描述「能拿到的材料」，"
+            "而不是要求模型调用工具——自研 runner 没有工具也没有文件系统，"
+            "模型只会据此编造「已查看 / 已检索」的结论。",
+            rid, "、".join(tokens))
+
+
 def _role_record(role_id: str, body: Dict[str, Any], *, version: int = 1,
                  builtin: bool = True, actor: Optional[str] = None,
                  created_at: Optional[str] = None) -> Dict[str, Any]:
@@ -149,7 +209,95 @@ async def load_registry(db) -> Dict[str, Dict[str, Any]]:
             "allowed_tools": _normalize_tools(r.get("allowed_tools")),
             "version": int(r.get("version") or 1),
         }
+    # 装载即校验：人格声明的工具必须是 forge 真能给的（问题只报一次，不刷屏）
+    _report_tool_issues(out)
     return out
+
+
+# ----------------------------------------------------------------------
+# 种子同步（改了 agents.yaml 之后，怎么让它到库里）
+# ----------------------------------------------------------------------
+# 事实源是 `roles` 表：只改 agents.yaml 对**已经跑起来过的环境**没有任何效果
+# （`seed_if_empty` 只在空表时播种）。这不是理论问题：修人格里的工具幻觉时，
+# 改完文件重启，库里的旧人格照旧生效，看起来像「改了没用」。
+#
+# 但也不能无脑覆盖——人格是允许人工编辑的（管理端 / API），静默盖掉别人改过的
+# 人设比不生效更糟。所以按 `updated_by` 分账：种子播种出来的（`seed:` 前缀 / 空）
+# 才许被种子覆盖，人工编辑过的一律报出来交给人决定。
+SEED_ACTOR = "seed:agents.yaml"
+
+
+def _seed_owned(row: Dict[str, Any]) -> bool:
+    """这条角色记录是否「只被种子写过」（从未被人工编辑）。"""
+    actor = str((row or {}).get("updated_by") or "").strip()
+    return (not actor) or actor.startswith("seed")
+
+
+async def diff_seed(db, seed: Dict[str, Any] = None) -> List[Dict[str, Any]]:
+    """对比 agents.yaml 与 `roles` 表，给出每个角色该做什么（纯读，不写库）。
+
+    action：
+      - `create`：库里没有 → 播种；
+      - `update`：内容不同、且从未被人工编辑过 → 可以用种子覆盖；
+      - `skip_same`：内容相同 → 不动（不虚增 version）；
+      - `skip_custom`：内容不同但被人改过 → 跳过，交给人决定（不静默覆盖人设）。
+    """
+    seed = seed if seed is not None else load_roles()
+    rows: List[Dict[str, Any]] = []
+    for rid, body in (seed or {}).items():
+        role_id = str(rid or "").strip()
+        if not _ROLE_NAME_RE.match(role_id):
+            continue
+        want = _role_record(role_id, body)
+        cur = await db.get_role(role_id)
+        if not cur:
+            rows.append({"role": role_id, "action": "create", "version": 1,
+                         "label": want["label"]})
+            continue
+        same_prompt = (cur.get("system_prompt") or "") == want["system_prompt"]
+        same_tools = _normalize_tools(cur.get("allowed_tools")) == want["allowed_tools"]
+        if same_prompt and same_tools:
+            rows.append({"role": role_id, "action": "skip_same",
+                         "version": int(cur.get("version") or 1), "label": want["label"]})
+            continue
+        if _seed_owned(cur):
+            rows.append({"role": role_id, "action": "update",
+                         "version": int(cur.get("version") or 1) + 1, "label": want["label"]})
+        else:
+            rows.append({"role": role_id, "action": "skip_custom",
+                         "version": int(cur.get("version") or 1), "label": want["label"],
+                         "updated_by": cur.get("updated_by")})
+    return rows
+
+
+async def apply_seed(db, *, overwrite_custom: bool = False,
+                     actor: str = SEED_ACTOR,
+                     seed: Dict[str, Any] = None) -> Dict[str, Any]:
+    """把 agents.yaml 的差异写入 `roles` 表。
+
+    `overwrite_custom=False`（默认）时只写「库里没有」与「从未被人工改过」的两种；
+    显式传 True 才连人工编辑过的一起覆盖——这是明确的运维决定，不是默认行为。
+    `seed` 仅供测试注入（缺省读 `agents.yaml`）。
+    """
+    seed = seed if seed is not None else load_roles()
+    rows = await diff_seed(db, seed)
+    written: List[str] = []
+    for r in rows:
+        rid = r["role"]
+        act = r["action"]
+        if act == "create":
+            await db.save_role(rid, _role_record(rid, seed[rid], version=1,
+                                                builtin=True, actor=actor))
+            written.append(rid)
+        elif act == "update" or (act == "skip_custom" and overwrite_custom):
+            cur = await db.get_role(rid) or {}
+            await db.save_role(rid, _role_record(
+                rid, seed[rid], version=int(cur.get("version") or 1) + 1,
+                builtin=bool(cur.get("builtin", True)), actor=actor,
+                created_at=_iso(cur.get("created_at"))))
+            written.append(rid)
+    logger.info("角色种子同步：写入 %d 个（共比对 %d 个）", len(written), len(rows))
+    return {"written": written, "rows": rows, "count": len(rows)}
 
 
 def _builtin_role_usage() -> Dict[str, List[str]]:
@@ -223,6 +371,8 @@ async def list_roles(db) -> List[Dict[str, Any]]:
             "has_persona": bool((rec["system_prompt"] or "").strip()),
             "system_prompt": rec["system_prompt"],
             "allowed_tools": rec["allowed_tools"],
+            # 人格引用了不存在的工具 → 管理端直接标出来（模型会据此编造「已查看」结论）
+            "persona_tool_issues": persona_tool_issues(rec["system_prompt"]),
             "used_by_stages": usage.get(name, []),
             "builtin": bool(m.get("builtin", True)),
             "version": rec["version"],

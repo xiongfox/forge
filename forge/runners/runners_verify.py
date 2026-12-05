@@ -14,6 +14,7 @@ from typing import (
     Optional,
 )
 
+from ..repo_state import is_git_root
 from . import common
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,11 @@ class RunnersVerifyMixin:
         for cb in codebases or []:
             local = cb.get("local_path")
             if not local or not Path(local).exists():
+                continue
+            if not is_git_root(local):
+                # 不是仓库根（含「位于某个仓库内的子目录」）：`git status` 会向上找到父
+                # 仓库、把父仓库的全部改动算成本次构建产出（实测一个空目录清点出 702 个
+                # 文件）。宁可跳过，让前端回落到展示构建文档，也不报错的改动归属。
                 continue
             name = cb.get("name") or Path(local).name
             try:

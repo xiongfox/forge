@@ -17,6 +17,15 @@ export interface PendingItemLike {
   decision?: string;
   // 可自定义提示（非必填）：建议值可一键采纳，也可填自定义值覆盖（如评审范围的时间窗 / 关键字）
   custom_hint?: string;
+  // 模型在文档里已写成「已确认」（预勾选 `- [x]` 或写进已确认事项章节），但无人工确认痕。
+  // 门禁只认人工确认（红线「自述不是证据」），此类条目仍须人工复核后才算闭环。
+  checked?: boolean;
+  // 条目来源章节：pending=待确认事项章节；confirmed=已确认事项章节（无人工痕的自述项）
+  source_section?: string;
+  // 来源绑定（pending_scope=requirement 的需求级聚合才有）：条目产自其它代码库绑定，
+  // 确认动作须路由到该绑定（后端确认按 (需求, 阶段, 绑定) 定位草稿）。
+  codebase_id?: string;
+  codebase_name?: string;
 }
 
 // 待确认 / 已确认事项单条卡片。
@@ -55,6 +64,25 @@ export function PendingItemCard({
           {confirmed && (
             <span className="mt-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700 bg-emerald-100">
               已确认
+            </span>
+          )}
+          {/* 模型自述已确认但无人工确认痕：提示为什么已勾选的条目仍需要确认 */}
+          {!confirmed && item.checked && (
+            <span
+              className="mt-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold text-amber-700 bg-amber-100"
+              title="该条目由模型在产出中标记为已确认，但没有人工确认记录。按「自述不是证据」原则，须人工复核确认后才算闭环。"
+            >
+              模型自述已确认 · 需人工复核
+            </span>
+          )}
+          {/* 需求级聚合：条目来自其它代码库绑定。该阶段待确认决策按需求级归属，
+              换绑定绕不过门禁；确认会写回来源绑定的产出文档。 */}
+          {!confirmed && item.codebase_id && (
+            <span
+              className="mt-0.5 inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-semibold text-sky-700 bg-sky-100"
+              title="该条目产自其它代码库绑定的同阶段产出。该阶段待确认决策按需求级归属：未确认前所有绑定都不能运行本阶段，在此确认即可闭环（会写回来源绑定的产出）。"
+            >
+              来自绑定{item.codebase_name ? `：${item.codebase_name}` : ""}
             </span>
           )}
           {/* 建议只在「待确认」时展示；已确认项展示的是最终结论（决策意见） */}

@@ -82,4 +82,46 @@ describe("ReflectionExemptionDialog", () => {
     fireEvent.click(reReflect);
     expect(onReReflect).toHaveBeenCalledWith("review");
   });
+
+  // 结论值门禁（评审判「不通过」/ 通过率不达标）与反思质量门禁动作同为「带责放行」，
+  // 但语义不同：这里**没有**「重新反思」这条路（反思过了，是结论不合格）。
+  it("结论值门禁：按原因码给标题，且不出现「重新反思」入口", () => {
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "stage_verdict", kind: "verdict",
+          verdictCodes: ["verdict_reject"],
+          items: [{ text: "结论为「不合格」：综合评审结论命中 不通过" }],
+          suggestions: [],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+      />,
+    );
+    expect(screen.getByText(/评审结论为「不合格」/)).toBeInTheDocument();
+    expect(screen.getByText(/综合评审结论命中/)).toBeInTheDocument();
+    expect(screen.queryByText(/重新反思/)).not.toBeInTheDocument();
+    // 占位文案要说清这是「结论不合格」而不是「漏写章节」
+    expect(screen.getByPlaceholderText(/结论不合格/)).toBeInTheDocument();
+  });
+
+  it("结论值门禁：通过率不达标时标题指明通过率", () => {
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "stage_verdict", kind: "verdict",
+          verdictCodes: ["pass_rate_low"],
+          items: [{ text: "通过率 82% 低于阈值 90%" }],
+          suggestions: [],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+      />,
+    );
+    expect(screen.getByText(/通过率未达标/)).toBeInTheDocument();
+  });
 });

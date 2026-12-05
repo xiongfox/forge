@@ -310,7 +310,8 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     async def _rc(rid):
         return "需求正文"
 
-    async def _cb(rid, content, filter_ids=None, repo_budget_chars=None):
+    async def _cb(rid, content, filter_ids=None, repo_budget_chars=None,
+                  line_index=True):
         return ""
 
     async def _ci(rid, stage, codebase_id=None):
@@ -326,6 +327,10 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
         return ""
 
     async def _ledger(rid, codebase_id=None, stage_id=""):
+        return ""
+
+    async def _facts(rid, codebase_id=None, stage_id="", stage=None,
+                     repo_budget=None):
         return ""
 
     async def _own(rid, sid, codebase_id):
@@ -351,6 +356,8 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     s._stage_skills_context = _sk
     s._realized_implementation = _realized
     s.render_interaction_ledger = _ledger
+    # 代码事实清单：_run_multi_doc 在仓库索引之前渲染它，并据此关掉 lino 段
+    s.render_code_facts = _facts
     s.get_own_confirmed_items = _own
     s.get_upstream_confirmed_items = _up
     s._prompt_tpl = _pt
