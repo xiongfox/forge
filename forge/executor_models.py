@@ -7,9 +7,12 @@ forge 的 LiteLLM 别名（chat / qwen3:14b）。两者语义完全不同：前�
 
 三家 CLI 的清单来源互不相同，这也是本模块存在的原因：
 
-  codebuddy  `codebuddy --help` 的 `--model` 说明里直接列出全部合法 ID
+  codebuddy  `codebuddy --help` 的 `--model` 说明列出产物内置的候选 ID
              （「Currently supported: (fast-model, ..., custom-local:chat)」）
-             —— 它没有 models 子命令，help 文本是唯一权威来源
+             —— 它没有 models 子命令，help 是唯一可枚举来源，但**不是账号实际可用
+             集合**：服务端运行时按账号校验。实测 help 里的 hy4-preview 被账号侧
+             拒绝，账号支持的是 hy4flash-free（不在 help 中）。因此探测只给候选，
+             默认模型必须强制并入清单，且提示用户以运行时报错的可用列表为准。
   trae       `traecli models --json` 给出结构化清单；未登录时返回 `[]`
   dsh        headless profile 根本没有模型参数，模型绑在 Harness profile 上
   claude     走 LiteLLM，模型来自 forge 的供应商目录，不在本模块范围（返回 source=proxy）
@@ -27,6 +30,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .cli_executors import CliExecutor, get_executor, uses_gateway
+from .executor_login import (
+    login_guidance,
+    looks_like_authenticated_probe,
+    looks_like_login_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +45,16 @@ _PROBE_TIMEOUT_SECONDS = 8.0
 
 # key = "<executor id>:<可执行路径>"，换 bin 后自然失效，不需要手动清缓存
 _cache: Dict[str, Tuple[float, dict]] = {}
+
+# 登录态探测（`probe_executor_login`）：未登录时 CLI 退出码仍为 0，只能靠输出文本判别；
+# 用**无效哨兵模型**发一次 `-p`——未登录时 CLI 在模型校验前先报 Authentication required，
+# 已登录则报「模型不存在 + 账号可用清单」。实测一次约 6s（CLI 启动开销），因此只缓存
+# **已登录**的正向结果（TTL 内跳过探测）；「未登录」不缓存——用户随时可能刚登录完
+# 回点「重新运行」，缓存住会让他明知登录了还被拦。
+_LOGIN_SENTINEL_MODEL = "__probe__"
+_LOGIN_PROBE_TIMEOUT_SECONDS = 20.0
+_LOGIN_OK_TTL_SECONDS = 180.0
+_login_cache: Dict[str, Tuple[float, dict]] = {}
 
 # codebuddy help 里的模型清单段，可能跨行（终端宽度不同），用 DOTALL
 _HELP_MODELS_RE = re.compile(r"Currently supported:\s*\((.*?)\)", re.S)
@@ -103,7 +121,8 @@ def _codebuddy_custom_models() -> List[dict]:
     return out
 
 
-async def _run_probe(exe: str, args: List[str]) -> Tuple[int, str, str]:
+async def _run_probe(exe: str, args: List[str],
+                     timeout: float = _PROBE_TIMEOUT_SECONDS) -> Tuple[int, str, str]:
     """跑一次只读探测子命令并取回文本输出。
 
     刻意**完整继承父进程环境**（不像执行阶段那样走 CLI_ALLOWED_ENV 白名单）：探测要读
@@ -117,7 +136,7 @@ async def _run_probe(exe: str, args: List[str]) -> Tuple[int, str, str]:
         env=os.environ.copy(),
     )
     try:
-        out, err = await asyncio.wait_for(proc.communicate(), timeout=_PROBE_TIMEOUT_SECONDS)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
         try:
             proc.kill()
@@ -130,6 +149,68 @@ async def _run_probe(exe: str, args: List[str]) -> Tuple[int, str, str]:
             err.decode("utf-8", errors="ignore"))
 
 
+async def probe_executor_login(ex: CliExecutor, exe: Optional[str] = None,
+                               refresh: bool = False) -> dict:
+    """探测 native 执行器的本机登录态（API / 门禁 / 运行期共用这一份）。
+
+    返回体：
+      logged_in: True=已登录 / False=未登录（确定）/ None=无法判定（超时、未安装、
+                 认证不在此执行器、已走网关）
+      probe:     探测方式（``auth_probe`` 的原值）
+      guidance:  登录引导（``executor_login.login_guidance``，唯一文案源）
+      error:     探测本身失败时的原因（不抛异常——探测失败不能拦住正常阶段）
+
+    只有 ``logged_in is False`` 才应触发「引导登录」；None 一律放行（宁可不提示，
+    不可把网络抖动 / CLI 升级误报成未登录）。
+    """
+    guidance = login_guidance(
+        ex.id, ex.label, command=(ex.bins[0] if ex.bins else ""))
+    out: dict = {
+        "logged_in": None,
+        "probe": ex.auth_probe,
+        "guidance": guidance,
+        "error": "",
+    }
+    if ex.auth_probe != "login_probe" or uses_gateway(ex):
+        return out
+    exe = exe or ex.resolve_executable()
+    if not exe:
+        return out
+
+    key = f"{ex.id}:{exe}"
+    now = asyncio.get_event_loop().time()
+    if not refresh:
+        hit = _login_cache.get(key)
+        if hit and now - hit[0] < _LOGIN_OK_TTL_SECONDS:
+            return dict(hit[1])
+
+    try:
+        _rc, out_text, err_text = await _run_probe(
+            exe,
+            ["-p", "hi", "--output-format", "text", "--model", _LOGIN_SENTINEL_MODEL],
+            timeout=_LOGIN_PROBE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        out["error"] = f"登录态探测超时（>{int(_LOGIN_PROBE_TIMEOUT_SECONDS)}s）"
+        return out
+    except Exception as e:  # 探测失败只记录原因，保持 logged_in=None（放行）
+        logger.warning(f"探测 {ex.id} 登录态失败：{e}")
+        out["error"] = str(e)[:200]
+        return out
+
+    text = f"{err_text}\n{out_text}"
+    if looks_like_login_error(text):
+        out["logged_in"] = False
+        return out
+    if looks_like_authenticated_probe(text):
+        out["logged_in"] = True
+        _login_cache[key] = (asyncio.get_event_loop().time(), dict(out))
+        return out
+    # 输出两种特征都不像（CLI 版本变了 / 启动即崩）：不妄判未登录
+    out["error"] = "未能从探测输出判定登录态"
+    return out
+
+
 async def _probe_codebuddy(ex: CliExecutor, exe: str) -> dict:
     """`codebuddy --help` → 内建 + 自定义模型清单。"""
     _rc, out, err = await _run_probe(exe, ["--help"])
@@ -138,6 +219,12 @@ async def _probe_codebuddy(ex: CliExecutor, exe: str) -> dict:
     # （「chat · 局域网」），去重时保留它会话更可读；help 里的同名项仅作兜底。
     models = _codebuddy_custom_models()
     models.extend({"id": mid, "label": mid, "source": "builtin"} for mid in ids)
+    # 账号实际可用的模型可能不在 help 里（2026-12-17 实测：账号支持 hy4flash-free，
+    # help 却列着账号拒绝的 hy4-preview）。默认模型必须可见，否则用户选了别的模型后
+    # 再想切回来，下拉里找不到它，只能删掉选择——那就绕过了「显式选模型」的语义。
+    default_model = ex.default_model
+    if default_model and not any(m.get("id") == default_model for m in models):
+        models.insert(0, {"id": default_model, "label": default_model, "source": "default"})
     models = _dedupe_keep_order(models)
     return {
         "models": models,
@@ -208,14 +295,16 @@ async def list_executor_models(cli: str, refresh: bool = False) -> dict:
         "supports_model_selection": ex.supports_model_selection,
         "model_flag": ex.model_flag or "",
         "models": [],
+        # native 且未选模型时实际使用的默认模型（codebuddy 为免费模型 hy4flash-free）
+        "default_model": ex.default_model,
         "source": ex.models_probe if ex.models_probe != "none" else "none",
         "error": "",
         "hint": ex.model_hint,
     }
 
-    # 走代理的执行器（claude 恒走；codebuddy / trae / dsh 默认也走，除非显式
-    # use_gateway: false）：模型来自 forge 的供应商目录（providers.yaml），与 CLI
-    # 内建模型无关。前端此时应复用「供应商 + 模型」那套下拉，而不是本接口的清单。
+    # 走代理的执行器（claude 恒走；trae / dsh 默认也走；codebuddy 默认 native，
+    # 仅显式 use_gateway: true 时走）：模型来自 forge 的供应商目录（providers.yaml），
+    # 与 CLI 内建模型无关。前端此时应复用「供应商 + 模型」那套下拉，而不是本接口的清单。
     if uses_gateway(ex):
         base.update(
             source="proxy",
@@ -255,6 +344,10 @@ async def list_executor_models(cli: str, refresh: bool = False) -> dict:
     base.update(result)
     if not base.get("hint") and not base["models"]:
         base["hint"] = "没有取到模型清单，留空即用该 CLI 的默认模型"
+    # 本机登录态：探测方式由执行器描述符声明（codebuddy 的免费模型依赖终端 /login）。
+    # 未登录时前端据此展示「未登录 + 登录步骤」，而不是等跑完只拿到一句看不懂的报错。
+    if ex.auth_probe != "none":
+        base["auth"] = await probe_executor_login(ex, exe, refresh=refresh)
     _cache[key] = (asyncio.get_event_loop().time(), dict(base))
     return base
 
@@ -263,6 +356,9 @@ def invalidate_cache(executor_id: Optional[str] = None) -> None:
     """清缓存（测试 / 切换登录后手动刷新）。不传 id 则全清。"""
     if not executor_id:
         _cache.clear()
+        _login_cache.clear()
         return
     for k in [k for k in _cache if k.startswith(f"{get_executor(executor_id).id}:")]:
         _cache.pop(k, None)
+    for k in [k for k in _login_cache if k.startswith(f"{get_executor(executor_id).id}:")]:
+        _login_cache.pop(k, None)

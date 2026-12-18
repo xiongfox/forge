@@ -29,7 +29,11 @@ def _seed_upstream_confirmed(orch):
 def _seed_build_draft(orch, changed_files):
     """给 build 铺一条 draft + 指定 changed_files（None 表示不写该字段，模拟未检测）。"""
     extra = {} if changed_files is None else {"changed_files": changed_files}
-    orch.state.put("build", CB_ORDER, "# 构建完成", status="draft", **extra)
+    # build 已有章节契约（构建变更说明 / 验证结果）：seed 内容补齐两章，
+    # 本文件只测「变更一致性」门禁本身，不混入章节门禁的断言。
+    orch.state.put("build", CB_ORDER,
+                   "# 构建完成\n\n## 构建变更说明\n\n见变更清单。\n\n## 验证结果\n\n通过。\n",
+                   status="draft", **extra)
 
 
 def _zero_change():

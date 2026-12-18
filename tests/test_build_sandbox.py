@@ -181,3 +181,64 @@ def test_stage_writes_code_follows_declaration():
     assert orch.stage_writes_code({"writes_code": True, "kind": "multi_doc"}) is True
     assert orch.stage_writes_code({"kind": "claude_code"}) is True
     assert orch.stage_writes_code({}) is False
+
+
+# ===========================================================================
+# 13. 并发与降级安全（2026-12-13 审查复盘修复：P1-1 / P2-B / P3-H）
+# ===========================================================================
+
+def test_concurrent_prepare_keeps_all_systems(tmp_path):
+    """多系统并行构建（api 层锁 key=`stage|codebase_id`，各系统各拿各的锁）：
+    两个线程同时 prepare 同一需求的不同系统，manifest 必须两条都在。
+
+    此前对同一 JSON 无锁读改写，实测后写方整条覆盖先写方——被覆盖系统的副本记录
+    静默消失，确认时 `apply` 报 no_sandbox，改动永不合入原分支。
+    """
+    import threading
+    repos = {cid: _repo(tmp_path, name=cid) for cid in ("sysA", "sysB")}
+    barrier = threading.Barrier(2)
+
+    def worker(cid):
+        barrier.wait()
+        build_sandbox.prepare_for_build("requirements:r1", [_cb(repos[cid], cid)])
+
+    ts = [threading.Thread(target=worker, args=(cid,)) for cid in repos]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    entries = build_sandbox.load_manifest("requirements:r1")["sandboxes"]
+    assert set(entries) == {"sysA", "sysB"}
+
+
+def test_discard_refuses_path_outside_sandbox_root(tmp_path):
+    """manifest 是外部可读写的 JSON：path 字段损坏 / 被篡改时绝不能拿它当删除依据。"""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep.txt").write_text("x", encoding="utf-8")
+    res = build_sandbox.discard(str(tmp_path), {"path": str(victim), "branch": ""})
+    assert res["refused"], "沙箱根之外的路径必须拒绝删除"
+    assert victim.exists(), "拒绝删除时目标目录必须原样保留"
+
+
+def test_apply_rev_list_failure_preserves_sandbox(tmp_path):
+    """rev-list 失败（基线失效 / 副本损坏）≠ 无改动：必须报 error 并保留副本。
+
+    此前 `_out` 失败返回空串与「成功且为 0」不可区分，会被判 no_changes 走销毁
+    分支（worktree remove --force + branch -D），已提交的构建改动一并丢失。
+    """
+    repo = _repo(tmp_path)
+    build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    meta = build_sandbox.load_manifest("requirements:r1")["sandboxes"]["codebase:order"]
+    (build_sandbox.Path(meta["path"]) / "feature.txt").write_text("built\n", encoding="utf-8")
+    # 篡改基线 commit，让 rev-list 因 unknown revision 失败
+    manifest = build_sandbox.load_manifest("requirements:r1")
+    manifest["sandboxes"]["codebase:order"]["base_head"] = "deadbeef" * 5
+    build_sandbox._save_manifest("requirements:r1", manifest)
+
+    res = build_sandbox.apply("requirements:r1", "codebase:order")
+    assert res["reason"] == "error"
+    detail = res["details"][0]
+    assert detail["status"] == "error" and "未销毁" in (detail["reason"] or "")
+    assert build_sandbox.Path(meta["path"]).exists(), "副本必须保留"
+    assert meta["branch"] in _git(repo, "branch", "--list"), "临时分支必须保留"

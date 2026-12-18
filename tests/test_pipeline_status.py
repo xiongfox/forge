@@ -26,23 +26,22 @@ class FakeState:
         return self.records
 
 
-class FakeRunManager:
-    def __init__(self, running=()):
-        self.running = set(running)
-
-    def any_running(self, requirement_id, stage):
-        return stage in self.running
-
-
 @pytest.fixture
 def wired(monkeypatch):
     orch, pdb = make_orch()
 
     def install(records, running=()):
+        # 运行态唯一数据源 = Agent 任务表：用内存行模拟进行中的 stage_run 任务
+        rows = [{"type": "stage_run", "stage": sid, "status": "running",
+                 "requirement_id": REQ} for sid in running]
+
+        async def _list_agent_tasks(requirement_id=None):
+            return [dict(r) for r in rows if r["requirement_id"] == requirement_id]
+
+        pdb.list_agent_tasks = _list_agent_tasks
         monkeypatch.setattr(pl, "db", pdb)
         monkeypatch.setattr(pl, "orchestrator", orch)
         monkeypatch.setattr(pl, "state", FakeState(records))
-        monkeypatch.setattr(pl, "run_manager", FakeRunManager(running))
         return orch, pdb
 
     return install

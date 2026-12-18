@@ -41,9 +41,9 @@ class RunnersRenderMixin(StageContextMixin):
         return RenderService.strip_frontmatter(text)
 
     async def _stage_skills_context(self, stage: dict, requirement_id: str = None,
-                                    budget_chars: int = None) -> str:
+                                    budget_chars: int = None, tool_less: bool = False) -> str:
         return await self._render_service().stage_skills_context(
-            stage, requirement_id, budget_chars)
+            stage, requirement_id, budget_chars, tool_less)
 
     def _patch_missing_placeholders(self, stage: dict, key: str, tpl: str) -> str:
         return self._render_service().patch_missing_placeholders(stage, key, tpl)

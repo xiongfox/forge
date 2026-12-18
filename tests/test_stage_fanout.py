@@ -29,44 +29,29 @@ def admin_request() -> Request:
     })
 
 
-class FakeSession:
-    """RunSession 的最小替身：聚合状态只读取这几个字段。"""
+class FakeTaskStore:
+    """Agent 任务表替身：状态聚合 / 取消只读这一张表（旧本地会话已下线）。"""
 
-    def __init__(self, stage: str, codebase_id: str, status: str = "running"):
-        self.stage = stage
-        self.codebase_id = codebase_id
-        self.status = status
-        self.error = None
-        self.started_at = "2026-01-01T00:00:00"
-        self.finished_at = "2026-01-01T00:10:00" if status != "running" else None
-        self.events = []
+    def __init__(self):
+        self.rows = []
 
+    def add(self, stage: str, codebase_id: str, status: str, **extra):
+        self.rows.append({
+            "requirement_id": REQ, "type": "stage_run",
+            "stage": stage, "codebase_id": codebase_id, "status": status, **extra,
+        })
 
-class FakeRunManager:
-    """run_manager 替身：记录启动了哪些 (阶段, 系统)，并支持预置「已在运行」。"""
+    async def list_agent_tasks(self, requirement_id=None, **_kw):
+        return [dict(r) for r in self.rows
+                if requirement_id is None or r["requirement_id"] == requirement_id]
 
-    def __init__(self, running=None):
-        self.started = []
-        self.sessions = {}
-        for stage, cb in (running or []):
-            self.sessions[(stage, cb)] = FakeSession(stage, cb, "running")
+    async def update_agent_task(self, task_id, patch):
+        for r in self.rows:
+            if str(r.get("task_id") or "") == str(task_id):
+                r.update(patch)
 
-    async def start(self, requirement_id, stage, **params):
-        cb = params.get("codebase_id") or ""
-        cur = self.sessions.get((stage, cb))
-        if cur is not None and cur.status == "running":
-            return None, cur
-        self.started.append((stage, cb))
-        sess = FakeSession(stage, cb, "running")
-        self.sessions[(stage, cb)] = sess
-        return sess, None
-
-    def stage_sessions(self, requirement_id, stage):
-        return {cb: s for (st, cb), s in self.sessions.items() if st == stage}
-
-    def any_running(self, requirement_id, stage):
-        return any(s.status == "running"
-                   for s in self.stage_sessions(requirement_id, stage).values())
+    async def release_requirement_lock(self, *_a, **_k):
+        return True
 
 
 class FakeTaskLauncher:
@@ -99,15 +84,21 @@ def wired(monkeypatch):
     # 所以显式声明这条边（真实需求里由用户在编排面板连线产生）。
     orch.forge_db.overrides[(REQ, "plan")] = {
         "requirement_id": REQ, "stage_id": "plan", "needs": ["research"]}
-    rm = FakeRunManager()
+    tasks = FakeTaskStore()
     launcher = FakeTaskLauncher()
     monkeypatch.setattr(sr, "orchestrator", orch)
     monkeypatch.setattr(sr, "db", orch.forge_db)
     monkeypatch.setattr(sr, "state", orch.state)
-    monkeypatch.setattr(sr, "run_manager", rm)
+    # 状态聚合 / 取消一律读 Agent 任务表：把表方法挂到内存 DB 替身上
+    monkeypatch.setattr(orch.forge_db, "list_agent_tasks",
+                        tasks.list_agent_tasks, raising=False)
+    monkeypatch.setattr(orch.forge_db, "update_agent_task",
+                        tasks.update_agent_task, raising=False)
+    monkeypatch.setattr(orch.forge_db, "release_requirement_lock",
+                        tasks.release_requirement_lock, raising=False)
     monkeypatch.setattr(sr, "api_create_task", launcher)
     monkeypatch.setattr(deps, "db", orch.forge_db)   # _require_requirement_access 用模块级 db
-    return orch, rm, launcher
+    return orch, tasks, launcher
 
 
 async def _fanout(stage: str, **kw):
@@ -188,8 +179,8 @@ async def test_fanout_rejects_stage_not_in_pipeline(wired):
 # ---------------------------------------------------------------------------
 async def test_status_all_lists_bound_systems_including_idle(wired):
     """已绑定但从未运行的系统也要列出（status=idle），否则前端拿不到完整系统清单。"""
-    orch, rm, _ = wired
-    rm.sessions[("plan", CB_ORDER)] = FakeSession("plan", CB_ORDER, "done")
+    orch, tasks, _ = wired
+    tasks.add("plan", CB_ORDER, "done")
     res = await sr.api_stage_run_status_all("plan", requirement_id=REQ,
                                             request=admin_request())
     assert [(s["codebase_id"], s["status"]) for s in res["systems"]] == [
@@ -199,8 +190,8 @@ async def test_status_all_lists_bound_systems_including_idle(wired):
 
 
 async def test_status_all_reports_running_and_names(wired):
-    orch, rm, _ = wired
-    rm.sessions[("plan", CB_PAY)] = FakeSession("plan", CB_PAY, "running")
+    orch, tasks, _ = wired
+    tasks.add("plan", CB_PAY, "running")
     res = await sr.api_stage_run_status_all("plan", requirement_id=REQ,
                                             request=admin_request())
     assert res["running"] is True
@@ -394,3 +385,43 @@ async def test_run_manager_writes_failed_with_reason(tmp_path):
     stats = await store.stats(REQ)
     assert stats["failed"] == 1
     assert stats["failure_rate"] == 1.0  # 唯一终态是 failed，分母=1
+
+
+async def test_catch_all_exception_marks_session_error_and_run_failed(tmp_path):
+    """兜底异常闭环：真实编排器运行器中途抛异常 → 会话 error、stage_runs failed。
+
+    此前 run_stage 的兜底 except 只播 banner、不发 run_failed，run_manager 的
+    failure 恒为 None → 会话标 done、stage_runs 记 outcome=success（假成功，
+    还进成功率分子）。这里用真实编排器 + 真实文件 run_store 钉住整条接线。
+    """
+    from forge.stage_run_manager import StageRunManager
+    from forge.store.runs_store import StageRunStore
+
+    orch = make_orchestrator()
+    orch._probe_proxy = lambda: True
+
+    async def _boom(*a, **k):
+        yield {"type": "content", "text": "半截正文"}
+        raise RuntimeError("connection reset by peer")
+
+    orch._run_doc = _boom
+    store = StageRunStore(state_dir=str(tmp_path))
+    mgr = StageRunManager()
+    mgr.orchestrator = orch
+    mgr.run_store = store
+    session, _ = await mgr.start(REQ, "research", codebase_id="")
+    assert await _wait_terminal(session) == "error"
+    assert session.failure_reason == "upstream_error"
+    await asyncio.sleep(0.05)
+
+    rec = await store.get_run(session.attempt_no)
+    assert rec is not None
+    assert rec["status"] == "error"
+    assert rec["outcome"] == "failed"
+    assert rec["failure_reason"] == "upstream_error"
+    assert "connection reset by peer" in (rec.get("reason_detail") or "")
+    stats = await store.stats(REQ)
+    assert stats["failed"] == 1 and stats["succeeded"] == 0
+    assert stats["failure_reason_breakdown"] == {"upstream_error": 1}
+    # 半截产出不落草稿
+    assert ("research", "") not in orch.state.records

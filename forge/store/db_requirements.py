@@ -25,9 +25,8 @@ class RequirementsRepoMixin:
 
     async def list_requirements(self) -> List[dict]:
         # P2-1：列表不返回正文 content（避免大负载）；正文改由 per-id GET 按需取回。
-        # clarification 体量小（≤5 题），随列表返回，供前端渲染「澄清提示」徽标。
         res = await self._exec(lambda db: db.query(
-            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, clarification, owner, priority, due, status, closed_reason FROM requirements WHERE status != 'archived' OR status = NONE ORDER BY created_at DESC"
+            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, owner, priority, due, status, closed_reason FROM requirements WHERE status != 'archived' OR status = NONE ORDER BY created_at DESC"
         ))
         records = parse_records(res)
         for r in records:
@@ -44,7 +43,7 @@ class RequirementsRepoMixin:
         按 updated_at 倒序：最近归档的排最前，符合「刚删的想找回」的使用场景。
         """
         res = await self._exec(lambda db: db.query(
-            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, clarification, owner, priority, due, status, closed_reason FROM requirements WHERE status = 'archived' ORDER BY updated_at DESC"
+            "SELECT id, name, created_at, updated_at, doc_path, doc_name, collaborators, owner, priority, due, status, closed_reason FROM requirements WHERE status = 'archived' ORDER BY updated_at DESC"
         ))
         records = parse_records(res)
         for r in records:
@@ -65,7 +64,6 @@ class RequirementsRepoMixin:
 
     async def create_requirement(self, requirement_id: str, title: str, content: str,
                              collaborators: Optional[List[str]] = None,
-                             clarification: Optional[Dict[str, Any]] = None,
                              owner: Optional[str] = None,
                              priority: Optional[str] = None,
                              due: Optional[str] = None,
@@ -76,10 +74,6 @@ class RequirementsRepoMixin:
                 "collaborators": list(collaborators or []),
                 "owner": owner, "priority": priority, "due": due,
                 "status": status or "open"}
-        # 澄清轮（独立字段，绝不写回 content，见 forge/clarification.py）：None 不写，
-        # 避免给未触发澄清的需求凭空种一个空字段。
-        if clarification is not None:
-            data["clarification"] = clarification
         # 归一化（同 get_requirement）：接口层可能传裸 id（如 `d5cb1c27`），
         # 不补前缀会新建出 `d5cb1c27:` 这种非 requirements 表的记录。
         await self._q("CREATE $rid CONTENT $data",
@@ -90,24 +84,20 @@ class RequirementsRepoMixin:
                              content: Optional[str] = None,
                              references: Optional[List[dict]] = None,
                              collaborators: Optional[List[str]] = None,
-                             clarification: Optional[Dict[str, Any]] = None,
                              owner: Optional[str] = None,
                              priority: Optional[str] = None,
                              due: Optional[str] = None,
                              status: Optional[str] = None,
                              closed_reason: Optional[str] = None) -> dict:
-        """更新需求的标题/原文/参考引用/协作人员/澄清/生命周期字段（均可选，仅更新传入字段）。返回更新后的完整记录。
+        """更新需求的标题/原文/参考引用/协作人员/生命周期字段（均可选，仅更新传入字段）。返回更新后的完整记录。
 
         references：需求级「文件引用」列表（外部接口 / 三方平台地址 / 参考文件等），
         结构见 server 端 RequirementReference。仅当显式传入时才覆盖，避免误清空既有引用。
         collaborators：协作人员（users 表 record id 列表），仅当显式传入时才覆盖。
-        clarification：澄清字段（intake 澄清轮），仅当显式传入时才覆盖。
         owner / priority / due / status / closed_reason：需求生命周期字段（见 db 层注释）。
         """
         now = datetime.now().isoformat()
         data: Dict[str, Any] = {"updated_at": now}
-        if clarification is not None:
-            data["clarification"] = clarification
         if title is not None:
             data["name"] = title
         if owner is not None:

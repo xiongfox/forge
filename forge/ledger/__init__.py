@@ -68,7 +68,6 @@ from .common import (
     binding_display_name,
     binding_repo_name,
     binding_aliases,
-    _PHASE_LABEL,
     _STATUS_LABEL,
     _LABEL_STATUS,
     _TABLE_ID_RE,
@@ -141,6 +140,8 @@ from .flow import (
     _derive_flow_code,
     _sys_code,
     _extract_iface,
+    iface_key,
+    blocking_key,
     iface_identity,
     ifaces_compatible,
     same_iface,
@@ -219,7 +220,6 @@ from .merge import (
     _find_match,
     merge_entries,
 )
-from .mixin_state import LedgerStateMixin
 from .endpoints import (
     verify_iface,
     verify_bilateral,
@@ -228,10 +228,6 @@ from .endpoints import (
     iface_shape_issue,
     clear_iface_cache,
 )
-from .mixin_sync import LedgerSyncMixin
-from .mixin_mutation import LedgerMutationMixin
-from .mixin_confirm import LedgerConfirmMixin
-from .mixin_gate import LedgerGateMixin
 from .mixin import StageLedgerMixin
 from .inspect import (
     decorate_entry,
@@ -245,7 +241,6 @@ from .contract import (
     parse_contract_detail,
 )
 from .discover import (
-    clear_cache as clear_discover_cache,
     unregistered_interactions,
 )
 from .verdict import (
@@ -357,6 +352,8 @@ __all__ = [
     "_expand_edges",
     "_extract_iface",
     "iface_identity",
+    "iface_key",
+    "blocking_key",
     "verify_iface",
     "verify_bilateral",
     "admit_iface",

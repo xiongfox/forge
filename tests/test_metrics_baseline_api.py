@@ -61,7 +61,7 @@ def env(monkeypatch):
     fake = FakeDB()
     store = FakeStore()
     monkeypatch.setattr(mod, "db", fake)
-    monkeypatch.setattr(mod.run_manager, "run_store", store, raising=False)
+    monkeypatch.setattr(mod, "run_store", store)
     monkeypatch.setattr(mod, "_require_admin", lambda r: None)
     return fake, store
 

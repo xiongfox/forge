@@ -142,7 +142,7 @@ async def test_export_yaml_readback_has_no_plaintext_key(monkeypatch):
     assert (await svc.export_yaml(db))["yaml"] == text
 
 
-async def test_set_default_provider_and_delete_guards():
+async def test_delete_provider_guards():
     db = MemDB({k: v for k, v in SEED["providers"].items()},
                {"default_provider": "demo"})
     # 默认供应商不能删
@@ -162,17 +162,28 @@ async def test_set_default_provider_and_delete_guards():
     db.settings["default_provider"] = "demo"
     with pytest.raises(ValueError, match="至少"):
         await svc.delete_provider(db, "cloud")
-    # 切换默认后可删
+    # 默认指向 demo（settings 已在构造时给定），cloud 可删
     db.rows["demo"] = dict(SEED["providers"]["demo"], name="demo")
-    assert await svc.set_default_provider(db, "demo") == "demo"
     res = await svc.delete_provider(db, "cloud")
     assert res["deleted"] == "cloud" and res["remaining"] == ["demo"]
 
 
 async def test_delete_blocks_sdlc_referenced_provider():
-    """sdlc.yaml 的内置阶段引用也必须拦（与角色的三个来源同款）。"""
-    db = MemDB({"vllm": dict(SEED["providers"]["demo"], name="vllm"),
+    """sdlc.yaml 的内置阶段引用也必须拦（与角色的三个来源同款）。
+
+    引用哪个供应商从 sdlc.yaml 现取而不是写死 vllm：阶段配置可随部署切换供应商，
+    写死会让用例在配置切换后变成「测了一个没被引用的名字」，看似通过实则失守。
+    """
+    from pathlib import Path
+
+    from forge.stage_config import resolve_sdlc_config
+
+    root = Path(__file__).resolve().parent.parent
+    stages = resolve_sdlc_config(root / "config" / "sdlc.yaml")["stages"]
+    referenced = next(str(s.get("provider") or "") for s in stages.values()
+                      if s.get("provider") and str(s.get("provider")) != "demo")
+    db = MemDB({referenced: dict(SEED["providers"]["demo"], name=referenced),
                 "demo": dict(SEED["providers"]["demo"])},
                {"default_provider": "demo"})
     with pytest.raises(ValueError, match="阶段:"):
-        await svc.delete_provider(db, "vllm")
+        await svc.delete_provider(db, referenced)

@@ -444,19 +444,16 @@ def test_build_verification_records_pass_and_fail(tmp_path, monkeypatch):
     d.mkdir()
     (d / "tsconfig.json").write_text("{}", encoding="utf-8")
 
-    class _Proc:
-        def __init__(self, rc):
-            self.returncode = rc
-            self.stdout = "out"
-            self.stderr = "err"
-
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc(0))
+    # 验证命令实跑统一走 _run_verify_cmd_sync（Popen + 进程组终止），实例级替换该助手
+    monkeypatch.setattr(
+        orch, "_run_verify_cmd_sync", lambda cmd, cwd, timeout: (0, "out", "err", None))
     ok = orch._run_build_verification_sync([{"name": "ts", "local_path": str(d)}], {"per_repo": []})
     assert ok["checked"] is True
     assert ok["per_repo"][0]["passed"] is True
     assert ok["per_repo"][0]["command"] == "npx tsc --noEmit"
 
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc(2))
+    monkeypatch.setattr(
+        orch, "_run_verify_cmd_sync", lambda cmd, cwd, timeout: (2, "out", "err", None))
     bad = orch._run_build_verification_sync([{"name": "ts", "local_path": str(d)}], {"per_repo": []})
     assert bad["per_repo"][0]["passed"] is False
     assert bad["per_repo"][0]["exit_code"] == 2
@@ -468,18 +465,16 @@ def test_build_verification_degrades_timeout_and_exception(tmp_path, monkeypatch
     d.mkdir()
     (d / "tsconfig.json").write_text("{}", encoding="utf-8")
 
-    def _timeout(*a, **k):
-        raise subprocess.TimeoutExpired(cmd="x", timeout=1)
-
-    monkeypatch.setattr(subprocess, "run", _timeout)
+    monkeypatch.setattr(
+        orch, "_run_verify_cmd_sync", lambda cmd, cwd, timeout: (None, "", "", "timeout"))
     res = orch._run_build_verification_sync([{"name": "ts2", "local_path": str(d)}], {"per_repo": []})
     assert res["per_repo"][0]["passed"] is False
     assert "超时" in res["per_repo"][0]["error"]
 
-    def _boom(*a, **k):
+    def _boom(cmd, cwd, timeout):
         raise OSError("no such binary")
 
-    monkeypatch.setattr(subprocess, "run", _boom)
+    monkeypatch.setattr(orch, "_run_verify_cmd_sync", _boom)
     res = orch._run_build_verification_sync([{"name": "ts2", "local_path": str(d)}], {"per_repo": []})
     assert res["per_repo"][0]["passed"] is False
     assert "执行异常" in res["per_repo"][0]["error"]
@@ -496,12 +491,8 @@ def test_test_verification_marks_skipped_and_records_result(tmp_path, monkeypatc
     py.mkdir()
     (py / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
 
-    class _Proc:
-        returncode = 0
-        stdout = "ok"
-        stderr = ""
-
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(
+        orch, "_run_verify_cmd_sync", lambda cmd, cwd, timeout: (0, "ok", "", None))
     res = orch._run_test_verification_sync([{"name": "pyrepo", "local_path": str(py)}])
     assert res["checked"] is True
     assert res["per_repo"][0]["command"] == "python -m pytest -q"
@@ -705,3 +696,117 @@ def test_build_unified_workspace_rewrites_real_paths_to_sandbox(tmp_path):
     finally:
         if workspace:
             orch._cleanup_workspace(workspace)
+
+
+# ===========================================================================
+# 11. 验证命令超时必须杀整组进程（历史教训：npm/make 派生的孙进程挂死占住 worker）
+# ===========================================================================
+
+def test_verify_timeout_kills_whole_process_group(tmp_path, monkeypatch):
+    """真实子进程回归：孙进程持有 stdout 管道，若超时只杀直接子进程，
+    communicate 会一直挂到孙进程退出。整组被杀后应立即返回。"""
+    import time as _t
+    from forge.runners import common as _common
+
+    monkeypatch.setattr(_common, "BUILD_VERIFY_TIMEOUT", 2)
+    orch = make_orchestrator()
+    d = tmp_path / "slow"
+    d.mkdir()
+    # make 以子进程跑 recipe（sleep 30），同属一个进程组；整组被杀 → 立即返回
+    (d / "Makefile").write_text("all:\n\tsleep 30\n", encoding="utf-8")
+
+    t0 = _t.monotonic()
+    res = orch._run_build_verification_sync(
+        [{"name": "slow", "local_path": str(d)}], {"per_repo": []})
+    elapsed = _t.monotonic() - t0
+
+    entry = res["per_repo"][0]
+    assert entry["passed"] is False
+    assert "超时" in entry["error"]
+    assert elapsed < 15, (
+        f"超时后应杀整组立即返回，实际耗时 {elapsed:.1f}s —— "
+        "疑似孙进程未被清理（communicate 挂到孙进程退出）"
+    )
+
+
+# ===========================================================================
+# 13. 构建变更检测的鲁棒性（2026-12-13 审查复盘修复：P1-2 / P1-3 / P2-4 / P2-6 / P3-7）
+# ===========================================================================
+
+def _real_git_repo(tmp_path, name="order"):
+    """带初始提交的真实 git 仓库（_detect_build_changes 需要可读 HEAD）。"""
+    import subprocess
+    d = tmp_path / name
+    d.mkdir()
+    subprocess.run(["git", "init", "-q", str(d)], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for args in (["config", "user.email", "t@example.com"], ["config", "user.name", "t"]):
+        subprocess.run(["git", "-C", str(d), *args], check=True, capture_output=True)
+    (d / "base.txt").write_text("v\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(d), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(d), "commit", "-qm", "init"], check=True, capture_output=True)
+    return d
+
+
+def test_detect_build_changes_unicode_space_paths_and_artifacts(tmp_path):
+    """中文 / 空格路径不被转义成八进制串；未跟踪产物不进变更清单。
+
+    git 默认 core.quotepath=true 会输出 `"src/\\347\\224\\250..."`，此前 `line[3:]`
+    直接切出乱码（变更清单 / 事实清单 / py_compile 三处连锁失真）。
+    """
+    d = _real_git_repo(tmp_path)
+    (d / "src").mkdir()
+    (d / "src" / "用户服务.py").write_text("y", encoding="utf-8")
+    (d / "src" / "with space.py").write_text("z", encoding="utf-8")
+    (d / "node_modules" / "pkg").mkdir(parents=True)
+    (d / "node_modules" / "pkg" / "a.js").write_text("w", encoding="utf-8")
+
+    orch = make_orchestrator()
+    res = asyncio.run(orch._detect_build_changes([{"name": "订单", "local_path": str(d)}]))
+    assert res["checked"] is True
+    assert set(res["added"]) == {"src/用户服务.py", "src/with space.py"}
+    assert not any("node_modules" in p for p in res["added"]), "构建产物不算新增代码"
+    assert set(res["per_repo"][0]["added"]) == {"src/用户服务.py", "src/with space.py"}
+
+
+def test_detect_build_changes_non_git_reports_unchecked(tmp_path):
+    """所有绑定都非 git 时 checked 必须为 False：零变更门禁只拦「验过且无变更」，
+    不能把「没验过」当「验过且无变更」拦死确认（否则重跑同样结果，形成死锁）。
+    """
+    d = tmp_path / "plain"
+    d.mkdir()
+    orch = make_orchestrator()
+    res = asyncio.run(orch._detect_build_changes([{"name": "n", "local_path": str(d)}]))
+    assert res["checked"] is False
+    assert res["per_repo"] == []
+
+
+def test_detect_build_command_python_subdir_only(tmp_path):
+    """.py 全在子目录（顶层无标记文件）也要生成 py_compile 命令：有 .py 变更本身就是
+    足够信号，此前要求顶层标记会把这类项目静默漏验。
+    """
+    d = tmp_path / "pysub"
+    (d / "src").mkdir(parents=True)
+    (d / "src" / "m.py").write_text("x = 1\n", encoding="utf-8")
+    cmd = StageRunnersMixin._detect_build_command(str(d), {"added": ["src/m.py"], "modified": []})
+    assert cmd and cmd.startswith("python -m py_compile") and "src/m.py" in cmd
+
+
+def test_verify_marks_inconclusive_when_node_modules_missing(tmp_path, monkeypatch):
+    """副本缺 node_modules 时命令跑不起来：结果必须是「验不了」（inconclusive，
+    passed=None），不是「未通过」——红线 6 不编数。"""
+    d = tmp_path / "nodedep"
+    d.mkdir()
+    (d / "package.json").write_text('{"name": "x", "scripts": {"build": "tsc"}}', encoding="utf-8")
+    # 探测器会选 npm run build；把实跑替换为确定失败的桩（不依赖 npm 环境）
+    def fake_sync(cmd, cwd, timeout):
+        return 1, "", "error TS2307: Cannot find module", None
+    monkeypatch.setattr(StageRunnersMixin, "_run_verify_cmd_sync",
+                        staticmethod(lambda cmd, cwd, timeout: fake_sync(cmd, cwd, timeout)))
+    orch = make_orchestrator()
+    res = orch._run_build_verification_sync(
+        [{"name": "n", "local_path": str(d)}],
+        {"per_repo": [{"repo": "n", "added": [], "modified": ["a.ts"], "deleted": []}]})
+    item = res["per_repo"][0]
+    assert item["inconclusive"] is True and item["passed"] is None
+    assert "node_modules" in (item["error"] or "")

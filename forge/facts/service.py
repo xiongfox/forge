@@ -44,6 +44,7 @@ from .store import (
     merge_ref_check,
     normalize_fact,
 )
+from .cites import verify_cites
 from .verify import (VERDICT_FABRICATED, VERDICT_LISTED, VERDICT_TRUE,
                      attach_suggestions, basename_counts, path_miss_reason,
                      verify_doc_references)
@@ -85,6 +86,16 @@ class CodeFactsService:
     def granularity(self, stage_id: str = "",
                     stage: Optional[Dict[str, Any]] = None) -> str:
         return str(self._c("facts_granularity", stage_id, stage) or "symbol")
+
+    def cite_mode(self, stage_id: str = "",
+                  stage: Optional[Dict[str, Any]] = None) -> str:
+        """引用完整性拦截策略：`enforce` / `observe` / `off`。
+
+        与 `mode()` 正交：`mode` 管「要不要把清单注入提示词、要不要按旧口径判假」，
+        `cite_mode` 管「引用形态不合格时拦不拦」。两者分开是因为「注入」与「拦截」的
+        代价差一个量级——注入错了只是提示词长一点，拦错了会让整条需求确认不了。
+        """
+        return str(self._c("code_cite_mode", stage_id, stage) or "observe")
 
     def _int(self, key: str, default: int) -> int:
         try:
@@ -612,6 +623,21 @@ class CodeFactsService:
             min_facts=self._int("min_facts", 1), max_flag=self._int("max_flag", 12))
         if res.get("fabricated"):
             attach_suggestions(res, bindings)
+        # 形态与代码块出处（`cites.py`）：与上面的「真伪」判定**互不替代**——
+        # 那条管线允许「真文件 + 没行号」，这里专门补这一个缺口。仓库不可读时它只判形态。
+        cite = verify_cites(
+            content, bindings,
+            require_path=bool(self._policy("require_path", True)),
+            require_line=bool(self._policy("require_line", True)),
+            fences=bool(self._policy("cite_fences", True)),
+            fence_slack=self._int("fence_slack", 20),
+            max_flag=self._int("max_flag", 12))
+        res["cite_checked"] = bool(cite.get("checked"))
+        res["cite_skipped"] = cite.get("skipped") or ""
+        res["cites"] = cite.get("issues") or []
+        res["cite_counts"] = cite.get("counts") or {}
+        res["cite_truncated"] = int(cite.get("truncated") or 0)
+        # 「形态判据是否生效」要能被门禁读到：`cite_checked=false` 时门禁不得据此拦截。
         res["granularity"] = gran
         res["facts_signature"] = str(facts_state.get("signature") or "")
         res["stage"] = stage_id

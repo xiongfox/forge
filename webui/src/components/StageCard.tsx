@@ -1,11 +1,11 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Play, Check, RotateCcw, Pencil, Save, Maximize2, Lock, Loader2, AlertTriangle, Cpu, Settings2, ArrowDown, FileText, Sparkles, Download, FolderGit2, Wrench, Boxes, BookMarked, Wand2, Scale } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Play, Check, RotateCcw, Pencil, Maximize2, Lock, Loader2, AlertTriangle, Cpu, Settings2, ArrowDown, Sparkles, Download, FolderGit2, Boxes, BookMarked, Wand2, Scale } from "lucide-react";
 import { cn, fmtDate, downloadMarkdown, buildStageDocName } from "../lib/utils";
 import { replaceMermaidBlock } from "../lib/mermaidDoc";
 import { stageLabel, parallelSystemChips } from "../lib/stageView";
 import { deriveStageState } from "../lib/stageState";
 import { runNotice } from "../lib/runStatus";
-import { Button, Badge, Modal } from "./ui";
+import { Button, Badge } from "./ui";
 import { MarkdownView } from "./MarkdownView";
 import { ThoughtPanel } from "./ThoughtPanel";
 import { ReviewFindingsPanel } from "./ReviewFindingsPanel";
@@ -17,6 +17,12 @@ import { ReflectionPanel } from "./ReflectionPanel";
 import { ModelPlanSummary } from "./modelPlan/ModelPlanSummary";
 import { DocMetaBar } from "./DocMetaBar";
 import { RevisionPanel } from "./RevisionPanel";
+import {
+  StageFullscreenEditDialog,
+  StagePendingBlockedDialog,
+  StageExtConfirmDialog,
+  StageAdoptConfirmDialog,
+} from "./dialogs/StageCardDialogs";
 import { CliModelSelect } from "./modelPlan/CliModelSelect";
 import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
 import { PLAN_SELECT_CLASS, type PlanWriteResult } from "./modelPlan/modelPlanSelect";
@@ -92,6 +98,8 @@ export function StageCard({
   onRun, onConfirm, onReject, onSave, onFullscreen,
   // 反思闭环：改进重跑（F2/F7，依据上一轮反思差分反馈重跑）/ 重新反思（F5，仅重跑反思不清迭代）
   onReRunFix, onReReflect, reReflecting,
+  // 打开「跨系统交互契约台账」面板：门禁拦截（台账未闭环 / 契约回归失败）时的一键跳转出口
+  onOpenLedger,
   // 待确认项确认入口：逐项确认（可附带用户填写的决策意见 / 需输入类事项的确认信息）
   onConfirmPending,
   // 每阶段独立 LLM：当前生效的 provider/model + 可选项 + 变更回调
@@ -143,6 +151,8 @@ export function StageCard({
   // 反思闭环：改进重跑（依据上一轮反思差分反馈重跑）/ 重新反思（仅重跑反思、不进迭代）
   onReRunFix?: () => void;
   onReReflect?: () => void;
+  /** 打开台账面板（台账门禁 / 契约回归拦截时的可点出口；App 持有 ledgerOpen 状态） */
+  onOpenLedger?: () => void;
   /** 重新反思进行中（后端等 LLM 冷加载 + 长提示词预填充，可达数分钟）：按钮转 spinner + 禁用 */
   reReflecting?: boolean;
   onConfirmPending?: (text: string, input?: string) => void;
@@ -211,6 +221,11 @@ export function StageCard({
   const [fsEdit, setFsEdit] = useState(false);   // 全屏编辑态（建议模式）
   // 「未运行直接确认」二次弹窗（confirm_without_run 阶段，如 build）
   const [extConfirmOpen, setExtConfirmOpen] = useState(false);
+  // 「待确认事项未处理完」拦截说明弹窗：按钮不再 disabled（点了毫无反应），
+  // 改为可点击 → 说明缺什么、并一键滚到正文「待确认事项」章节定位。
+  const [blockedOpen, setBlockedOpen] = useState(false);
+  // 卡片根节点：限定 querySelector 在「本卡片」内找待确认章节，避免多阶段同屏时锚错。
+  const cardRef = useRef<HTMLDivElement | null>(null);
   // 构建阶段（有变更文件清单时）内容视图切换：默认「变更文件」清单，可切到「构建文档」回看全量产出
   const [buildView, setBuildView] = useState<"changes" | "doc">("changes");
   // 产出历史（版本链）面板：只在用户点「历史版本」时才拉取，不随卡片渲染预取
@@ -369,16 +384,20 @@ export function StageCard({
   // 没有它，失败只剩 3 秒 toast，事后无从追问「为什么失败 / 试了几次 / 是不是被打断」。
   const runInfo = runNotice(stage.last_run);
   const locked = !stage.runnable && stage.status === "pending";
-  // build 阶段（sdlc.yaml: confirm_without_run: true）允许「未运行直接确认」：代码修改可能通过
-  // 外部工具（自有 Claude Code 会话 / IDE）完成，使用者确认后即解锁下游。
-  const isBuild = stage.id === "build";
+  // 写码阶段（sdlc.yaml: writes_code）允许「未运行直接确认」（confirm_without_run）：
+  // 代码修改可能通过外部工具（自有 Claude Code 会话 / IDE）完成，使用者确认后即解锁下游。
+  // 判据用后端下发的 writes_code（stage_writes_code 同口径），不硬编码 stage_id——
+  // 自定义写码阶段同样具备变更面板 / 客观验证 / 上游门禁这套能力（红线 3 单一判据源）。
+  const writesCode = stage.writes_code === true;
   const isTest = stage.id === "test";
   // 构建阶段：把后端实跑得到的「本地构建/编译验证」整理为客观验证清单，
   // 与 LLM 反思并列展示（让编译不通过这类事实无法被文字描述掩盖）。
+  // inconclusive（副本缺依赖「验不了」）不进反思清单——它不是结论，混进去会让
+  // 反思把「验不了」当「未通过」处理（红线 6：不编数）。
   const buildObjectiveChecks: ObjectiveCheck[] | undefined =
-    isBuild && stage.build_check
+    writesCode && stage.build_check
       ? stage.build_check.per_repo
-          .filter((r) => !r.skipped)
+          .filter((r) => !r.skipped && !r.inconclusive)
           .map((r) => ({
             label: `本地构建/编译（${r.repo}）`,
             passed: !!r.passed,
@@ -402,12 +421,13 @@ export function StageCard({
   // 当前阶段要喂给反思面板的客观验证清单（build→构建、test→测试；其余阶段无）。
   const objectiveChecks: ObjectiveCheck[] | undefined =
     buildObjectiveChecks || testObjectiveChecks;
-  // 除 build 外，其它阶段的「确认 / 重新确认」必须先「运行 / 重新运行」产生产出后才能用
-  // （与后端 confirm_stage 同款门禁：非 build 无 draft_content 会抛「尚无 draft 产出，无法确认」）。
-  const confirmRequiresRun = !isBuild;
-  // 直接确认（不运行）仅 build 适用；其余阶段必须经执行产出 draft 后才能确认 / 重新确认。
+  // 非写码阶段的「确认 / 重新确认」必须先「运行 / 重新运行」产生产出后才能用
+  // （与后端 confirm_stage 同款门禁：无 draft_content 会抛「尚无 draft 产出，无法确认」）。
+  const confirmRequiresRun = !writesCode;
+  // 直接确认（不运行）仅 confirm_without_run 的阶段适用（后端 allows_confirm_without_run 同口径）；
+  // 其余阶段必须经执行产出 draft 后才能确认 / 重新确认。
   const showDirectConfirm =
-    !!stage.confirm_without_run && isBuild &&
+    !!stage.confirm_without_run &&
     (stage.status === "pending" || stage.status === "draft");
   // 可确认：本阶段有草稿（draft，普通阶段运行后即可确认）或允许「未运行/已运行直接确认」
   // （confirm_without_run 的 build，pending 未运行或 draft 无需重跑）；运行中不可确认。
@@ -447,6 +467,28 @@ export function StageCard({
       title: `执行节点判定尚有阻塞：${names.join("、") || "详见门禁结论"}。下一步：${action}`,
       firstAction: action === "详见门禁结论" ? undefined : action.split("；")[0] };
   })();
+  // 门禁拦截的「下一步」必须可点：blocked_by → 站内已有出口的路由表。
+  // 只有文案没有按钮时，用户看到「去台账面板逐条确认」还得自己找入口——这正是
+  // 评审点名的采纳断点（拦截→建议→重跑闭环断在最后一厘米）。出口全部复用既有
+  // 状态（台账面板 / 重新反思），不新增第二个事实源。
+  const gateActions: { key: string; label: string; run: () => void }[] = (() => {
+    if (!gateResult || gateResult.scope !== "confirm" || !gateResult.fresh || gateResult.passed) return [];
+    const seen = new Set<string>();
+    const out: { key: string; label: string; run: () => void }[] = [];
+    for (const b of gateResult.blockers ?? []) {
+      const key = b?.blocked_by;
+      if (!key || seen.has(key)) continue;
+      if ((key === "interaction_ledger" || key === "ledger_provisional"
+           || key === "contract_regression") && onOpenLedger) {
+        seen.add(key);
+        out.push({ key, label: "打开台账面板", run: onOpenLedger });
+      } else if (key === "reflection_stale" && onReReflect) {
+        seen.add(key);
+        out.push({ key, label: "重新反思", run: onReReflect });
+      }
+    }
+    return out;
+  })();
   // 上一阶段（上游）仍未确认的待确认事项计数：确认本阶段前的门禁（后端 confirm_stage
   // 同款校验，409 兜底）。按「每阶段只展示自己的待确认 / 已确认事项」原则，这里只把计数
   // 放在「确认」按钮的提示上，不在本阶段卡片罗列他阶段事项——点击「确认」会由 App 指引
@@ -462,7 +504,7 @@ export function StageCard({
   // gate_missing 即 check_gate 算出的「未确认上游」清单（build 的上游 = design）。
   // 运行 / 重新运行已经 !stage.runnable 覆盖；这里补齐确认 / 重新确认两侧，
   // 且 confirm_without_run 的外部直接确认同样不豁免（未确认设计就确认构建属状态倒挂）。
-  const buildUpstreamGate = isBuild && (stage.gate_missing || []).length > 0;
+  const buildUpstreamGate = writesCode && (stage.gate_missing || []).length > 0;
   // review 阶段：「评审范围 4 要素」（代码分支 / 本地代码库地址 / 代码时间范围 /
   // 提交记录匹配关键字，scope_key 非空）虽由代码库绑定自动解析（上游确认后才注入），但其
   // 「确认动作」发生在评审阶段，是评审阶段自己的待确认事项——在标准「待确认 / 已确认
@@ -660,23 +702,62 @@ export function StageCard({
   const execModeText = effShell ? cliLabel : "自研";
   const execModelText = effShell
     ? (execNative
-        ? (stage.shell_model || "CLI 默认模型")
+        ? (stage.shell_model || execMeta?.default_model || "CLI 默认模型")
         : (stage.model || cliDefaultModel || "—"))
     : (llm.model || stage.model || "—");
   const reviewModeText = rvShell ? (rvMeta?.label || "执行器") : "自研";
   const reviewModelText = rvNative
-    ? (reviewer?.shell_model || "CLI 默认模型")
+    ? (reviewer?.shell_model || rvMeta?.default_model || "CLI 默认模型")
     : (rvModel || "跟随执行方案");
   const planExecText = `${execModeText} · ${execModelText}`;
   const planReviewText = `${reviewModeText} · ${reviewModelText}`;
 
   const doSave = () => { onSave(val); onEditingChange(false); };
 
+  // 主次权重规则（同一时刻只留一个强按钮，避免多个实心按钮抢焦点）：
+  //   无产出                  → 「运行」是唯一能推进的动作 → 主按钮
+  //   有产出、门禁未降级        → 「确认」是唯一出口（绿色实心）→ 重跑 / 改进重跑退为描边
+  //   有产出、门禁已降级        → 该做的是重跑；此时若有「改进重跑」（带反思反馈的定向重跑），
+  //                              它比通用重跑更该被优先点 → 它升主按钮，通用重跑退描边
+  //   待确认事项未处理          → 谁都推不动 → 全部描边（可点击，点了说明原因）
+  const needsRerun = !hasOutput || confirmDegraded;
+  const fixVisible = !!onReRunFix && (stage.iteration ?? 0) > 0 && hasOutput && !running && !opBlocked;
+  const runVariant: "primary" | "outline" =
+    !opBlocked && needsRerun && !fixVisible ? "primary" : "outline";
+  const fixVariant: "primary" | "outline" =
+    !opBlocked && needsRerun && fixVisible ? "primary" : "outline";
+
+  // 门禁拦截 → 可操作闭环：滚动到本卡片正文的「待确认事项」章节并短暂描边高亮。
+  // 待确认项由 PendingItemCard 内联在文档正文里，不是独立面板，所以只能用锚点定位。
+  // 高亮用 WAAPI 而不是 classList：这套界面状态更新频繁，React 重渲染会把直接写上的
+  // className 覆盖掉，导致「点了但看不出跳哪了」；动画挂在元素自身样式上，不受影响。
+  const goToPending = () => {
+    setBlockedOpen(false);
+    window.setTimeout(() => {
+      const host = cardRef.current?.querySelector<HTMLElement>("[data-pending-section]");
+      if (!host) return;
+      host.scrollIntoView({ behavior: "smooth", block: "center" });
+      host.animate(
+        [
+          // 用主色蓝而不是琥珀：待确认卡片本身已是琥珀边框，同色高亮等于「整块都黄」，
+          // 看不出哪里是刚跳过去的。蓝色描边 + 极淡底色与警示层级拉开，1.8s 后自动淡出。
+          { outline: "2px solid rgba(37,99,235,0.90)", outlineOffset: "4px", backgroundColor: "rgba(37,99,235,0.06)" },
+          { outline: "2px solid rgba(37,99,235,0.90)", outlineOffset: "4px", backgroundColor: "rgba(37,99,235,0.06)", offset: 0.65 },
+          { outline: "2px solid rgba(37,99,235,0.00)", outlineOffset: "4px", backgroundColor: "rgba(37,99,235,0.00)" },
+        ],
+        { duration: 1800, easing: "ease-out" },
+      );
+    }, 60);
+  };
+
   return (
-    <div className={cn("rounded-xl border bg-card shadow-card overflow-hidden", locked ? "opacity-70 border-border" : "border-border")}>
+    // 注意：这里不能用 overflow-hidden。底部操作条要 sticky bottom-0 跟随长文档滚动，
+    // 而 overflow:hidden 的祖先会成为 sticky 的包含块（该容器自身不滚动 → sticky 完全失效）。
+    // 头部的引用条自带 rounded-t-xl，圆角不会露白。
+    <div ref={cardRef} className={cn("rounded-xl border bg-card shadow-card", locked ? "opacity-70 border-border" : "border-border")}>
       {/* 本阶段引用的文档（需求点 2）：调研/各阶段引用需求文档；其余阶段额外引用上游已确认产出；
           需求级文件引用（外部接口 / 三方平台地址 / 参考文件）作为全阶段可引用的资料列出。 */}
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-1.5 border-b border-border bg-muted/40 text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-1.5 border-b border-border bg-muted/40 text-[11px] rounded-t-xl">
         <span className="font-semibold text-foreground/80 flex items-center gap-1">
           <BookMarked className="h-3.5 w-3.5 text-brand" /> 引用
         </span>
@@ -692,13 +773,16 @@ export function StageCard({
           </span>
         )}
       </div>
-      <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
+      {/* 卡片头：桌面一行（序号 + 标题 + 右侧徽标），窄屏允许换行。
+          窄屏必须换行的原因：右侧徽标（模型 / 状态 / 运行留痕）合计超过 200px，
+          单行时把中间的标题列压到 13px 宽，「设计」两个字只能逐字竖排。 */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 border-b border-border">
         <div className="w-7 h-7 shrink-0 rounded-full bg-brand/10 text-brand flex items-center justify-center font-bold text-[13px]">
           {stage.order}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
-            <div className="font-bold text-[17px] leading-tight tracking-tight text-foreground">{stageLabel(stage)}</div>
+            <div className="font-bold text-[17px] leading-tight tracking-tight text-foreground whitespace-nowrap">{stageLabel(stage)}</div>
             {currentSystemName ? (
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold text-brand bg-brand/10 border border-brand/30 whitespace-nowrap shrink-0"
@@ -712,7 +796,9 @@ export function StageCard({
             执行：{stage.roles.join(" → ")} ｜ 验收：{stage.accept_role}
           </div>
         </div>
-        <div className="ml-auto flex items-center gap-2">
+        {/* 右侧徽标组：窄屏独占一行（basis-full）并允许自身换行，不再跟标题抢宽度；
+            桌面恢复右对齐、单行。 */}
+        <div className="flex basis-full flex-wrap items-center gap-2 sm:ml-auto sm:basis-auto">
           {/* 定制 / 默认模型徽章：从右侧「流程进度」移到这里（看板区横向空间充足，
               可完整展示模型名，不再需要截断）。点击「定制」按钮可改提示词 / 模型 / 验收标准。
               执行器(shell) 模式下模型由 CLI 后端决定，徽章改展示「执行器 · CLI 名」。 */}
@@ -790,91 +876,135 @@ export function StageCard({
       {/* 产出区（全宽，中间看板直接查看 / 修改，无弹窗）
           验收标准 / 门禁提示已移至右侧「流程进度」面板底部，此处只聚焦产出 */}
       <div className="px-4 py-3 flex flex-col gap-2">
-          {/* 最近一次运行的留痕（失败 / 中断 / 被拦截 / 降级）：常驻在卡片上，
-              不随 toast 消失——「为什么失败、试了几次、是不是被打断」必须事后可查。 */}
-          {runInfo && (
-            <div
-              className={cn(
-                "flex items-start gap-2 rounded-lg border px-3 py-2",
-                runInfo.tone === "bad" ? "border-bad/40 bg-bad-soft" : "border-warn/40 bg-warn-soft"
-              )}
-            >
-              <AlertTriangle
-                className={cn("h-4 w-4 shrink-0 mt-0.5", runInfo.tone === "bad" ? "text-bad" : "text-warn")}
-              />
-              <div className="text-[12px] leading-6 text-foreground/90">
-                <span className={cn("font-bold", runInfo.tone === "bad" ? "text-bad-text" : "text-warn-text")}>
-                  {runInfo.title}
-                </span>
-                <span className="ml-2 text-muted-foreground">{runInfo.detail}</span>
+          {/* ---- 拦截摘要区：所有 warn 类提示收敛为**一个**区块，逐条列原因 + 内联动作 ----
+              此前留痕条 / stale 条 / 反思过期条 / 反思停滞条 / 待确认条 / 评审范围条各自
+              独立成条、视觉权重相同，一次「需重跑」同屏可叠 4-5 条黄条，主次不清。
+              现在统一进一个容器（rows 数组驱动），行内保留各自的动作按钮；
+              runInfo 的 bad 色在行内保留（严重度仍可见，但不各开一个框）。 */}
+          {(() => {
+            const rows: { key: string; tone: "bad" | "warn"; node: ReactNode }[] = [];
+            // 最近一次运行的留痕（失败 / 中断 / 被拦截 / 降级）：常驻不随 toast 消失。
+            if (runInfo) {
+              rows.push({ key: "run", tone: runInfo.tone === "bad" ? "bad" : "warn", node: (
+                <>
+                  <AlertTriangle className={cn("h-4 w-4 shrink-0 mt-0.5", runInfo.tone === "bad" ? "text-bad" : "text-warn")} />
+                  <div className="text-[12px] leading-6 text-foreground/90">
+                    <span className={cn("font-bold", runInfo.tone === "bad" ? "text-bad-text" : "text-warn-text")}>
+                      {runInfo.title}
+                    </span>
+                    <span className="ml-2 text-muted-foreground">{runInfo.detail}</span>
+                  </div>
+                  {/* 「产出未生效」必须自带出口：提示指向的问题就在这里解决 */}
+                  {runInfo.kind === "conflict" && requirementId && (
+                    <Button variant="outline" size="xs" className="ml-auto shrink-0"
+                      onClick={() => setRevisionOpen(true)}>
+                      查看待决版本
+                    </Button>
+                  )}
+                </>
+              )});
+            }
+            // 需重跑的详细原因（上游 / 需求变更来源）：修饰信息，不改写主状态名。
+            if (state.key === "stale") {
+              rows.push({ key: "stale", tone: "warn", node: (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="text-[12px] text-foreground/90">
+                    {stage.stale_reason ? (
+                      <>
+                        <span className="font-bold text-warn">产出需重做</span>
+                        {stage.stale_reason}
+                        {stage.stale_at ? `（变更于 ${fmtDate(stage.stale_at)}）` : ""}
+                      </>
+                    ) : (
+                      <>
+                        <span className="font-bold text-warn">上游产出已变更</span>
+                        （{stage.stale_from} 于 {fmtDate(stage.stale_at)} 修改）。
+                        本阶段产出基于旧输入生成，<span className="font-bold">建议重新运行并再次确认</span>。
+                      </>
+                    )}
+                  </div>
+                </>
+              )});
+            }
+            // 反思闭环（F5）：过期 → 带「重新反思」动作；停滞（F6）→ 提示人工介入。
+            if (stage.reflection_stale) {
+              rows.push({ key: "reflection_stale", tone: "warn", node: (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="flex-1 text-[12px] text-foreground/90">
+                    <span className="font-bold text-warn">反思已过期</span>
+                    <span className="ml-1">产出或验收标准已变更，既有反思结论不再代表当前判定。点「确定」会先自动重新反思再判定；也可现在重判。</span>
+                  </div>
+                  {onReReflect && !running && (
+                    <Button size="sm" variant="ok" loading={reReflecting}
+                      onClick={onReReflect}
+                      title={reReflecting
+                        ? "反思进行中：本地模型冷加载 + 长提示词预填充，可能耗时数分钟，请稍候"
+                        : "仅基于当前产出重新跑一遍验收反思，不重写产出、不进迭代"}>
+                      {reReflecting ? "反思中…" : (<><RotateCcw className="h-3.5 w-3.5" /> 重新反思</>)}
+                    </Button>
+                  )}
+                </>
+              )});
+            }
+            if (stage.reflection_stalled) {
+              rows.push({ key: "reflection_stalled", tone: "warn", node: (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="text-[12px] text-foreground/90">
+                    <span className="font-bold text-warn">多轮未收敛</span>
+                    <span className="ml-1">已连续多轮反思仍有未达标项且未下降，建议人工介入核查验收标准或产出，而非继续自动重跑。</span>
+                  </div>
+                </>
+              )});
+            }
+            // 评审范围不可用（review 阶段）：采集失败 / 未绑定代码库。
+            if (stage.id === "review" && !reviewScopeLoading && !(reviewScope && reviewScope.ok)) {
+              rows.push({ key: "review_scope", tone: "warn", node: (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="text-[12px] leading-6 text-foreground/90">
+                    <span className="font-bold text-warn">
+                      {reviewScope ? "评审代码采集失败" : "评审需要先绑定代码库"}
+                    </span>
+                    {reviewScope?.message
+                      ? `：${reviewScope.message}`
+                      : "（在「代码库」中绑定本需求的 git 仓库，填写本地路径与分支；评审将自动按整条分支 + 需求名称关键词确定范围）——点「绑定代码库」前往。"}
+                  </div>
+                </>
+              )});
+            }
+            // 待确认门禁：本阶段尚有未确认事项，四类操作暂不可用。
+            if (opBlocked) {
+              rows.push({ key: "op_blocked", tone: "warn", node: (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="text-[12px] leading-6 text-foreground/90">
+                    <span className="font-bold text-warn">待确认事项未全部确认</span>
+                    （尚有 {ownPendingCount} 项）。运行 / 重新运行 / 确认 / 重新确认 暂不可用，
+                    请先在下方「待确认事项」区逐项确认 / 勾除后再继续。
+                  </div>
+                </>
+              )});
+            }
+            if (!rows.length) return null;
+            return (
+              <div data-testid="gate-summary-block"
+                className="rounded-xl border border-warn/40 bg-warn-soft px-3 py-2.5 space-y-2">
+                <div className="text-[11px] font-semibold text-warn-text">
+                  本阶段需要注意（{rows.length}）
+                </div>
+                {rows.map((r) => (
+                  <div key={r.key} className={cn(
+                    "flex items-start gap-2 rounded-lg px-1 py-0.5",
+                    r.tone === "bad" && "border-l-2 border-bad pl-2")}>
+                    {r.node}
+                  </div>
+                ))}
               </div>
-              {/* 「产出未生效」必须自带出口：提示指向的问题就在这里解决（对比后采用），
-                  只写一句警告而不给点开的地方，用户只能自己去翻「历史版本」碰运气。 */}
-              {runInfo.kind === "conflict" && requirementId && (
-                <Button
-                  variant="outline" size="xs" className="ml-auto shrink-0"
-                  onClick={() => setRevisionOpen(true)}
-                >
-                  查看待决版本
-                </Button>
-              )}
-            </div>
-          )}
-          {/* 需重跑的详细原因（上游 / 需求变更来源）属于修饰信息，单独展示，不改写主状态名 */}
-          {state.key === "stale" && (
-            <div className="flex items-start gap-2 rounded-lg border border-warn/40 bg-warn-soft px-3 py-2">
-              <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
-              <div className="text-[12px] text-foreground/90">
-                {stage.stale_reason ? (
-                  <>
-                    <span className="font-bold text-warn">产出需重做</span>
-                    {stage.stale_reason}
-                    {stage.stale_at ? `（变更于 ${fmtDate(stage.stale_at)}）` : ""}
-                  </>
-                ) : (
-                  <>
-                    <span className="font-bold text-warn">上游产出已变更</span>
-                    （{stage.stale_from} 于 {fmtDate(stage.stale_at)} 修改）。
-                    本阶段产出基于旧输入生成，<span className="font-bold">建议重新运行并再次确认</span>。
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* 反思闭环（F5）：反思已过期——产出被人工编辑 / 重跑、或验收标准被定制改动后，
-              既有反思结论不再代表当前判定。黄色提示 + 「重新反思」按钮
-              （仅基于当前产出与当前标准重跑反思，不进迭代、不改写产出）。 */}
-          {stage.reflection_stale && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/60 px-3 py-2">
-              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-              <div className="flex-1 text-[12px] text-foreground/90">
-                <span className="font-bold text-amber-700">反思已过期</span>
-                <span className="ml-1">产出或验收标准已变更，既有反思结论不再代表当前判定。点「确定」会先自动重新反思再判定；也可现在重判。</span>
-              </div>
-              {onReReflect && !running && (
-                <Button size="sm" variant="ok" loading={reReflecting}
-                  onClick={onReReflect}
-                  title={reReflecting
-                    ? "反思进行中：本地模型冷加载 + 长提示词预填充，可能耗时数分钟，请稍候"
-                    : "仅基于当前产出重新跑一遍验收反思，不重写产出、不进迭代"}>
-                  {reReflecting ? "反思中…" : (<><RotateCcw className="h-3.5 w-3.5" /> 重新反思</>)}
-                </Button>
-              )}
-            </div>
-          )}
-
-          {/* 反思闭环（F6）：多轮未收敛——最近两轮反思 unmet 均 >0 且未下降，避免无限自动重跑，
-              改提示人工介入。与「过期」不同：这是反复改进仍不达标，而非产出变了。 */}
-          {stage.reflection_stalled && (
-            <div className="flex items-start gap-2 rounded-lg border border-rose-300/60 bg-rose-50/60 px-3 py-2">
-              <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" />
-              <div className="text-[12px] text-foreground/90">
-                <span className="font-bold text-rose-700">多轮未收敛</span>
-                <span className="ml-1">已连续多轮反思仍有未达标项且未下降，建议人工介入核查验收标准或产出，而非继续自动重跑。</span>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
 
           {/* 运行结束后保留最后一条状态播报作收尾提示（如「已保存为草稿」/ 执行失败），
@@ -942,7 +1072,7 @@ export function StageCard({
                 meta={stage.doc_meta}
                 onOpenHistory={requirementId ? () => setRevisionOpen(true) : undefined}
               />
-              {isBuild && stage.changed_files ? (
+              {writesCode && stage.changed_files ? (
                 // 构建阶段（执行器直接改码）有变更文件清单时：默认以「变更文件」清单呈现产出，
                 // 与文档类阶段（调研/设计/评审）明显区分；可切到「构建文档」回看全量产出。
                 <div className="space-y-2">
@@ -1002,7 +1132,7 @@ export function StageCard({
                 </div>
               )}
               {/* 构建阶段：本地构建/编译验证的客观结果（实跑得到的硬证据），与反思并列展示 */}
-              {isBuild && stage.build_check && <BuildVerifyPanel buildCheck={stage.build_check} />}
+              {writesCode && stage.build_check && <BuildVerifyPanel buildCheck={stage.build_check} />}
               {/* 测试阶段：自动化测试验证的客观结果（实跑得到的硬证据），与反思并列展示 */}
               {isTest && stage.test_check && <TestVerifyPanel testCheck={stage.test_check} />}
               {/* 运行后验收反思：产出是否满足本阶段验收标准的逐条判定（随草稿持久化，
@@ -1404,19 +1534,7 @@ export function StageCard({
               </div>
             </div>
           )}
-          {stage.id === "review" && !reviewScopeLoading && !(reviewScope && reviewScope.ok) && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/60 px-3 py-2">
-              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-              <div className="text-[12px] leading-6 text-foreground/90">
-                <span className="font-bold text-amber-700">
-                  {reviewScope ? "评审代码采集失败" : "评审需要先绑定代码库"}
-                </span>
-                {reviewScope?.message
-                  ? `：${reviewScope.message}`
-                  : "（在「代码库」中绑定本需求的 git 仓库，填写本地路径与分支；评审将自动按整条分支 + 需求名称关键词确定范围）——点「绑定代码库」前往。"}
-              </div>
-            </div>
-          )}
+          {/* 评审范围不可用提示已并入顶部「拦截摘要区」（见上方 rows），此处不再单独成条 */}
 
           {/* review 阶段：评审范围 4 要素待确认时给「全部采纳建议值」。
               这几项不写在产出文档里（独立事实源），逐项确认入口在下方正文里，但多系统时
@@ -1451,17 +1569,7 @@ export function StageCard({
             </div>
           )}
 
-          {/* 所有阶段通用：本阶段待确认事项未全部确认时，统一提示四种操作暂不可用 */}
-          {opBlocked && (
-            <div className="flex items-start gap-2 rounded-lg border border-amber-300/60 bg-amber-50/60 px-3 py-2">
-              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
-              <div className="text-[12px] leading-6 text-foreground/90">
-                <span className="font-bold text-amber-700">待确认事项未全部确认</span>
-                （尚有 {ownPendingCount} 项）。运行 / 重新运行 / 确认 / 重新确认 暂不可用，
-                请先在上方「待确认事项」区逐项确认 / 勾除后再继续。
-              </div>
-            </div>
-          )}
+          {/* 待确认门禁提示已并入顶部「拦截摘要区」，此处不再单独成条 */}
 
           {/* 并行运行逐系统状态：实时正文只跟随「当前系统」（多条流合并会把正文拼成乱序），
               这里补的是全局进度——哪个系统跑完了、哪个被上游门禁拦下，一眼可见。 */}
@@ -1510,16 +1618,20 @@ export function StageCard({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2">
+          {/* 底部操作条 sticky：阶段卡片实测常超 1500px（长正文 + 逐条待确认自带的输入框），
+              普通 div 沉在底部，等于「读到一半想运行 / 确认却够不到」。贴上滚动容器底边后
+              滚动全程可用；负外边距抵消内容区 padding，右侧圆角对齐卡片。
+              注意父级不能有 overflow-hidden，否则 sticky 会失效（见卡片根节点注释）。 */}
+          <div className="sticky bottom-0 z-10 -mx-4 -mb-3 mt-2 flex flex-nowrap items-center gap-2 overflow-x-auto rounded-b-xl border-t border-border bg-card px-4 py-3 sm:flex-wrap sm:overflow-x-visible [&>button]:shrink-0">
             {/* 运行 / 重新运行：按是否已有产出切换；所有阶段统一受「本阶段待确认事项是否全部确认」门禁 */}
             {!hasOutput ? (
               <Button
                 size="sm"
-                variant="primary"
-                onClick={onRun}
-                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
+                variant={runVariant}
+                onClick={opBlocked ? () => setBlockedOpen(true) : onRun}
+                disabled={!stage.runnable || running || !executionAvailable}
                 title={opBlocked
-                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再运行`
+                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，点击查看原因并定位`
                   : !stage.runnable
                     ? "上游阶段尚未确认：请先确认上游阶段，再运行本阶段"
                     : undefined}
@@ -1530,11 +1642,11 @@ export function StageCard({
             ) : (
               <Button
                 size="sm"
-                variant="primary"
-                onClick={onRun}
-                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
+                variant={runVariant}
+                onClick={opBlocked ? () => setBlockedOpen(true) : onRun}
+                disabled={!stage.runnable || running || !executionAvailable}
                 title={opBlocked
-                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再重新运行`
+                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，点击查看原因并定位`
                   : !stage.runnable
                     ? "上游阶段尚未确认：请先确认上游阶段，再重新运行本阶段"
                     : "重新运行本阶段产出"}
@@ -1551,16 +1663,19 @@ export function StageCard({
               <Button
                 size="sm"
                 variant="outline"
-                onClick={onRunAll}
-                disabled={!stage.runnable || running || opBlocked || !executionAvailable}
+                onClick={opBlocked ? () => setBlockedOpen(true) : onRunAll}
+                disabled={!stage.runnable || running || !executionAvailable}
                 title={opBlocked
-                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再并行运行`
+                  ? `尚有 ${ownPendingCount} 项待确认事项未确认，点击查看原因并定位`
                   : !stage.runnable
                     ? "上游阶段尚未确认：请先确认上游阶段，再并行运行本阶段"
                     : `在全部 ${codebases?.length} 个已绑定系统上并行运行本阶段`}
               >
                 <Boxes className="h-3.5 w-3.5" />
-                并行运行全部系统（{codebases?.length ?? 0}）
+                {/* 窄屏只留「并行（N）」：全称 173px，会把「确认」挤出首屏，用户得横滑才看得到 */}
+                <span className="hidden sm:inline">并行运行全部系统</span>
+                <span className="sm:hidden">并行</span>
+                （{codebases?.length ?? 0}）
               </Button>
             )}
 
@@ -1570,7 +1685,7 @@ export function StageCard({
             {onReRunFix && (stage.iteration ?? 0) > 0 && hasOutput && !running && !opBlocked && (
               <Button
                 size="sm"
-                variant="primary"
+                variant={fixVariant}
                 onClick={onReRunFix}
                 title="依据上一轮验收反思（未达标项 + 改进建议）做一次针对性改进重跑，并递增迭代序号"
               >
@@ -1590,6 +1705,13 @@ export function StageCard({
                     下一步：{gateTone.firstAction}
                   </span>
                 )}
+                {/* 拦截出口按钮：文案说「去哪」，按钮直接带你去（同屏只出一种出口，避免按钮堆叠） */}
+                {gateActions.slice(0, 1).map((a) => (
+                  <Button key={a.key} size="sm" variant="outline"
+                    onClick={a.run} title={`前往处理：${gateTone.firstAction || a.label}`}>
+                    {a.label}
+                  </Button>
+                ))}
               </span>
             )}
 
@@ -1598,15 +1720,20 @@ export function StageCard({
             {stage.status !== "confirmed" ? (
               <Button
                 size="sm"
-                variant={confirmDegraded ? "outline" : "ok"}
-                onClick={() => { if (showDirectConfirm) { setExtConfirmOpen(true); return; } onConfirm(); }}
-                disabled={!canConfirm || opBlocked || showUpstreamGate || buildUpstreamGate || (confirmRequiresRun && !hasOutput)}
+                variant={confirmDegraded || opBlocked ? "outline" : "ok"}
+                onClick={() => {
+                  // 待确认事项未处理完：不再「点不动」，改为弹说明 + 一键定位
+                  if (opBlocked) { setBlockedOpen(true); return; }
+                  if (showDirectConfirm) { setExtConfirmOpen(true); return; }
+                  onConfirm();
+                }}
+                disabled={running || showUpstreamGate || buildUpstreamGate || (!opBlocked && (!canConfirm || (confirmRequiresRun && !hasOutput)))}
                 title={buildUpstreamGate
                   ? "需先确认上游阶段（设计阶段）：设计确定或重新确定后，才能确认构建阶段"
                   : confirmRequiresRun && !hasOutput
                     ? "请先「运行」或「重新运行」本阶段产出，再确认"
                     : opBlocked
-                      ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再确认本阶段`
+                      ? `尚有 ${ownPendingCount} 项待确认事项未确认，点击查看原因并定位`
                       : showUpstreamGate
                         ? `上一阶段尚有 ${upstreamPendingTotal} 项待确认事项，需全部确认后才能确认本阶段`
                         : confirmDegraded
@@ -1620,15 +1747,15 @@ export function StageCard({
             ) : (
               <Button
                 size="sm"
-                variant={confirmDegraded ? "outline" : "ok"}
-                onClick={onConfirm}
-                disabled={running || opBlocked || showUpstreamGate || buildUpstreamGate || (confirmRequiresRun && !hasOutput)}
+                variant={confirmDegraded || opBlocked ? "outline" : "ok"}
+                onClick={() => { if (opBlocked) { setBlockedOpen(true); return; } onConfirm(); }}
+                disabled={running || showUpstreamGate || buildUpstreamGate || (!opBlocked && (confirmRequiresRun && !hasOutput))}
                 title={buildUpstreamGate
                   ? "需先确认上游阶段（设计阶段）：设计确定或重新确定后，才能重新确认构建阶段"
                   : confirmRequiresRun && !hasOutput
                     ? "请先「运行」或「重新运行」本阶段产出，再重新确认"
                     : opBlocked
-                      ? `尚有 ${ownPendingCount} 项待确认事项未确认，须先逐项确认后再重新确认`
+                      ? `尚有 ${ownPendingCount} 项待确认事项未确认，点击查看原因并定位`
                       : showUpstreamGate
                         ? `上一阶段尚有 ${upstreamPendingTotal} 项待确认事项，需全部确认后才能重新确认本阶段`
                         : confirmDegraded
@@ -1679,85 +1806,41 @@ export function StageCard({
 
       {/* 全屏编辑：点编辑直接全屏大视野编辑阶段产出，保存即回写看板 */}
       {(fsEdit || editing) && (
-        <Modal
-          open
-          onClose={() => { setFsEdit(false); if (editing) onEditingChange(false); }}
+        <StageFullscreenEditDialog
           title={`全屏编辑 · ${stage.label || stage.name}`}
-          description="大视野编辑，保存后回到看板"
-          width="max-w-4xl"
-        >
-          <textarea
-            value={val}
-            onChange={(e) => setVal(e.target.value)}
-            className="min-h-[60vh] w-full rounded-lg border border-input bg-card p-4 text-[13px] font-mono leading-7 outline-none focus:border-brand focus-visible:ring-2 focus-visible:ring-ring resize-y"
-            spellCheck={false}
-          />
-          <div className="flex items-center gap-2 pt-3 border-t border-border mt-3">
-            <Button size="sm" variant="primary" onClick={() => { setFsEdit(false); doSave(); }}>
-              <Save className="h-3.5 w-3.5" /> 保存
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => { setFsEdit(false); if (editing) onEditingChange(false); }}>取消</Button>
-          </div>
-        </Modal>
+          val={val}
+          onValChange={setVal}
+          onSave={() => { setFsEdit(false); doSave(); }}
+          onClose={() => { setFsEdit(false); if (editing) onEditingChange(false); }}
+        />
       )}
 
-      {/* 「直接确认（不运行）」二次确认（confirm_without_run 阶段，如 build）：
-          pending（未运行）或 draft（已运行过、无需重跑）都可走此路径，确认前明确语义，避免误点 */}
-      <Modal
+      {/* 待确认事项未处理完 → 点按钮不再「毫无反应」。门禁是这套工作台的核心差异化，
+          拦截必须伴随可执行建议（说清缺哪几项、谁才能拍板、下一步点哪里）。 */}
+      <StagePendingBlockedDialog
+        open={blockedOpen}
+        onClose={() => setBlockedOpen(false)}
+        ownPendingCount={ownPendingCount}
+        goToPending={goToPending}
+        stage={stage}
+      />
+
+      {/* 「直接确认（不运行）」二次确认（confirm_without_run 阶段，如 build） */}
+      <StageExtConfirmDialog
         open={extConfirmOpen}
         onClose={() => setExtConfirmOpen(false)}
-        title={stage.has_draft ? "直接确认（不重跑）？" : "直接确认（未运行）？"}
-        description={`「${stageLabel(stage)}」${stage.has_draft ? "已在 forge 内运行过产出" : "尚未在 forge 内运行"}`}
-        width="max-w-md"
-        footer={
-          <>
-            <Button size="sm" variant="ghost" onClick={() => setExtConfirmOpen(false)}>取消</Button>
-            <Button size="sm" variant="ok" onClick={() => { setExtConfirmOpen(false); onConfirm(); }}>
-              <Check className="h-3.5 w-3.5" /> 确认并解锁下一阶段
-            </Button>
-          </>
-        }
-      >
-        <p className="text-[13px] leading-6 text-foreground/90">
-          {stage.has_draft
-            ? "本阶段已在 forge 内运行并产生过产出。若你已确认该产出无需修改、或已通过外部工具完成，可直接确认解锁下一阶段，无需重新运行。"
-            : "若你已通过外部工具（如本地 Claude Code 会话 / IDE）完成本阶段工作，可在此直接确认；确认后本阶段标记为「已确认（外部完成）」，并解锁下一阶段。"}
-        </p>
-        <p className="mt-2 text-[12px] leading-6 text-muted-foreground">
-          {stage.has_draft
-            ? "如仍需修改，请关闭本弹窗并点击「运行」重新执行本阶段。"
-            : "如尚未完成，请关闭本弹窗并点击「运行」，由 forge 执行本阶段。"}
-        </p>
-      </Modal>
+        stage={stage}
+        onConfirm={() => { setExtConfirmOpen(false); onConfirm(); }}
+      />
 
       {/* 采纳修复确认：明确「将严格按建议在真实代码库修改本项文件」，再执行 */}
-      <Modal
+      <StageAdoptConfirmDialog
         open={!!adoptTarget}
         onClose={() => !adoptBusy && setAdoptTarget(null)}
-        title="采纳并修复该评审发现？"
-        description="将严格按建议修改代码，仅限该发现涉及的真实文件"
-        width="max-w-lg"
-        footer={
-          <>
-            <Button size="sm" variant="ghost" disabled={adoptBusy} onClick={() => setAdoptTarget(null)}>取消</Button>
-            <Button size="sm" variant="primary" disabled={adoptBusy} onClick={confirmAdopt}>
-              <Wrench className="h-3.5 w-3.5" /> {adoptBusy ? "修复中…" : "采纳修复"}
-            </Button>
-          </>
-        }
-      >
-        {adoptTarget && (
-          <div className="space-y-2 text-[13px] leading-6">
-            <div className="text-[11px]"><span className="font-bold text-foreground/70">文件：</span><code className="text-brand">{adoptTarget.file || "（报告未指明，修复时将先定位）"}</code></div>
-            <div><span className="font-bold text-foreground/70">问题：</span>{adoptTarget.description}</div>
-            <div><span className="font-bold text-foreground/70">建议：</span>{adoptTarget.suggestion}</div>
-            <p className="rounded-lg bg-amber-50/60 border border-amber-300/60 px-3 py-2 text-[12px] text-amber-800">
-              ⚠️ 该操作会直接修改真实代码库中的对应文件，且只允许改该发现涉及的代码（严格范围受限）。
-              请确认你已了解改动影响；如有未提交的工作，建议先提交或 stash。
-            </p>
-          </div>
-        )}
-      </Modal>
+        adoptBusy={adoptBusy}
+        adoptTarget={adoptTarget}
+        confirmAdopt={confirmAdopt}
+      />
 
       {/* 产出历史（不可变版本链）：查看 / 采用 / 导出。采用后由 App 刷新阶段数据——
           草稿指针变了，不刷新会让用户继续看着旧正文。 */}

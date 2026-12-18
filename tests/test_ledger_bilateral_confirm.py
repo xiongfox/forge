@@ -477,7 +477,14 @@ def test_iface_identity_normalizes():
 
     assert iface_identity("POST /pay/pos (PosPayController.posPay)") == ("rest", "pay/pos")
     assert iface_identity("POST /api/v1/pay/pos") == ("rest", "pay/pos")
-    assert iface_identity("Kafka topic: tpay_payment_syn_oms") == ("mq", "tpaypaymentsynoms")
+    # MQ 键只做大小写归一，**保留分隔符**（行为变更 2026-12-06）：
+    # `order.paid` / `order_paid` / `orderpaid` 是三个不同 topic，抹平会让代码里消费
+    # 其中一个被台账的另一个「覆盖」，漏写清单静默少一条。宽松键只用于候选生成
+    # （`flow.blocking_key`）。
+    assert iface_identity("Kafka topic: tpay_payment_syn_oms") == ("mq", "tpay_payment_syn_oms")
+    assert iface_identity("Kafka topic: TPAY_PAYMENT_SYN_OMS") == ("mq", "tpay_payment_syn_oms")
+    assert not ifaces_compatible("Kafka topic: order.paid", "Kafka topic: order_paid")
+    assert ifaces_compatible("Kafka topic: Order.Paid", "Kafka topic: order.paid")
     assert iface_identity("PosPayController.posPay") == ("rpc", "pospaycontroller.pospay")
     assert iface_identity("TPosPayRequest（支付请求）") == ("", "")
 

@@ -29,7 +29,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from .ledger.regression import compare as compare_contracts
-from .stage_config import (BUILD_STAGE_ID, CONTRACT_REGRESSION_KEY,
+from .stage_config import (CONTRACT_REGRESSION_KEY,
                            DOC_REFERENCE_ACK_KEY, DOC_REFERENCE_KEY,
                            FACTS_MODE_OFF, FACTS_MODE_STRICT, FACTS_STAMP_KEY,
                            LEDGER_MODE_OFF,
@@ -38,6 +38,7 @@ from .stage_config import (BUILD_STAGE_ID, CONTRACT_REGRESSION_KEY,
                            REFLECTION_GATE_KEY, REFLECTION_STALE_KEY,
                            VERDICT_ACK_KEY, VERDICT_GATE_KEY)
 from .stage_config import BUILD_CHANGE_KEY
+from .stage_purpose import stage_writes_code as _stage_writes_code
 from .stage_sections import validate_required_sections
 from .stage_verdict import evaluate_verdict
 from .stage_store import _sys_suffix
@@ -118,7 +119,9 @@ def gate_result_fresh(result: Optional[dict],
         return False
     try:
         return gate_input_fingerprint(states, result.get("config_version")) == fp
-    except Exception:
+    except Exception as _fp_err:
+        # 指纹比对失败按「不匹配」保守处理（会重新判门禁），记一条便于定位。
+        logger.debug("[diag] 门禁输入指纹比对失败（按不匹配处理）: %r", _fp_err)
         return False
 
 
@@ -359,13 +362,10 @@ class GateService:
 
         只看阶段定义，不看阶段 id：自定义流程里的构建阶段同样要受回归核验约束
         （铁律：编排类判据不得依赖某个具体阶段 id 是否存在）。
-        显式 `writes_code` 优先，其次按 `kind == claude_code`（执行器直改代码）。
+        判据唯一实现在 `forge/stage_purpose.py::stage_writes_code`（显式 writes_code
+        优先，其次 kind == claude_code 兜底），这里只做转发，不再另写一份。
         """
-        if not isinstance(stage, dict):
-            return False
-        if stage.get("writes_code") is not None:
-            return bool(stage.get("writes_code"))
-        return (stage.get("kind") or "") == "claude_code"
+        return _stage_writes_code(stage)
 
     async def check_contract_regression(self, requirement_id: str,
                                         codebase_id: str = None) -> Dict[str, Any]:
@@ -435,20 +435,27 @@ class GateService:
     async def _refs_gate(self, requirement_id: str, stage_id: str,
                          stage: Dict[str, Any],
                          codebase_id: str = None) -> Optional[Dict[str, Any]]:
-        """strict 阶段正文的引用判定，返回 pending 条目或 `None`（不判）。**永不抛**。
+        """正文引用判定，返回 pending 条目或 `None`（不判）。**永不抛**。
 
-        四道「不判」闸门，少一道都会误杀，顺序即代价从低到高：
-          1) 全局 `code_facts.gate=false`，或本阶段 `facts_mode != strict`（只注入不拦）；
-          2) 本次产出**没有注入水位线**——它写作时手里没有可抄的真引用，事后判假等于追责；
-          3) 仓库读不到 / 清单为空 / 正文为空 → `checked=false`（口径见 facts/verify.py）；
-          4) 判假明细为空。
+        两档判据，互不替代（`code_cite_mode` 是唯一强度开关）：
+          - **假**（`fabricated`）：文件 / 类 / 行号根本不存在——`facts_mode=strict` 时恒拦；
+            其它阶段在 `cite_mode=enforce` 时同样拦（用户 2026-12-06 口径：全流程严格）。
+          - **形态不全**（`cites`，见 `facts/cites.py`）：只给类名 / 缺行号 / 代码块无出处
+            或贴错位置——只在 `cite_mode=enforce` 时拦，`observe` 只落度量。
+        四道「不判」闸门（顺序即代价从低到高，少一道都会误杀）：
+          1) 全局 `code_facts.gate=false`；
+          2) 引用完整性策略为 `off` 且本阶段不是 strict（只注入，不判）；
+          3) 本次产出**没有注入水位线**——它写作时手里没有可抄的真引用，事后判假等于追责；
+          4) 仓库读不到 / 清单为空 / 正文为空 → `checked=false`（口径见 facts/verify.py）。
         """
         if not callable(self._check_doc_refs):
             return None
         try:
             if not self._config.facts_strict_enabled():
                 return None
-            if self._config.facts_mode(stage_id, stage=stage) != FACTS_MODE_STRICT:
+            facts_mode = self._config.facts_mode(stage_id, stage=stage)
+            cite_mode = str(self._config.code_cite_mode(stage_id, stage=stage) or "enforce")
+            if cite_mode == "off" and facts_mode != FACTS_MODE_STRICT:
                 return None
             state = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
             content = state.get("draft_content") or state.get("confirmed_content") or ""
@@ -460,20 +467,37 @@ class GateService:
         except Exception as e:   # 判定链路故障不拦确认：门禁不能比产出更难用
             logger.warning("代码引用判定失败（不拦确认）: %s", e)
             return None
-        refs = res.get("fabricated") or []
-        if not res.get("checked") or not refs:
+        fabricated = res.get("fabricated") or []
+        cites = (res.get("cites") or []) if res.get("cite_checked") else []
+        # 拦截强度只看这一条：strict 阶段恒拦「假」；enforce 时任何阶段都拦「假 + 形态不全」
+        if facts_mode != FACTS_MODE_STRICT and cite_mode != "enforce":
+            fabricated = []
+        if cite_mode != "enforce":
+            cites = []
+        # 两个 checked 必须各管各的：清单为空（`checked=False`）只说明「真伪不可判」，
+        # 形态判据不依赖清单，不能跟着一起失效——否则第一步打开开关的正是没料的需求。
+        fabricated = fabricated if res.get("checked") else []
+        if not (fabricated or cites):
             return None
+        items = [{"text": f"{r.get('token') or ''}：{r.get('reason') or ''}"} for r in fabricated]
+        items += [{"text": f"{c.get('token') or ''}：{c.get('reason') or ''}"
+                           f"{('（应为 ' + str(c.get('suggest')) + '）') if c.get('suggest') else ''}"}
+                  for c in cites]
         return {
             "name": "代码引用完整性",
-            "items": [{"text": f"{r.get('token') or ''}：{r.get('reason') or ''}"} for r in refs],
+            "items": items,
             # 结构化明细：api/confirm.py 透传成 409 的 `refs`，反馈块据此回指正文
-            "refs": refs,
+            "refs": fabricated,
+            "cites": cites,
             "fact_miss": res.get("fact_miss") or [],
             "suspect": res.get("suspect") or [],
             "counts": res.get("counts") or {},
+            "cite_counts": res.get("cite_counts") or {},
             "coverage": res.get("coverage"),
             "truncated": res.get("truncated") or 0,
+            "cite_truncated": res.get("cite_truncated") or 0,
             "granularity": res.get("granularity") or "",
+            "cite_mode": cite_mode,
         }
 
     # ============ 阶段执行主入口 ============
@@ -711,15 +735,23 @@ class GateService:
                     "coverage": r_block.get("coverage"),
                     "refs": [{k: i.get(k) for k in ("token", "path", "line", "symbol", "reason")}
                              for i in (r_block.get("refs") or [])],
+                    # 形态不全（cites）在 enforce 下同样会拦，放行留痕必须一并记录——
+                    # 否则审计显示 0 条，事后无法回答「谁在知道有 N 条缺行号 / 贴错
+                    # 位置的前提下确认了」（留痕完整性，红线 17 精神）。
+                    "cites": [{k: i.get(k) for k in ("kind", "token", "path", "line", "block", "reason")}
+                              for i in (r_block.get("cites") or [])],
+                    "cite_counts": r_block.get("cite_counts") or {},
                 }
         if pending:
             raise UpstreamPendingError(
                 pending, stage_id=stage_id,
                 stage_label=stage.get("label") or stage.get("name"))
-        # 上游阶段状态门禁（构建阶段专属，与前端 buildUpstreamGate 同款）：
-        # build 的确认 / 重新确认 / 外部直接确认，一律要求上游（设计阶段）已确认
+        # 上游阶段状态门禁（写码阶段通用，与前端 buildUpstreamGate 同款）：
+        # 写码阶段的确认 / 重新确认 / 外部直接确认，一律要求上游（设计阶段）已确认
         # ——构建产出以设计定稿为前提。confirm_without_run 的外部完成路径同样不豁免。
-        if stage_id == BUILD_STAGE_ID:
+        # 判据用 stage_writes_code(stage)（与上方 / 下方各处同口径）：自定义写码阶段
+        # 声明了 input_doc_types 就同样受约束，不按内置 stage_id 硬编码（红线 17）。
+        if self.stage_writes_code(stage):
             states = await self._state.list_states_for_system(requirement_id, codebase_id)
             # 与 check_gate 同口径：停用的上游透明跳过，否则「需求不需要设计」时
             # 构建永远无法确认。
@@ -824,11 +856,18 @@ class GateService:
                 raise ValueError(
                     f"构建副本合入失败：{e}。改动仍在隔离副本中，未影响原检出；"
                     "可处理完冲突后重试确认，或在构建沙箱接口手动清理。")
-            if (sandbox_applied or {}).get("reason") == "ff_failed":
+            sandbox_reason = (sandbox_applied or {}).get("reason")
+            if sandbox_reason == "ff_failed":
                 raise ValueError(
                     "构建副本无法合入原分支：" + (sandbox_applied.get("message") or "")
                     + "。请先把原仓库切回构建时的分支并保持无本地改动，再重试确认"
                     "（改动仍在隔离副本中，原检出未被修改）。")
+            if sandbox_reason == "error":
+                # 副本状态读不到（rev-list / status 失败）绝不当作「无改动」继续确认：
+                # 那会静默跳过合入，让改动永远留在副本里。如实报错，副本原样保留。
+                raise ValueError(
+                    "构建副本状态异常，无法安全合入：" + (sandbox_applied.get("message") or "")
+                    + "。副本已保留，请检查后重试或手动清理。")
             # 副本已合入原检出：原仓库的文件清单变了 → 证据索引必须失效。
             # 否则「确认构建 → 立刻跑评审 / 台账核验」会把刚合入的文件判成不存在。
             try:

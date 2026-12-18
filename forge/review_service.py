@@ -461,8 +461,10 @@ class ReviewService:
                         yield {"type": "content", "text": chunk.get("text", "")}
                     else:
                         yield {"type": "tool", "text": chunk.get("text", "")}
-            # 修复完成：捕获实际 diff 并校验范围
-            scope = self._capture(link_mapping, finding_file)
+            # 修复完成：捕获实际 diff 并校验范围。capture 是同步函数（内部串行跑多条
+            # git 子进程，单条 timeout 可达 120s），必须走 to_thread——直调会阻塞事件
+            # 循环，同进程内所有 SSE 流与 HTTP 请求全部停摆（硬约束：异步禁直调同步子进程）。
+            scope = await asyncio.to_thread(self._capture, link_mapping, finding_file)
             yield {"type": "diff", "diff": scope.get("diff", ""),
                    "changed_files": scope.get("changed_files", []),
                    "extra_files": scope.get("extra_files", []),

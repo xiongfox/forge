@@ -36,9 +36,11 @@ from .endpoints import (
     _MAPPING_RE,
     _MAX_FILE_BYTES,
     _MAX_SCAN_BYTES,
+    _REQUEST_METHOD_RE,
     _SCAN_EXTS,
     _SKIP_DIRS,
     _STR_LIT_RE,
+    _VERBS,
     _join,
     _read_text,
 )
@@ -53,11 +55,6 @@ _FACT_CACHE: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
 
 # Feign 声明：`@FeignClient(name = "order-service", path = "/order")`
 _FEIGN_RE = re.compile(r"@FeignClient\s*\(([^()]*)\)", re.S)
-_VERBS = {
-    "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT",
-    "DeleteMapping": "DELETE", "PatchMapping": "PATCH",
-}
-_REQUEST_METHOD_RE = re.compile(r"RequestMethod\.([A-Z]+)")
 
 # 消息消费者：注解 → 承载 topic / queue 的属性名
 _LISTENERS: Tuple[Tuple[re.Pattern, Tuple[str, ...]], ...] = (
@@ -281,16 +278,33 @@ def _covered(entries: List[Dict[str, Any]], caller_id: str, callee_id: str,
     return ("", reverse)
 
 
+def item_key(kind: str, caller_id: str, callee_id: str, iface: str) -> str:
+    """漏写清单条目的稳定键（前台采纳 / 忽略留痕与后端决定表共用）。
+
+    不含 `file`：同一个调用的证据文件可能因重构改名，键必须跟「谁调谁、哪个接口」走，
+    否则改个文件名就让人做出的「忽略」失效，同一条误报会反复出现。
+    """
+    return "|".join([(kind or ""), (caller_id or ""), (callee_id or ""),
+                     (iface or "").lower()])
+
+
 def unregistered_interactions(bindings: List[Dict[str, Any]],
                               entries: List[Dict[str, Any]],
                               *, force: bool = False,
-                              limit: int = 50) -> Dict[str, Any]:
+                              limit: int = 50,
+                              decisions: Dict[str, Any] = None) -> Dict[str, Any]:
     """代码里有、台账里没有的跨系统交互。
 
     返回值直接给 API 下发：`items` 最多 `limit` 条（超出部分只报数量，不静默丢弃），
     另附扫描统计——「扫了几个库、几个库没有本地目录」必须让人看见，
     否则 0 条会被读成「代码里也没有交互」，而真实原因可能是库根本没 clone。
+
+    `decisions`（人工决定）：`{item_key: {decision: adopted|ignored, at, by}}`。
+    `ignored` 的条目不再出现在清单里（但计入 `ignored` 数，不静默消失）；
+    `adopted` 的条目保留并标 `decision=adopted`（等 research 补写后自然消失）。
+    没有这一步，`discover_adopt_rate` 永远没有分母——「提示对不对」也就永远无法回答。
     """
+    decisions = decisions or {}
     names = {b.get("id") or "": binding_display_name(b) for b in bindings or []}
     by_system: Dict[str, List[Dict[str, Any]]] = {}
     scanned: List[str] = []
@@ -309,6 +323,7 @@ def unregistered_interactions(bindings: List[Dict[str, Any]],
 
     candidates: List[Dict[str, Any]] = []
     unresolved = 0
+    unresolved_items: List[Dict[str, Any]] = []
 
     # ---- REST：Feign 服务名 → 绑定系统 ----
     for bid, facts in by_system.items():
@@ -318,6 +333,15 @@ def unregistered_interactions(bindings: List[Dict[str, Any]],
             peer = _resolve_bound_system(f.get("peer_hint") or "", bindings, bid)
             if peer is None:
                 unresolved += 1
+                # 只累加一个整数，用户永远看不到「哪几条落不到绑定」——而这正是最大的
+                # 漏报源（Feign 服务名是注册中心名，对不上仓库名）。明细随结果下发。
+                if len(unresolved_items) < limit:
+                    unresolved_items.append({
+                        "caller": names.get(bid) or bid, "caller_id": bid,
+                        "peer_hint": f.get("peer_hint") or "",
+                        "iface": f.get("iface") or "", "file": f.get("file"),
+                        "reason": "Feign 服务名落不到唯一的另一个绑定系统",
+                    })
                 continue
             candidates.append({
                 **f,
@@ -359,6 +383,7 @@ def unregistered_interactions(bindings: List[Dict[str, Any]],
     # ---- 去重 + 覆盖判定 ----
     seen: Set[Tuple[str, str, str, str]] = set()
     items: List[Dict[str, Any]] = []
+    ignored = 0
     for c in candidates:
         key = (c.get("kind") or "", (c.get("iface") or "").lower(),
                c.get("caller_id") or "", c.get("callee_id") or "")
@@ -371,6 +396,15 @@ def unregistered_interactions(bindings: List[Dict[str, Any]],
             continue
         c["status"] = "reversed" if reverse else "missing"
         c["reverse_entry"] = reverse
+        ikey = item_key(c.get("kind") or "", c.get("caller_id") or "",
+                        c.get("callee_id") or "", c.get("iface") or "")
+        c["key"] = ikey
+        dec = decisions.get(ikey) or {}
+        if dec.get("decision") == "ignored":
+            ignored += 1
+            continue
+        c["decision"] = dec.get("decision") or ""
+        c["decision_at"] = dec.get("at") or ""
         items.append(c)
 
     items.sort(key=lambda x: (x.get("caller") or "", x.get("callee") or "",
@@ -383,5 +417,9 @@ def unregistered_interactions(bindings: List[Dict[str, Any]],
         "scanned": scanned,
         "skipped": skipped,
         "unresolved_peer": unresolved,
+        # 明细而不是一个整数：用户要能判断「这条落不到绑定」是真漏写还是服务名对不上
+        "unresolved_detail": unresolved_items,
+        "ignored": ignored,
+        "decisions_total": len(decisions),
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }

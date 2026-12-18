@@ -77,6 +77,9 @@ providers:
     context_limit: 32768
     models:
       - "qwen3:14b"
+      # 本地 30B MoE：sdlc.yaml 五个内置阶段显式声明该模型（.env FORGE_LLM_PROVIDER=ollama），
+      # 种子清单须与库内 providers 表 / sdlc.yaml 引用保持一致，否则静态不变量会判「阶段引用了不属于该供应商的模型」。
+      - "qwen3:30b-a3b"
 
     # 注：forge 启动后会自动拉取 Ollama 本地已安装模型，补充到上面清单
 

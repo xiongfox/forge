@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .stage_config import (
+    CODE_CITE_MODES,
     FACTS_MODE_CONSUME,
     FACTS_MODE_OFF,
-    FACTS_MODE_STRICT,
     FACTS_MODES,
     LEDGER_MODES,
     LEDGER_MODE_CONSUME,
@@ -58,6 +58,8 @@ class ConfigService:
         self.ledger_config: Dict[str, Any] = {}
         self.facts_config: Dict[str, Any] = dict(_CODE_FACTS_POLICY_DEFAULT)
         self.reflection_reviewer_config: Dict[str, Any] = dict(_REFLECTION_REVIEWER_DEFAULT)
+        # research「已实现判定」的业务角色 / 意图信号覆盖（空 = 用 research_service 内置默认）
+        self.realized_detection_config: Dict[str, Any] = {}
         self.reload()
 
     # ---------------- 装载 ----------------
@@ -69,6 +71,7 @@ class ConfigService:
         self.ledger_config = res["ledger_config"]
         self.facts_config = res["facts_config"]
         self.reflection_reviewer_config = res["reflection_reviewer_config"]
+        self.realized_detection_config = res["realized_detection_config"]
         return self
 
     @property
@@ -286,6 +289,27 @@ class ConfigService:
         if raw in ("symbol", "concept"):
             return raw
         return str(self.facts_policy_value("granularity", "symbol") or "symbol").lower()
+
+    def code_cite_mode(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        """该阶段「引用形态不合格」的拦截强度：`enforce` / `observe` / `off`。
+
+        与 `facts_mode` 正交且判据唯一：
+          1) 阶段 / 需求级覆盖里显式 `cite_mode`（合法值才算）；
+          2) 全局 `code_facts.cite_stage_modes` 命中；
+          3) 全局 `code_facts.cite_mode`（缺省 enforce：任何阶段的产出只要引用了代码，
+             就必须能定位到 文件 / 相对路径 / 行号）。
+        不做「按阶段 id 硬编码」——build / test 要不要拦是部署口径，由配置说。
+        """
+        st = stage if stage is not None else self.stage_or_empty(stage_id)
+        raw = str((st or {}).get("cite_mode") or "").strip().lower()
+        if raw in CODE_CITE_MODES:
+            return raw
+        mode = str((self.facts_config_of().get("cite_stage_modes") or {})
+                   .get(stage_id) or "").strip().lower()
+        if mode in CODE_CITE_MODES:
+            return mode
+        fallback = str(self.facts_policy_value("cite_mode", "enforce") or "enforce").lower()
+        return fallback if fallback in CODE_CITE_MODES else "enforce"
 
     # ---------------- 验收反思闭环：reflection_policy ----------------
     def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:

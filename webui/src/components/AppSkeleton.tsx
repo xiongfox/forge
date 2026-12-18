@@ -32,7 +32,7 @@ export function StageSkeleton() {
           <Bar className="h-4 w-14" />
         </div>
         <div className="mt-4 space-y-2.5">
-          {[92, 78, 85, 64, 88, 71, 52].map((w, i) => (
+          {[92, 78, 85, 64, 88, 71, 52].map((_, i) => (
             <Bar key={i} className="h-2.5" />
           ))}
         </div>

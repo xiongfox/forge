@@ -44,6 +44,7 @@ out = await svc.codebase_str("req:1", "需求正文")
 测试替换成桩，缓存会让替换失效。构造只持几个引用，开销可忽略。
 """
 
+import logging
 import re
 from typing import Any, Dict, List, Optional
 
@@ -54,6 +55,9 @@ from .stage_references import (
     build_doc_references_block,
     build_requirement_references_block,
 )
+from .stage_sections import extract_section_blocks
+
+logger = logging.getLogger(__name__)
 
 
 def _default_requirement_tokens():
@@ -90,6 +94,20 @@ class ContentService:
     # 单一事实源：Mixin 上那份是同一常量（转发层引用本值，两处不会漂移）。
     SKILLS_SAFETY_TOKENS = 800
 
+    # ---- 需求级投影的章节关键词与注入预算 ----
+    # 关键词与 `sdlc.yaml:required_sections.capability_gap.match` 保持一致（`能力缺口|对照|对比`）：
+    # 门禁认哪些标题，投影就抽哪些标题。实测真实调研产出多写成「参考借鉴实现的代码事实与
+    # 对比分析」「3.2 需求功能点 ↔ 参考借鉴实现对照表」，只认「能力缺口」会 4/4 抽空。
+    GAP_SECTION_MATCH = "能力缺口|对照|对比"
+    TEST_VIEW_MATCH = "能力缺口|对照|对比|业务影响范围"
+    # 与 `sdlc.yaml:required_sections.change_summary.match` 逐字一致（三个备选词）——
+    # 只写「构建变更说明」会让定制成「变更说明 / 改动说明」的阶段抽不到、白走整篇兜底。
+    BUILD_CHANGE_MATCH = "构建变更说明|变更说明|改动说明"
+    # 预算按「小窗口供应商也能跑」取值；P1 接入 facts 的 budget_chars/budget_ratio 后由那里收敛。
+    RQ_VIEW_BUDGET = 4000
+    TEST_VIEW_BUDGET = 6000
+    BUILD_CHANGE_BUDGET = 6000
+
     def __init__(self, *, db=None, state=None, llm=None, stages=None,
                  requirement_tokens=None, repo_summary=None,
                  repo_context_budget=None, strip_pending=None):
@@ -124,22 +142,16 @@ class ContentService:
             return None
         try:
             return await self._db.get_requirement(requirement_id)
-        except Exception:
+        except Exception as _get_err:
+            # 读失败回落 None 会让提示词注入按「无需求」处理，排查时需要这条线索。
+            logger.debug("[diag] 读取需求失败（按缺失处理）%s: %r", requirement_id, _get_err)
             return None
 
     # ============ 上下文构造 ============
     async def requirement_content(self, requirement_id: str) -> str:
         requirement = await self._get_requirement(requirement_id)
         if requirement:
-            body = f"## 需求: {requirement.get('name', '')}\n\n{requirement.get('content', '')}"
-            # intake 澄清轮：已答的澄清追加在需求正文之后（唯一注入点），
-            # 补齐「标题型需求」的信息赤字。澄清结果独立存 clarification 字段，
-            # 绝不写回 content（不污染 content_hash / 版本链）。
-            from .clarification import clarification_block
-            clar = clarification_block(requirement)
-            if clar:
-                body = f"{body}\n\n{clar}"
-            return body
+            return f"## 需求: {requirement.get('name', '')}\n\n{requirement.get('content', '')}"
         return f"未找到需求 {requirement_id}"
 
     def repo_budget(self, provider: str = None, cli: bool = False,
@@ -530,6 +542,101 @@ class ContentService:
             if content:
                 inputs[up] = content or f"（上游阶段 {up} 尚未确认，无法作为有效输入）"
         return inputs
+
+    # ============ 需求级事实投影（不走 input_doc_types） ============
+    #
+    # 为什么单开一条通道：`confirmed_inputs` 只能遍历 `stage["input_doc_types"]`，而需求级
+    # 的 input_doc_types 只等于**显式 needs**（pipeline_service.effective_pipeline 明写
+    # 「未声明即无上游」）。实测 11 个需求里 0 个把 research 声明进 build / test——
+    # 若把「RQ 校验视图 / 调研测试视图 / 构建变更」塞进 inputs 字典，真实管道上永远不会
+    # 生成，模板里的 `{inputs.rq_view}` 会原样漏进提示词（RenderService.render 对未知
+    # 占位符保留字面量）。
+    #
+    # 台账（interaction_ledger）与代码事实（code_facts）走的正是这条：按需求直接投影，
+    # 与 DAG 声明无关。事实类注入看「有没有数据」，文档类注入才看「声明的依赖」。
+
+    async def _projection_source(self, requirement_id: str, stage_id: str,
+                                 codebase_id: str = None) -> Optional[str]:
+        """读某阶段**已定稿**产出并剥离待确认章节；未定稿返回 None（与「有产出但无该章节」区分）。"""
+        if self._state is None:
+            return None
+        try:
+            content = await self._state.get_confirmed_input(
+                requirement_id, stage_id, codebase_id)
+        except Exception:
+            logger.warning(f"读取 {stage_id} 定稿产出失败（投影降级为空）", exc_info=True)
+            return None
+        if not content:
+            return None
+        # 上游「待确认事项」必须转成「已确认决策」再进下游：否则带 `- [x]` 的已闭环项
+        # 会被下游当成待办重新列一遍（build 提示词明写「上游待确认事项已闭环」）。
+        return self._strip_pending(content)
+
+    @staticmethod
+    def clip_injection(text: str, limit: int) -> str:
+        """注入预算：超限按**行边界**截断并显式留标记（不静默丢内容）。
+
+        `ctx_exceeded` 是硬失败（llm_client 对配置了 context_limit 的供应商直接 fatal），
+        所以预算必须在拼接前生效；按行切是为了不把表格截成半行（半行表格比没有更误导）。
+        """
+        if limit <= 0 or len(text) <= limit:
+            return text
+        mark = "\n…（已按注入预算截断，完整内容见该阶段产出）"
+        # 标记本身也占预算：先给它留位，否则「截断后比上限还长」，预算等于没设。
+        room = limit - len(mark)
+        if room <= 0:
+            return text[:limit]
+        cut = text.rfind("\n", 0, room)
+        if cut < room // 2:       # 整段几乎没换行（如一整行表格）：退回按字符切
+            cut = room
+        return text[:cut] + mark
+
+    async def research_views(self, requirement_id: str, codebase_id: str = None) -> Dict[str, str]:
+        """需求贯通所需的三个投影：RQ 校验视图 / 调研测试视图 / 构建变更。
+
+        返回的键即提示词占位符名（**顶层**占位符，不是 `{inputs.xxx}`）：
+          - `rq_view`             → build：需求条目对照自检（禁止据此扩展实现）
+          - `research_test_view`  → test：缺口=必测重点、影响面=回归范围
+          - `build_change`        → test：回归范围以实际变更而非设计预期为准
+
+        章节关键词直接取 `required_sections.match` 的同一套正则（`能力缺口|对照|对比`）：
+        门禁认哪些标题，投影就抽哪些标题，不允许各写一份关键词表。
+
+        取不到数据时**不返回空串**，而是写明原因——空串会让模板里整节静默消失，正是本
+        方案要治的病（「模板写了但数据没到」无人知晓）。
+        """
+        research = await self._projection_source(requirement_id, "research", codebase_id)
+        if research is None:
+            miss = ("本次无需求调研定稿产出（research 未运行或未定稿）：无法生成该视图，"
+                    "请按已确认的设计文档执行。")
+            rq_view = test_view = miss
+        else:
+            rq_raw = extract_section_blocks(research, self.GAP_SECTION_MATCH)
+            if rq_raw:
+                rq_view = self.clip_injection(rq_raw, self.RQ_VIEW_BUDGET)
+            else:
+                rq_view = ("调研已定稿，但未找到能力缺口对照表章节（匹配 "
+                           f"`{self.GAP_SECTION_MATCH}`）：无法生成需求条目视图，"
+                           "请按设计文档执行，并把缺表问题提交待确认。")
+            test_raw = extract_section_blocks(research, self.TEST_VIEW_MATCH)
+            test_view = (self.clip_injection(test_raw, self.TEST_VIEW_BUDGET)
+                         if test_raw else rq_view)
+
+        build = await self._projection_source(requirement_id, "build", codebase_id)
+        if build is None:
+            build_change = ("本次无已确认的构建产出（build 未运行或未定稿）：回归范围只能"
+                            "按设计预期，不能按实际变更。")
+        else:
+            change_raw = extract_section_blocks(build, self.BUILD_CHANGE_MATCH)
+            if change_raw:
+                build_change = self.clip_injection(change_raw, self.BUILD_CHANGE_BUDGET)
+            else:
+                # 找不到「构建变更说明」章节时不装死：整篇给前 N 字，并说明来源不是该章节
+                build_change = ("（未找到「构建变更说明」章节，以下为构建产出开头部分，"
+                                "回归范围请以此为准）\n"
+                                + self.clip_injection(build, self.BUILD_CHANGE_BUDGET))
+        return {"rq_view": rq_view, "research_test_view": test_view,
+                "build_change": build_change}
 
     # ---- 需求级「文件引用」与阶段间文档引用（注入各阶段 prompt）----
     # 渲染逻辑已抽到 stage_references.py（纯函数，P1-D 拆分第一步），本处仅做

@@ -10,13 +10,9 @@
 
 from typing import Any, Dict
 
-# 门禁类事件：节点侧 BLOCK_EVENT_TYPES 是闭集，这里必须一一对应。
-# 少一个 = 界面丢一类门禁提示；多一个不会造成误报（只影响展示）。
-_GATE_EVENTS = frozenset({
-    "blocked_pending", "interaction_ledger_blocked", "own_pending_blocked",
-    "review_config_required", "review_collect_failed",
-    "review_scope_unconfirmed", "binding_untrusted",
-})
+from .gate_events import GATE_BLOCK_EVENT_TYPES as _GATE_EVENTS
+# 门禁类事件闭集的唯一权威定义在 forge/gate_events.py；节点侧、服务端、本转换点
+# 全部 import 同一份，不再各写字面量（少一个 = 界面丢一类门禁提示）。
 
 
 def to_browser_event(ev: Dict[str, Any]) -> Dict[str, Any]:
@@ -52,6 +48,12 @@ def to_browser_event(ev: Dict[str, Any]) -> Dict[str, Any]:
             out["stage"] = data.get("stage") or ""
         elif etype == "binding_untrusted":
             out["bindings"] = data.get("bindings") or []
+        elif etype == "executor_login_required":
+            # 登录引导结构化字段：前端可逐条展示步骤 / 命令；message 已是完整多行引导
+            out["executor"] = data.get("executor") or ""
+            out["command"] = data.get("command") or ""
+            out["hint"] = data.get("hint") or ""
+            out["steps"] = data.get("steps") or []
         return out
 
     if etype in ("banner", "notice"):

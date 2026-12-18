@@ -15,14 +15,18 @@
 
 本模块是纯函数，不改条目、不参与门禁结论：
   - `parse_contract_detail`：一段正文 → `{维度: [值, ...]}`；
-  - `entry_contract`：一条条目（含两侧正文）→ 合并视角 + 维度级分歧。
+  - `entry_contract`：一条条目（含两侧正文）→ 合并视角 + 维度级 findings。
 
-维度名归一（`入参/出参/响应` 都算 `字段`）与 `sanitize._DIM_RE` 共用 `DIM_ALIASES`，
-避免「清洗时认幂等、结构化时不认」这类两套口径。
+比对规则不在本模块：`rules.findings` 是唯一判据（规则 / 同义表在 `config/contract_rules.yaml`）。
+本模块只负责「抽取 + 分侧」，避免「清洗时认幂等、结构化时不认」这类两套口径。
+
+维度名归一（`入参/出参/响应` 都算 `字段`）与 `sanitize._DIM_RE` 共用 `DIM_ALIASES`。
 """
 
 import re
 from typing import Any, Dict, List
+
+from . import rules as _rules
 
 # 维度别名 → 归一名。清洗（sanitize）与结构化共用这一份。
 # `证据 / 接口` 不进「必备维度」（它们是载体，不是契约条款），但仍要被识别出来。
@@ -37,9 +41,11 @@ DIM_ALIASES: Dict[str, str] = {
     "证据": "证据",
 }
 
-# 「一条契约说清了没有」看这四维（方向由 `direction_complete` 单独判，不在这里重复）。
-# 只作**提示**，不进 blocking——老条目本来就没按维度写，拿它拦确认会误伤存量。
-CORE_DIMS = ("字段", "时机", "幂等", "补偿")
+# 「一条契约说清了没有」看这几维：**唯一来源**是 `contract_rules.yaml:dimensions`
+# （进程启动时读一次；改配置按红线要重启后端，所以不做逐次读）。方向由
+# `direction_complete` 单独判，不在这里重复。只作**提示**，不进 blocking——
+# 老条目本来就没按维度写，拿它拦确认会误伤存量。
+CORE_DIMS = _rules.core_dims()
 
 _DIM_ALT = "|".join(sorted((re.escape(k) for k in DIM_ALIASES), key=len, reverse=True))
 _DIM_CLAUSE_RE = re.compile(rf"^\s*({_DIM_ALT})\s*[:：]\s*(.+)$", re.I)
@@ -47,20 +53,10 @@ _DIM_CLAUSE_RE = re.compile(rf"^\s*({_DIM_ALT})\s*[:：]\s*(.+)$", re.I)
 # 子句分隔：分号是主要写法；句号也切，避免「。幂等：…」整段并进上一条
 _CLAUSE_SPLIT_RE = re.compile(r"[；;。\n]")
 
-# 比对用的归一：去空白 / 标点 / 大小写，只留「说了什么」
-_CMP_STRIP_RE = re.compile(r"[\s，,。；;：:、（）()【】\[\]\"'`“”‘’]")
-# 值里常见的「同义连接」不参与比对（`以 X 去重` / `X 唯一键` 说的是同一件事）。
-# 必须**长词优先**：正则交替按书写顺序匹配，`唯一` 排在 `唯一键` 前面时会先吃掉
-# 「唯一」、把「键」留成有效字符，于是「X 唯一键」与「以 X 去重」被判成两种说法。
-_FILLERS = ("唯一键", "唯一", "字段为", "字段", "采用", "使用", "基于", "通过",
-            "保证", "确保", "进行", "以", "按", "去重")
-_CMP_FILLER_RE = re.compile("(?:" + "|".join(sorted(_FILLERS, key=len, reverse=True)) + ")")
-
 
 def _norm_value(value: str) -> str:
-    s = _CMP_STRIP_RE.sub("", value or "")
-    s = _CMP_FILLER_RE.sub("", s)
-    return s.lower()
+    """比对用的归一（兼容旧调用点；实现唯一在 `rules.normalize_value`）。"""
+    return _rules.normalize_value("", value)
 
 
 def split_clauses(detail: str) -> List[str]:
@@ -113,7 +109,11 @@ def entry_contract(entry: Dict[str, Any]) -> Dict[str, Any]:
     返回：
       - `dims`：跨侧合并后的 `{维度: [值]}`（展示用）；
       - `sides`：`{系统名: {维度: [值]}}`（比对用）；
-      - `divergent`：两侧同维度但归一化后不一致的项（**真问题**，如异步 vs 同步）；
+      - `divergent`：命中 `breaking` / `warn` 规则的差异（**真问题**，如异步 vs 同步）；
+        字段名不变（前端已消费），值里多了 `rule_id` / `severity` / `message` / `fix`；
+      - `unclassified`：两侧说法不同、但没有具体规则命中（同义表还没覆盖）——只展示，
+        **不并进「矛盾」**；它高说明规则表还没覆盖真实写法；
+      - `absent_dims`：某一侧**完全没写**的核心维度（对端根本没考虑幂等，最该看见）；
       - `missing`：`structured=True` 时缺的必备维度（提示补写，不拦门禁）；
       - `structured`：正文里至少识别出一处「维度：」，否则无从判断缺什么。
     """
@@ -128,25 +128,23 @@ def entry_contract(entry: Dict[str, Any]) -> Dict[str, Any]:
                     bucket.append(v)
     structured = bool(merged)
 
-    divergent: List[Dict[str, Any]] = []
-    if len(parsed) >= 2:
-        for dim in sorted(merged):
-            # 每一侧在这一维度上的「不同说法」（同一侧写了多个值也算：那是本侧自相矛盾）
-            variants: Dict[str, List[str]] = {}
-            for side, dims in parsed.items():
-                for v in dims.get(dim) or []:
-                    variants.setdefault(_norm_value(v), []).append(f"{side}：{v}")
-            if len(variants) > 1:
-                divergent.append({
-                    "dim": dim,
-                    "values": [item for group in variants.values() for item in group],
-                })
+    findings = _rules.findings(sides, parsed)
+    divergent = [f for f in findings if f.get("severity") in ("breaking", "warn")]
+    unclassified = [f for f in findings if f.get("severity") == "unclassified"]
+    absent_dims: List[str] = []
+    for f in findings:
+        if f.get("rule_id") == "DIM_ABSENT_ONE_SIDE" and f.get("dim") not in absent_dims:
+            absent_dims.append(f["dim"])
 
     missing = [d for d in CORE_DIMS if structured and d not in merged]
     return {
         "dims": merged,
         "sides": parsed,
         "divergent": divergent,
+        "unclassified": unclassified,
+        "absent_dims": absent_dims,
+        "findings": findings,
+        "severity": _rules.summarize(findings),
         "missing": missing,
         "structured": structured,
     }

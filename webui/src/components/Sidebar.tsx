@@ -131,6 +131,9 @@ export function Sidebar({
   const pv = previewId ? summaries.find((x) => x.id === previewId) ?? null : null;
 
   if (collapsed) {
+    // 窄屏（抽屉模式）收起时整条让出：56px 细轨在 390px 屏上白占 14% 宽度，
+    // 而展开入口已移到顶栏（菜单按钮），细轨在这里纯属占位。
+    if (overlay) return null;
     // 细轨也要能干活：新建 / 搜索（展开并聚焦）/ 需求数量 / 展开。
     return (
       <div className="w-14 shrink-0 flex flex-col items-center gap-2 border-r border-border bg-card py-3">

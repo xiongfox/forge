@@ -89,6 +89,16 @@ class StageContentMixin:
         return await self._content_service().confirmed_inputs(
             requirement_id, stage, codebase_id=codebase_id)
 
+    async def _research_views(self, requirement_id: str,
+                              codebase_id: str = None) -> dict:
+        """需求级事实投影（rq_view / research_test_view / build_change）。详见 ContentService。
+
+        与 `_confirmed_inputs` 的区别：**不看 input_doc_types**，按需求直接取 research /
+        build 的定稿产出——依赖声明为空时也能拿到数据（台账同款口径）。
+        """
+        return await self._content_service().research_views(
+            requirement_id, codebase_id=codebase_id)
+
     # ---- 需求级「文件引用」与阶段间文档引用 ----
     async def _requirement_references_block(self, requirement_id: str, rec: dict = None) -> str:
         return await self._content_service().requirement_references_block(requirement_id, rec)

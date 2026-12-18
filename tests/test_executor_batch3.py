@@ -92,6 +92,41 @@ def test_build_cli_env_excludes_proxy_even_if_present(monkeypatch):
     assert "HTTPS_PROXY" not in env
 
 
+def test_exec_proxy_explicit_url(monkeypatch):
+    """FORGE_EXEC_PROXY=<url>：六种形态全注入，且 no_proxy 必须覆盖本地主机。"""
+    monkeypatch.delenv("FORGE_EXEC_PROXY", raising=False)
+    monkeypatch.setenv("FORGE_EXEC_PROXY", "http://corp-gw:3128")
+    env = sr._build_cli_env("claude", "http://127.0.0.1:4000", "chat", "chat", "k")
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+              "http_proxy", "https_proxy", "all_proxy"):
+        assert env[k] == "http://corp-gw:3128"
+    for k in ("NO_PROXY", "no_proxy"):
+        assert "127.0.0.1" in env[k] and "localhost" in env[k]
+
+
+def test_exec_proxy_inherit_keeps_local_direct(monkeypatch):
+    """FORGE_EXEC_PROXY=inherit：透传父进程代理，但父进程的 no_proxy 例外要保留，
+    且本地主机名单（LiteLLM 直连）必须补齐。"""
+    monkeypatch.setenv("FORGE_EXEC_PROXY", "inherit")
+    monkeypatch.setenv("HTTP_PROXY", "http://corp-gw:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://corp-gw:3128")
+    monkeypatch.setenv("no_proxy", "internal.corp,10.0.0.0/8")
+    env = sr._build_cli_env("claude", "http://127.0.0.1:4000", "chat", "chat", "k")
+    assert env["HTTPS_PROXY"] == "http://corp-gw:3128"
+    assert "internal.corp" in env["no_proxy"] and "10.0.0.0/8" in env["no_proxy"]
+    assert "127.0.0.1" in env["NO_PROXY"]
+
+
+def test_exec_proxy_inherit_without_parent_proxy_falls_back_direct(monkeypatch):
+    """父进程没有任何代理变量时 inherit 不注入假代理，保持直连。"""
+    monkeypatch.setenv("FORGE_EXEC_PROXY", "inherit")
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+              "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    env = sr._build_cli_env("claude", "http://127.0.0.1:4000", "chat", "chat", "k")
+    assert "HTTPS_PROXY" not in env and "HTTP_PROXY" not in env
+
+
 def test_escalate_kill_force_kills_ignored_sigterm():
     class FakeProc:
         def __init__(self):

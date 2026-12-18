@@ -26,7 +26,7 @@ import { cn } from "../lib/utils";
  * 中文验收条款里的逗号 / 分号是句内标点，旧实现按 `/[\n,;]/` 切会把一句话拆成两条。
  */
 
-export const ACCEPTANCE_PLACEHOLDER =
+const ACCEPTANCE_PLACEHOLDER =
   "逐条给出合规结论，如：已基于已确认规划文档做方案设计";
 
 /** 只按换行切分：句内标点不再误伤中文验收条款。 */

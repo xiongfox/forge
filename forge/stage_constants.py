@@ -108,6 +108,46 @@ def input_required(hint: Any) -> bool:
         return False
     return True
 
+
+# ---- 待确认章节里的「否定式占位项」判据 ----
+# 模型常把「本次没有待拍板的事」写成 `- [ ] 无` / `- [ ] 暂无待确认事项`；它不是决策点，
+# 用户点「确认此项」确认不出任何结论，却会长期挂在看板并堵住阶段门禁（实测截图：
+# 「仍待确认（1 项）— 无」）。与 `is_scope_only_item` 的分工：那里判「整条只是范围声明」，
+# 这里判「整条只是否定式占位」，两条独立规则，都在 derive 判据里过滤。
+# 复用 `input_required` 的否定词口径：无 / 暂无 / 没有 / N/A / 无需…（含括注剥离）一律不算。
+# 额外覆盖「无待确认事项 / 没有需要确认的问题」这类整句——它们不是「需输入」子行，
+# input_required 会因头词不在否定词表而误判为实质内容。
+_PENDING_PLACEHOLDER_RE = re.compile(
+    r"^(?:本次|本轮|此次|目前|当前)?\s*"
+    r"(?:无任何|无|没有|暂无|无需|无须|不需|不用|不必)\s*"
+    r"(?:其他|其它|新增|任何|额外)?\s*"
+    r"(?:(?:待|需|需要)\s*(?:用户\s*)?"
+    r"(?:确认|补充|拍板|决策|提供|提供资料|输入)"
+    r"(?:的)?(?:事项|项|问题|内容|点)?"
+    r"|(?:确认|补充|拍板|决策)(?:事项|项|问题|内容|点)?"
+    r"|资料|输入|提供资料)\s*$"
+)
+
+
+def is_placeholder_pending_item(text: Any) -> bool:
+    """整条是否只是「无 / 暂无待确认事项」这类否定式占位（不含任何决策诉求）。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip()
+    if not s:
+        return True
+    # 与 input_required 同一预处理顺序：先剥括注（`无（按现状实现）` → `无`），
+    # 再取首段（`无。按现状实现` → `无`），最后剥标点 / 引号。
+    s = _INPUT_PLACEHOLDER_RE.sub("", s).strip()
+    if not input_required(s):        # 整串先判一次，避免 `N/A` 被下面的首段切分拆坏
+        return True
+    s = _INPUT_SEGMENT_SPLIT_RE.split(s, 1)[0].strip()
+    s = s.strip(" .,:;!?。！？；：、\"'`“”‘’").strip()
+    if not s:
+        return True
+    if not input_required(s):        # 复用否定词 / 否定前缀判据（无、暂无、n/a、无需…）
+        return True
+    return bool(_PENDING_PLACEHOLDER_RE.match(s))
+
+
 # ============ 待确认 / 已确认条目的鲁棒匹配 ============
 # reconcile（已确认项回填对齐）与 confirm（单条确认定位）都以「条目文案」为键做匹配。
 # 早期实现用 text.strip() 字面精确比对，模型对同一事项的措辞微调（全半角标点、空白、
@@ -280,7 +320,6 @@ def decision_echoed_in(decision: Any, text: Any,
 # 单一事实源在 forge/cli_executors.py——新增执行器只登记一个描述符，
 # 命令拼装、环境注入、事件解析、API 白名单、前端下拉全部自动跟随。
 from .cli_executors import (  # noqa: E402  （放在常量区末尾，避免与上方定义交错）
-    DEFAULT_SHELL_CLI,
     SHELL_CLI_IDS,
 )
 

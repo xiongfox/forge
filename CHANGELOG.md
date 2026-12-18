@@ -5,6 +5,46 @@
 ## [Unreleased]
 
 ### Added
+- **执行器未登录检测与登录引导**（`forge/executor_login.py` 新增 + `executor_models.py` /
+  `stage_gates.py` / `runners/runners_shell.py` / 前端 `CliModelSelect.tsx`）：
+  codebuddy 依赖本机 Bash 终端登录（`codebuddy` → `/login`，headless 无法弹登录界面），
+  且未登录时 `-p` **退出码仍是 0**，报错只在 stderr / JSON 事件里。现在三层统一用同一份判据
+  （`looks_like_login_error` / `looks_like_authenticated_probe` / `login_guidance`）：
+  - API `GET /api/executors/{cli}/models` 返回 `auth: {logged_in, probe, guidance, error}`
+    （用无效哨兵模型 `__probe__` 发一次 `-p` 探测：未登录报 Authentication required；已登录报
+    模型不存在 + 账号可用列表；只缓存「已登录」正向结果）；模型下拉旁显示「⛔ 未登录 · 在终端
+    运行 `codebuddy` 后输入 `/login` 完成登录」，title 给出完整步骤；
+  - exec 门禁新增 `executor_login`（仅 `stage_mode=shell` + native + 描述符声明 `auth_probe`）：
+    未登录直接以 `executor_login_required` 拦截（计入门禁拦截而非失败率），sse 收到后提示登录步骤；
+    探测无法判定（超时 / 输出无法识别）一律放行，不误拦；
+  - 运行期兜底：流式事件 / 文本 / stderr 命中登录提示 → 不把报错当正文、不判 parse_miss，
+    yield fatal `error`（`reason=upstream_error`，`login_required=True`）+ 登录引导。
+- **阶段级超时覆盖**（`runners_shell.py` + 阶段定义 `exec_timeout` / `idle_timeout`）：
+  三层优先级 阶段定义 > `FORGE_EXECUTOR_*` env > 默认；build（挂 5 个技能、要装依赖编译）
+  配 3600/900，全局 1800s 不再是它的硬上限。
+- **build 章节契约**（`config/sdlc.yaml` required_sections + `config/stage_content/build.prompt.md`）：
+  「构建变更说明」「验证结果」两章——六个内置阶段中此前唯一没有章节门禁的，执行器正文
+  完全自由发挥。⚠️ 存量 build 草稿缺这两章的会被章节门禁拦确认：走缺章自愈重跑，或按
+  提示补章后确认。
+- **build 引用门禁放宽为 observe**（`config/sdlc.yaml: cite_stage_modes`）：引用门禁跑在
+  确认前、沙箱副本的新文件此刻必然不在真实仓库，enforce 会把「如实报告新建了什么」判成
+  造假（实测 4 场景复现）；build 的「改动落点与方案一致」由 changed_files + 契约回归兜底。
+- **代码引用完整性：全流程严格校验**（`forge/facts/cites.py` 新增 + `gate_service._refs_gate`
+  + `policies.code_facts.cite_mode`）。此前「真文件 + 没行号」算核到、纯类名只记提示、
+  代码块完全不看，于是产出可以通篇「真路径但无行号」甚至贴一段并不出自该文件的代码而全绿。
+  现在凡引用代码必须能定位到 **文件 / 相对路径 / 行号**，且：
+  - 行内 `path:line`：文件须存在、行号须在文件行数内、写了 `（符号）` 时该行附近须有它；
+    **这层不依赖清单是否物化**（清单为空也会核，`path:999` 不再无人过问）；
+  - 只写类名 / 只写文件名 / 本机绝对路径 → `no_path` / `abs_path`；
+  - 代码围栏（标了语言）：须在围栏上一行写 `出处：路径:行号` 或首行注释写 `// 路径:行号`，
+    且**贴出的首行要与文件该行对得上**；无出处 → `block_uncited`，行号偏了给真行号
+    （`block_line_drift`），贴的不是那段 → `block_mismatch`；
+  - 强度 `cite_mode`：`enforce`（默认，全阶段拦）/ `observe`（只记入度量）/ `off`，
+    可用 `cite_stage_modes` 按阶段放宽（build/test 常含新建文件）；`accept_refs` 仍可带责放行，
+    409 明细新增 `cites` / `cite_counts`，文案由 `CITE_KINDS` 单一下发（前端不另写）。
+  豁免不变：无注入水位线的存量产出不判（没料 ≠ 造假）；「涉及文件 / 上下文文件」这类
+  清单行只要求路径存在、不要求行号；未标语言的围栏按示意 / 伪代码处理。
+  提示词侧同步在共用规则里写明写法（`runners/guidance.py:_CODE_CITE_RULE`，doc / shell 共用）。
 - 开源基建：`LICENSE`（MIT）、`pyproject.toml`、`requirements.txt`、`.env.example`。
 - 容器化：`Dockerfile`、`webui/Dockerfile` + `nginx.conf`（SSE 反代）、`docker-compose.yml` 骨架。
 - CI：`.github/workflows/ci.yml`（pytest + 前端构建 + 非阻塞 ruff）。
@@ -51,8 +91,105 @@
   未上报时保留服务端探测值并标注来源，节点本机绝对路径不下发。
 - 路由签名守卫 `tests/test_api_route_signatures.py`：AST 扫描所有路由函数，用到 `request`
   却未声明即失败（此类漏写会让端点恒 500，且无测试覆盖）。
+- **契约台账准确性 L2：规则表即数据**（`config/contract_rules.yaml` + `forge/ledger/rules.py`）：
+  公理（`breaking/warn/unclassified` 三档）与 6 条规则（动词冲突 / 单侧缺维度 / 同步vs异步 /
+  幂等键差异 / 字段子集 / 维度取值差异）全部落在 YAML，人可审；同义表（`synonyms`）解「措辞差异
+  被当成分歧」的假分歧。唯一消费出口仍是 `verdict.evaluate`（新增 `severity` 分支），
+  `contract.entry_contract` 增 `unclassified / absent_dims / findings / severity`。
+  配置缺失时内置一份等价默认值，不因缺文件而少判一档。
+- **契约台账准确性 L3：归并三档**（`forge/ledger/merge.py`）：魔数阈值换成
+  「blocking → 特征加权 → 可解释 → 三档（auto / review / same_key）」，
+  `merge_score / merge_explain / merge_review` 写进条目；review 档禁止自动确认、
+  歧义进 `changes["possible_duplicate"]`（保留「歧义不合并」）。阈值与权重在 YAML `merge` 段。
+- **台账自检 lint**（`forge/ledger/lint.py`）：五类只读事实（重复键 / 孤儿 / 方向矛盾 /
+  无证据 / 未裁决冲突）+ 重复率，`GET /interaction-ledger` 随结论下发；**只提示不拦门禁**。
+- **跨系统漏写的可操作化**（`forge/ledger/discover.py` + `POST .../unregistered/decisions`）：
+  条目带稳定 `key`（不含文件，改名不失效）与 `adopted/ignored` 人工决定，`unresolved_detail`
+  给出「对端没识别出来」的明细，`ignored` 单独计数。
+- **台账准确性度量四指标**（`effect_metrics.py`）：`ledger_duplicate_rate`、
+  `iface_deny_false_rate`、`discover_adopt_rate`、`finding_unclassified_rate`，全部带分子分母，
+  分母为 0 返回 `null`、样本 <5 标 `low_sample`。
+- **判否能力矩阵**（`forge/ledger/endpoints.py`）：`verify_iface` / `verify_bilateral` 返回
+  `capability`（哪个库可判 / 为什么不可判），判否结论不再是一句无法审计的「不存在」。
+- 准确性黄金集与变异测试：`tests/accuracy/`（身份 15 例、归并 7 例、规则 9 例 + 15 类变异体
+  + 干净样本 0 finding），`scripts/export_ledger_corpus.py` 可脱敏导出真实语料。
 
 ### Changed
+- **执行器选择 codebuddy CLI 时默认使用免费模型 `hy4flash-free`**（`forge/cli_executors.py` +
+  `config/executors.yaml`）：codebuddy 默认走 native（`gateway_default=False`）并带
+  `native_default_model="hy4flash-free"`——该模型仅在 CodeBuddy 自身账号/端点下可用，不在
+  LiteLLM 网关的 providers.yaml 模型清单里。页面未选模型时 `_run_shell_stream` 显式传
+  `--model hy4flash-free`、不注入 `CODEBUDDY_BASE_URL`；模型下拉改为探测 CLI 内建清单
+  （含 hy4flash-free）。仍可显式覆盖：`executors.yaml` 的 `use_gateway: true` 切回网关、
+  `model: <id>` 换模型、`model: ""` 清回 CLI 默认；前端选的 `shell_model` 优先于默认值。
+  同步更新 `tests/test_executor_gateway.py` / `test_cli_executors.py` / `test_executor_models.py`。
+  ⚠️ native 模式依赖 codebuddy CLI 自身登录态（`codebuddy /login`）；未登录时报
+  `Authentication required`。
+  **2026-12-17 登录后的实测修正**：`--help` 里列的 `hy4-preview` 被账号侧以
+  `model [hy4-preview] service info not found` 拒绝，账号实际支持的是 `hy4flash-free`
+  （实测 `codebuddy -p ... --model hy4flash-free` 返回 OK），故默认值改为它。
+  `--help` 清单只是产物内置候选、不是账号可用集合：`forge/executor_models.py` 现在把
+  默认模型强制并入下拉（`source=default`），提示明确「以运行时提示为准」。
+- **阶段模板管理弹窗按职责拆分**：`StageTemplateAdminDialog.tsx` 从 1490 行降到 687 行。
+  拆出三个职责模块：`stageTemplateModel.ts`（编辑态类型与纯函数：initEditor/isStageDirty/
+  parsePromptSections/换行解析）、`stageTemplateFields.tsx`（4 个受控编辑字段 + FieldHeader）、
+  `CustomStagePanel.tsx`（跨需求自定义阶段治理台，自带状态）。均为受控组件 / 纯函数的
+  等价移动，行为不变；色阶守卫基线从主文件平移到 fields 文件（棘轮总额不变）。
+  `tsc --noEmit` 与 vitest 81 files / 588 全绿。
+- **落库前正文改写收敛为显式处理链**：`run_stage` 收尾段散落的 5 步隐式改写（断言核对 /
+  待确认-已确认分离 / 自问自答清洗 / 本阶段历史回填 / 跨阶段已确认勾除）连同测试客观验证，
+  统一收到 `_apply_post_run_transforms`，执行顺序与异常兜底文案逐字不变（落库语义零变化）。
+  每步记录是否真的改动正文，产出 `draft_transforms` 事件（步骤清单 / changed_count /
+  原文快照），前端据此提示「已自动处理 N 处」——流式所见与最终落库的差异可解释、可对比。
+  新增 `tests/test_draft_transforms.py`。
+- **编排器 `run_stage` 按四段解耦**（审查清单第 3 条）：单函数从 708 行降到 412 行。
+  - 门禁链：新增 `forge/stage_gates.py`，7 道前置门禁（阶段有效 / 代码可信 / 确认门 /
+    上游待确认 / 自身待确认 / 台账 / 代理探活 + 评审范围）改为有序列表 `GATE_CHAIN` 中
+    的独立判定对象，按 pipeline / prerun / exec 三个检查点分段执行；新增门禁只登记一行，
+    首个拦截即短路，事件文案与优先级逐字不变。评审范围产出经 `GateContext` 回写。
+  - 收尾段：`finally` 中 135 行 `if full:` 块抽为 `_finalize_stage_draft` + 只读
+    `FinalizeContext` 快照（18 个输入一次取齐）；落库 / 清反馈 / 清缓存 / banner /
+    反思自动修复的顺序与异常兜底不变，token 统计与 `ctx.exit` 仍留在 `finally`。
+  - 落库前处理此前已抽为 `_apply_post_run_transforms`；执行段仍按 kind 派发到各 runner。
+  新增 `tests/test_stage_gate_chain.py` / `tests/test_stage_finalize.py`（结构守护），
+  全量 pytest 2363 passed / 1 skipped。Mixin 间经 `self` 互调的架构级解耦不在本次范围。
+- **控制面安全边界改为 fail-closed**：`forge/plane.py` 从「命中执行面黑名单才拦、
+  未登记默认放行」改为两表 + 默认拒绝——control 角色下 `/api/` 路由必须显式归属
+  `EXECUTION_ONLY_RULES`（501 `requires_execution_plane`）或新增的 `CONTROL_SAFE_RULES`
+  （放行），都不命中返回 501 `undeclared_plane_capability` 并给出登记指引。中间件改走
+  `plane_access_decision`；旧的 `is_execution_blocked` / `execution_block_reason` 语义不变
+  保留兼容。对账测试强制每条真实路由恰好归属一张表——新增端点忘登记在测试阶段暴露，
+  不再静默可用。
+- **阶段「是否写码」判定收敛为单一源**：新增 `forge/stage_purpose.py::stage_writes_code`
+  （显式 `writes_code` 优先、`kind==claude_code` 兜底）。`GateService.stage_writes_code`
+  改为转发（不再自带判据），零产出豁免（`stage_orchestrator`）与构建分支（`runners_shell`）
+  均改用该判据——自定义写码阶段不再依赖具体 kind。`kind` 仍只表执行器类型，
+  `execution_mode` 默认推导（红线）不动；`sdlc.yaml` 头注释去掉非法的 `shell` kind 并
+  说明 `writes_code` 用途字段。新增 `tests/test_stage_purpose.py` 守护判据语义与单一源。
+- **诊断日志降级 / 误导日志改正**：`stage_orchestrator` 的 7 条 `[diag]` warning 与
+  2 条提示词分段 info、`gate-feedback` 容错日志统一降为 DEBUG（f-string 改 lazy `%`），
+  `logger.error` 的 zero_output 判定保留；`db_core` 初始化失败文案从「将走文件兜底」
+  改为准确的「已配置 DB，不做文件兜底，服务启动中止」（原下一行即 raise）。另给 4 处
+  「吞掉异常会掩盖门禁/统计/配置错误」的静默 `except Exception` 补 DEBUG 日志；其余
+  `except (TypeError, ValueError)` / `OSError` / 资源清理类为刻意降级，保留不噪音化。
+- **门禁拦截事件 / pending 透传字段收敛为单一源**：新增 `forge/gate_events.py`，
+  门禁拦截事件闭集（原散落 5 处）与 pending 透传清单（原散落 2 处）统一在此定义，
+  `agent_event_view` / `api/agent` / `forge_agent.runner` / `stage_run_manager` /
+  `api/confirm` 全部 import 同一份（历史变量名以 alias 保留）。一致性测试从「文本解析后
+  比对集合」改为「断言引用同一权威对象」，并新增闭集内容守护。`runs_store` 的
+  `PENDING_BLOCKED_TYPES` 语义不同（效果度量归类），保持独立。
+- **确认门禁新增「形态」这一档**：`_refs_gate` 原先只在 `facts_mode=strict` 的阶段生效，
+  现在由 `code_cite_mode` 独立决定强度，**默认全阶段 enforce**。行为变化：
+  ① 任何阶段（含 plan / build / test）的产出里，只写类名或只写文件名的引用会在确认时被拦，
+  要按 `路径:行号` 补全；② 贴了语言的代码块必须有出处且首行对得上；
+  ③ `code_facts.gate=false` 仍是总闸（关掉后连形态也不判）。想放宽某个阶段：
+  `policies.code_facts.cite_stage_modes: {build: observe}`。
+- **HTTP 端点身份改为 `(path, verb)` 二元组**：`flow.iface_key` 返回 `(kind, key, verb)`，
+  `verb=""` 表示契约没写动词（通配），写了不同动词即**不同端点**。此前只按路径判，
+  `POST /pay/pos` 与 `GET /pay/pos` 被记成同一条，`@GetMapping` 也能让 `POST` 契约「核到」——
+  运行时 405，台账说没问题。**升版后建议重建台账**（`rebuild_interaction_ledger`）一次性收敛。
+- **MQ topic 键不再抹分隔符**：`order.paid` 与 `order_paid` 是两个 topic（宽松键只用于
+  候选生成 blocking）。旧台账里被合并过的 topic 条目需重建后重新确认。
 - **阶段级真并行（控制面）**：建任务的锁粒度默认从「整需求」改为「按阶段」
   （`api/agent.py`：`LOCK_SCOPES` / `_default_lock_scope` / `_lock_scope_key`）。同一需求的不同
   阶段各持一把锁、可同时运行；同一阶段仍去重（`deduplicated`）且仍互斥（409
@@ -131,6 +268,56 @@
   回归核验与构建隔离都据此生效（判据看声明与 `kind`，不看阶段 id）。
 
 ### Fixed
+- **配置漂移：`providers.yaml` 的 ollama 模型清单缺 `qwen3:30b-a3b`**：`config/sdlc.yaml`
+  五个内置阶段已声明 `ollama / qwen3:30b-a3b`（`.env` `FORGE_LLM_PROVIDER=ollama`），
+  种子清单原先只有 `qwen3:14b`，导致 `test_prompt_config_invariants` 等 3 例静态校验失败。
+  补齐种子模型清单，并把两处写死 `vllm/chat` 的校验用例改为从 `sdlc.yaml` / 阶段默认值推导。
+- **编排器兜底异常被统计成成功**（`forge/stage_orchestrator.py::run_stage`）：运行器 / 后处理
+  中途抛异常时，兜底 `except` 只播 banner、不发 `run_failed`，上层（`StageRunManager._run` /
+  `forge_agent.run_stage_task`）收不到 failure → 会话标 `done`、`stage_runs` 记 `outcome=success`
+  并进成功率分子（假成功）。现在补发
+  `run_failed{failure_reason: "upstream_error", reason_detail: "<异常类型>: <正文>"}`（复用 10 值
+  闭集既有码，不新增值；异常类型与正文供 `stage_runs` 定位）；草稿仍不落库，用户可见的
+  「阶段执行失败（未保存草稿）」banner 不变。
+  `tests/test_stage_banner_events.py::test_catch_all_exception_emits_run_failed` 与
+  `tests/test_stage_fanout.py::test_catch_all_exception_marks_session_error_and_run_failed` 守。
+- **构建隔离 manifest 并发覆盖**（`forge/build_sandbox.py`）：manifest 是「每需求一个 JSON」的
+  无锁 read-modify-write，而多系统 build 并行（api 锁 key=`stage|codebase_id`）。实测两个线程
+  并发 prepare 会把先写的一方整条覆盖——该系统的副本记录静默消失，确认时 `apply` 报
+  `no_sandbox`，改动**永不合入原分支**。现在全部读改写经 `_MANIFEST_LOCK` 串行化 +
+  临时文件 `os.replace` 原子落盘；`prepare_for_build` 在最新清单上合并。
+  `tests/test_build_sandbox.py::test_concurrent_prepare_keeps_all_systems` 守。
+- **`apply` 把 git 失败当「无改动」并销毁副本**（同文件）：`_out` 失败返回空串与「成功且
+  为 0」不可区分，`rev-list` / `git status` 失败会被判 `no_changes` → `worktree remove
+  --force` + `branch -D`，已提交的构建改动一并丢失。现在命令失败一律报 `status=error`
+  并保留副本；`gate_service` 对 `error` 与 `ff_failed` 同律报错（绝不静默跳过合入继续确认）。
+  `tests/test_build_sandbox.py::test_apply_rev_list_failure_preserves_sandbox` 守。
+- **`discard` 无条件报成功 + 可删沙箱根之外目录**（同文件）：`shutil.rmtree(ignore_errors)`
+  失败也报 `removed=True`，且 manifest 的 `path` 字段损坏时会拿它当删除依据。现在先校验
+  路径在 `SANDBOX_ROOT` 下（不在则 `refused` 并保留目标），`removed` 以磁盘真实状态为准。
+- **git 中文 / 空格路径被转义**（`forge/runners/runners_verify.py`）：`git status --porcelain`
+  默认把非 ASCII / 含空格路径输出成带引号的八进制串，`line[3:]` 直接切出乱码——变更清单、
+  代码事实清单、`py_compile` 命令三处连锁失真。改用 `-c core.quotepath=false -z` 按 NUL
+  解析（rename/copy 的旧路径是独立段）。同文件补：**未跟踪产物过滤**（node_modules /
+  dist / build / __pycache__ 等不算新增代码）；**非 git 绑定 `checked=False`**（此前
+  `bool(codebases)` 把「没验过」标成「验过且无变更」，零变更门禁把非 git 绑定的确认拦死
+  成死锁）；**Python 探测以 `.py` 变更为主判据**（此前要求顶层标记文件，.py 全在子目录
+  的项目被静默漏验）。缺 `node_modules` 导致的验证失败改标 **inconclusive**（验不了 ≠
+  未通过，红线 6），前端 `BuildVerifyPanel` / 反思清单同步区分。
+- **上游门禁 / 前端硬编码 `stage_id == "build"`**（`gate_service.py` + `webui/StageCard.tsx`）：
+  后端上游确认门禁、前端变更面板 / 验证面板 / 确认按钮一律按 `stage_writes_code(stage)`
+  判（后端经 `GET stages` 下发 `writes_code` 字段），自定义写码阶段声明 `writes_code: true`
+  即继承同一套能力（红线 3 / 17）。
+- **`accept_refs` 带责放行留痕漏记 `cites`**（`forge/gate_service.py`）：enforce 下形态不全
+  同样拦确认，但 `code_facts_ack` 只记 `refs`——事后无法回答「谁在知道有 N 条缺行号的前提下
+  确认了」。留痕补 `cites` / `cite_counts`。
+- **MQ 契约被整批误杀**（`forge/ledger/endpoints.py`）：`_ready("mq")` 只问「该库有没有
+  字符串字面量」，于是源码里**任意**一个 `"x"/>`、`"order not found"`、URL、SQL 片段都能让
+  整库变成「topic 可判」，接着契约里每个 topic 都判「代码里不存在」→ 条目当杜撰剔除。
+  实测（售后系统 research）：POS 侧一个 `<?xml version="1.0"?>` 让 `topic: order.paid` 判假、
+  条目消失、门禁说「少一条交互」。索引现在按**原串形态**收纳（只允许字母数字与 `. _ : -`，
+  4–120 字符，且不是多词句子），同时收紧「能否判 topic」的容量判据；
+  `tests/test_ledger_iface_verify.py::test_stray_literal_does_not_make_repo_topic_judgeable` 守。
 - **并发写回丢产出（有版本、没状态）**（`store/db_core.py`）：阶段级并行后两个系统同时写回
   同一阶段，SurrealDB 对后提交的事务回 `Failed to commit transaction due to a read or write
   conflict. This transaction can be retried`。`_exec` 当时只认连接层错误，冲突直接上抛 →
@@ -167,6 +354,16 @@
   顺带给这个此前零覆盖的「缺章自愈」入口补 `tests/test_stage_sections.py`（16 例）。
 
 ### Removed
+- **根目录一次性产物归位**：`benchmark_assertion_loop.py` 移至 `scripts/`（修正 `ROOT`
+  路径推导与验证文档的命令引用），`工作台档案.md` 移至 `docs/`；三份
+  `research_d5cb1c27_*.md` 从版本管理移除（工作区已标记删除）。
+- **旧的本地执行通道下线**：阶段运行早已全量走 Agent 任务通道，但本机 `StageRunManager`
+  会话与单阶段端点仍在维护。现 `POST /api/stage/run/{stage}`、`GET .../stream`、
+  `POST .../cancel` 保留路由并标记废弃、返回 410 迁移指引；`GET .../status`、`/status/all`、
+  `/cancel/all` 改为只读 / 只操作 Agent 任务表；`api/pipeline` 运行态、`api/stages` /
+  `api/metrics` 的 `run_store` 与 `server.py` 启动收敛不再经由 `run_manager`；
+  `RequirementLocked` / `lock_message` 迁至 `forge/requirement_lock.py`（生产唯一实现）。
+  `forge/stage_run_manager.py` 仅保留为历史单测工具，生产代码不再引用。
 - 清理 18 个 4 字节随机临时文件与 `final_draft.json`（已取消 git 跟踪）。
 
 ## [0.2.0] - 2026-10

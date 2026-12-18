@@ -24,6 +24,7 @@ from ..stage_constants import (
     _PENDING_DECISION_RE,
     _CONFIRMED_HEADING_RE,
     input_required,
+    is_placeholder_pending_item,
     match_decision_text,
 )
 from ..ledger import (
@@ -143,7 +144,8 @@ class PendingExtractMixin:
             if cur is not None:
                 # include_checked=False 保持历史口径（只收未勾选）；
                 # True 时勾选状态由 checked 字段表达，由调用方决定是否视为待确认。
-                if cur["text"] and (include_checked or not cur["checked"]):
+                if (cur["text"] and not is_placeholder_pending_item(cur["text"])
+                        and (include_checked or not cur["checked"])):
                     items.append(cur)
                 cur = None
                 cur_checked = False
@@ -248,7 +250,9 @@ class PendingExtractMixin:
             nonlocal cur, cur_checked
             if cur is not None:
                 # 已确认章节：所有主项均算已确认；待确认章节：仅 [x] 算（历史兼容）
-                if (in_confirmed or cur_checked) and cur["text"] and cur["text"] not in seen:
+                if ((in_confirmed or cur_checked) and cur["text"]
+                        and not is_placeholder_pending_item(cur["text"])
+                        and cur["text"] not in seen):
                     # 决策意见是该条唯一展示行；旧文档（只有 建议 / 确认 子行）按同一口径回退，
                     # 保证「确认后展示决策意见」对历史数据同样成立。
                     if not cur["decision"]:
@@ -488,7 +492,6 @@ class PendingExtractMixin:
         items: List[Dict[str, Any]] = []
         seen: set = set()
         # 当前绑定的状态在最前：同文案条目以当前绑定版本为准（不带来源徽章）。
-        own_meta: Dict[str, str] = {}
         foreign_meta: List[Dict[str, str]] = []
         for b in binds:
             bid = b.get("id") or ""

@@ -127,6 +127,37 @@ def test_failure_reason_not_masked_by_generic_banner():
     assert "预算 ≈ 38,249" in texts[-1]
 
 
+# ============ 4b) 兜底异常必须补发 run_failed（否则会话把失败谎报成完成）============
+def test_catch_all_exception_emits_run_failed():
+    """运行器 / 后处理中途抛异常：只播 banner 不够，必须补发结构化 run_failed。
+
+    漏发时上层（run_manager._run / forge_agent.run_stage_task）收不到 failure，
+    会话会标 done、stage_runs 记 outcome=success——「跑到一半抛异常」被统计成
+    成功并进成功率分子（假成功）。reason 复用 10 值闭集里既有的 upstream_error
+    （与两处上层兜底同码，不新增值）；异常类型 + 正文进 reason_detail 供定位。
+    """
+    orch = make_orchestrator()
+    _setup_mocks(orch)
+
+    async def _boom(*a, **k):
+        yield {"type": "content", "text": "半截正文"}
+        raise RuntimeError("connection reset by peer")
+
+    orch._run_doc = _boom
+    chunks = asyncio.run(_collect(orch))
+
+    failed = [c for c in chunks if isinstance(c, dict) and c.get("type") == "run_failed"]
+    assert len(failed) == 1, "兜底异常必须发且只发一条 run_failed"
+    assert failed[0]["reason"] == "upstream_error"
+    assert failed[0]["failure_reason"] == "upstream_error"
+    assert "RuntimeError: connection reset by peer" in failed[0]["reason_detail"]
+    # 具体失败原因仍播给用户；半截产出不得落库成可确认草稿
+    assert any("阶段执行失败" in b.get("text", "") for b in _banners(chunks))
+    assert not any("未产生有效产出" in b.get("text", "") for b in _banners(chunks)), (
+        "已播报具体失败原因时不得再追加通用收尾文案")
+    assert ("research", "") not in orch.state.records
+
+
 # ============ 5) 无错误但产出为空 → 必须显式判零产出，不得无声通过 ============
 def test_generic_banner_kept_when_silently_empty():
     """执行器没报错、却也没吐出任何正文（静默空跑）→ 必须报出来。

@@ -4,7 +4,8 @@ forge · FastAPI 服务层
 暴露「六阶段 SDLC + 人工确认门」的 REST / SSE 接口：
   GET  /api/pipeline                   管道阶段定义（无需 requirement）
   GET  /api/stages                     阶段总览（含状态 / 是否可运行 / 验收标准）
-  POST /api/stage/run/{stage}?requirement_id=   运行某阶段（SSE 流式）
+  POST /api/stage/run/{stage}?requirement_id=   [已废弃·410] 旧的本地执行通道；阶段运行走
+                                                 POST /api/agent/tasks（执行节点认领）
   POST /api/stage/confirm/{stage}?requirement_id=  人工确认（draft 固化 confirmed，解锁下游；
                                                   confirm_without_run 阶段支持未运行直接确认；
                                                   上一阶段待确认事项未全部确认时返回 409 拦截）
@@ -18,37 +19,20 @@ forge · FastAPI 服务层
 """
 
 import os
-import json
 import uuid
+import socket
 import logging
-import hashlib
 import asyncio
-import time
 from contextlib import asynccontextmanager
-from datetime import datetime
 from pathlib import Path
-from typing import Optional, List, Dict, Any
-import re
-import yaml
 
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Request, Response, Header
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse, HTMLResponse
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
 
-from .llm_client import LLMClient
-from .stage_orchestrator import StageOrchestrator, UpstreamPendingError
-from .stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
-from .code_review import REVIEW_STAGE_ID
-from .stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY, RESEARCH_SECTIONS_KEY,
-    ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
-    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
-)
-from .ledger import ledger_auto_ingest_allowed
-from . import auth as auth_mod
-from .plane import PLANE_CONTROL, blocked_payload, execution_block_reason, resolve_role
+from .plane import (PLANE_CONTROL, ACCESS_BLOCKED_EXEC, ACCESS_BLOCKED_UNDECLARED,
+                    blocked_payload, plane_access_decision, resolve_role)
 from . import provider_service
 from .proxy_runtime_service import sync_runtime_config
 
@@ -58,9 +42,8 @@ from .proxy_runtime_service import sync_runtime_config
 ROLE = resolve_role()
 
 # 拆分后的 API router（端点契约不变，仅做编配）
-from .api.state import orchestrator, state, db, run_manager
+from .api.state import orchestrator, state, db, run_store
 from .api.deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
     _session_cache_get, _session_cache_set, _session_cache_invalidate,
 )
 from .api.requirements import router as requirements_router
@@ -86,24 +69,64 @@ from .api.agent import router as agent_router
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("forge")
 
+# 附加 RotatingFileHandler：stdout 由 start.sh 重定向到 logs/forge.log（运维 tail 用），
+# 轮转文件是长期留痕（单文件 10MB × 5 份封顶，不会随运行次数无界增长）。
+# 环境变量 FORGE_LOG_DIR 可覆盖（默认 <项目根>/logs；测试 / 容器内可指到别处）。
+def _attach_rotating_file_handler():
+    try:
+        from logging.handlers import RotatingFileHandler
+        log_dir = os.environ.get("FORGE_LOG_DIR") or str(_PROJECT_ROOT / "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        handler = RotatingFileHandler(
+            os.path.join(log_dir, "forge-backend.log"),
+            maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s"))
+        logging.getLogger().addHandler(handler)
+    except Exception as e:  # noqa: BLE001 - 文件日志失败不影响服务
+        logger.warning(f"轮转日志文件初始化失败（仅 stdout 落盘）: {e}")
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_attach_rotating_file_handler()
+
 
 # P1-E：用 lifespan 上下文管理器替代已废弃的 @app.on_event("startup")；
 # FastAPI 0.96+ 已弃用 on_event，lifespan 是同构且推荐的写法（启动逻辑放 yield 前）。
 # 注意：本函数仅在应用启动 / 关闭时（模块已完全加载）被调用，故内部引用模块级 `db`
 # 不存在前向引用问题；函数定义位置亦无限制。
-async def _run_session_prune_loop():
-    """P1-3：周期清理终态 RunSession 的后台任务（默认每小时执行一次 prune）。"""
+async def _control_plane_heartbeat_loop(db, boot_id: str):
+    """控制面心跳：每 20s 推一次倒计时租约（120s）。
+
+    失败只记 warning 不中断：极端情况下本进程被别的实例判 stale、锁被收敛，
+    版本链 / late_upload 会兜底最终一致性；但心跳本身不该成为运行前提。
+    """
     while True:
-        await asyncio.sleep(3600)
+        await asyncio.sleep(20)
         try:
-            run_manager.prune()
+            await db.touch_control_plane(boot_id)
         except Exception as e:
-            logger.warning(f"RunSession 周期清理失败: {e}")
+            logger.warning(f"控制面心跳失败（boot_id={boot_id}，下轮再试）: {e}")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    prune_task = None
+    heartbeat_task = None
+    # 控制面进程代：每个控制面进程唯一。注册 → 心跳 → 退出标记，
+    # 需求锁写 holder_boot_id，使多控制面共享 DB 时启动收敛只清死进程的锁。
+    boot_id = uuid.uuid4().hex
+    # 交付强制门（先于一切初始化）：FORGE_REQUIRE_STRONG_CREDENTIALS=1 时，
+    # 管理员口令仍是默认值直接拒绝启动（多机 / 公网交付用；本地单人开发不开此门，
+    # 保持零配置可用）。必须放在 try 块之外——否则会被 SurrealDB 兜底吞成 warning。
+    _admin_pwd = os.environ.get("FORGE_ADMIN_PASSWORD")
+    if os.environ.get("FORGE_REQUIRE_STRONG_CREDENTIALS", "").strip().lower() \
+            in ("1", "true", "yes", "on"):
+        if not _admin_pwd or _admin_pwd in ("admin123", "change-me-to-a-strong-password"):
+            raise RuntimeError(
+                "FORGE_REQUIRE_STRONG_CREDENTIALS=1 但管理员口令仍是默认值"
+                "（FORGE_ADMIN_PASSWORD 未设置 / admin123 / change-me-to-a-strong-password）。"
+                "交付模式拒绝以弱口令启动：请先设置强口令再上线，"
+                "或在开发环境移除该环境变量。")
     # 启动：确保 SurrealDB 表结构就绪（失败仅告警，运行时走文件兜底）
     try:
         await db.ensure_schema()
@@ -178,28 +201,69 @@ async def lifespan(app: FastAPI):
             logger.warning(f"清理悬空需求级记录失败（不影响启动）: {e}")
     except Exception as e:
         logger.warning(f"SurrealDB 初始化失败（运行时将走文件兜底）: {e}")
+    # 控制面注册 + 心跳：先注册（自己的租约 fresh），再做启动收敛——顺序不可换，
+    # 否则自己刚写的锁会被当成「上一代遗留」误清。心跳每 20s 推 120s 倒计时租约。
+    try:
+        await db.register_control_plane(
+            boot_id, label=f"{socket.gethostname()}:{os.getpid()}")
+        heartbeat_task = asyncio.ensure_future(_control_plane_heartbeat_loop(db, boot_id))
+    except Exception as e:
+        logger.warning(f"控制面注册失败（收敛将回退旧口径）: {e}")
     # 运行态收敛：进程重启后 asyncio 任务已随进程消失，把 stage_runs 里遗留的 running
     # 标记为 interrupted，避免统计与运维视图永远显示「运行中」（无法续跑，只能重跑）。
-    # 必须在周期清理之前——prune 只处理内存会话，收敛要读库。
+    # 旧的本地执行通道已下线，只需按运行埋点表收敛，不再清理进程内会话表。
     try:
-        await run_manager.reconcile_orphans()
+        marked = await run_store.mark_interrupted_runs()
+        if marked:
+            logger.warning(
+                "检测到 %d 条上次进程遗留的 running 记录，已标记为 interrupted："
+                "任务已随进程结束、不会自动续跑，需要的话请手动重跑对应阶段。", marked)
     except Exception as e:
         logger.warning(f"收敛遗留运行记录失败（不影响启动）: {e}")
-    # P1-3：启动即清理一次（当前进程内 RunSession 表为空，调用无害），并启动周期清理
-    # 后台任务，防止终态会话事件缓冲随运行次数长期驻留内存导致 RSS 增长。
+    # Agent 域收敛：执行节点任务（agent_tasks）与需求锁只靠租约超时（TTL 1800s）
+    # 收敛，全栈重启后最长 30 分钟内任务显示「运行中」、需求锁「被占用」，
+    # 用户既看到假运行又无法立即重跑。启动时按节点心跳存活性（last_seen）识别
+    # 上代死节点，立即把其名下任务标 interrupted、其持有锁与控制面 local_ 锁置
+    # expired——重启后可直接重跑，不必等租约过期。
     try:
-        run_manager.prune()
+        await db.converge_stale_node_work()
     except Exception as e:
-        logger.warning(f"RunSession 启动清理失败（不影响启动）: {e}")
-    prune_task = asyncio.ensure_future(_run_session_prune_loop())
+        logger.warning(f"启动收敛 agent 任务/需求锁失败（不影响启动）: {e}")
+    # 服务端自主租约扫描 + 指针对账：不再依赖「有节点来认领」才触发（所有节点同时
+    # 失联时锁与任务会冻结到管理员强释）；启动时先对账一次「有版本、没指针」的崩溃残留。
+    sweep_task = None
+    try:
+        from .store.db_revisions import reconcile_pointer_lag
+        _fixed = await reconcile_pointer_lag(db)
+        if _fixed:
+            logger.warning("启动指针对账：补齐 %d 条「有版本、没状态」的阶段指针", _fixed)
+    except Exception as e:
+        logger.warning(f"启动指针对账失败（不影响启动）: {e}")
+    try:
+        from .api.agent import start_lease_sweeper
+        sweep_task = start_lease_sweeper()
+    except Exception as e:
+        logger.warning(f"启动服务端租约扫描失败（不影响启动）: {e}")
     yield
-    # 关闭：取消周期清理任务（RunSession 注册表随进程退出回收，无需其它释放）
-    if prune_task is not None:
-        prune_task.cancel()
+    # 关闭：取消后台任务（其余状态随进程退出回收，无需其它释放）
+    if sweep_task is not None:
+        sweep_task.cancel()
         try:
-            await prune_task
+            await sweep_task
         except Exception:
             pass
+    # 控制面优雅退出：先停心跳，再标 stopped——下次启动无需等 120s 租约过期，
+    # 可立即收敛本进程遗留的需求锁。崩溃 (SIGKILL) 走不到这里，由租约兜底。
+    if heartbeat_task is not None:
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except Exception:
+            pass
+    try:
+        await db.mark_control_plane_stopped(boot_id)
+    except Exception:
+        pass
 
 
 app = FastAPI(title="forge · AI Native SDLC Workbench", lifespan=lifespan)
@@ -305,15 +369,20 @@ async def _auth_guard(request: Request, call_next):
     #     引向「版本不一致」）。
     # 端点归属的唯一判据在 `forge/plane.py`，这里只做执行，不另写一套表。
     if ROLE == PLANE_CONTROL:
-        reason = execution_block_reason(request.method, path)
-        if reason:
+        decision, reason = plane_access_decision(request.method, path, ROLE)
+        if decision == ACCESS_BLOCKED_EXEC:
             return JSONResponse(status_code=501, content=blocked_payload(reason, ROLE))
+        if decision == ACCESS_BLOCKED_UNDECLARED:
+            # fail-closed：新增 /api/ 端点忘登记归属时默认拒绝，而不是静默可用。
+            return JSONResponse(
+                status_code=501,
+                content=blocked_payload(reason, ROLE, code="undeclared_plane_capability"))
 
     return await call_next(request)
 
 
-# 注：run_manager.orchestrator 的注入与 REQUIREMENTS_DIR 的创建已分别迁至
-# forge/api/state.py 与 forge/api/requirements.py（本文件不再直接持有这些副作用）。
+# 注：应用级单例（orchestrator / state / db / run_store）在 forge/api/state.py，
+# REQUIREMENTS_DIR 的创建在 forge/api/requirements.py（本文件不再直接持有这些副作用）。
 
 # 引用以「两种类型」存在：(1) 本地文件引用（通过具体文件路径）；(2) 外部链接引用。
 # 引用关系内嵌于需求正文 Markdown：选中文字后插入 [文字](ref:<id>)，

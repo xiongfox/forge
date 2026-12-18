@@ -33,7 +33,7 @@ from typing import (
 )
 
 from .common import _IFACE_RPC_CLASS_RE, _NON_HOST_CLS_RE, binding_display_name
-from .flow import _path_key, _paths_compatible, iface_identity
+from .flow import _path_key, _paths_compatible, iface_key, iface_identity
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,13 @@ _MAPPING_RE = re.compile(
 _STR_LIT_RE = re.compile(r'"([^"]*)"')
 _TYPE_DECL_RE = re.compile(r"\b(?:class|interface|enum|record)\s+(\w+)")
 
+# 映射注解 → HTTP 动词（唯一来源：discover 也 import 这张表，不各写一份）
+_VERBS = {
+    "GetMapping": "GET", "PostMapping": "POST", "PutMapping": "PUT",
+    "DeleteMapping": "DELETE", "PatchMapping": "PATCH",
+}
+_REQUEST_METHOD_RE = re.compile(r"RequestMethod\.([A-Z]+)")
+
 # 「契约声明为新增 / 待实现」的接口：代码里本就没有，属合规声明，不能判成杜撰。
 # research 门禁与台账确认共用这一条，避免一处放行、一处拦截。
 # 此正则只豁免「接口存在性」那一维（端点代码里本就没有），不豁免「调研阶段做规划」——
@@ -71,9 +78,16 @@ _INDEX_TTL_SECONDS = 600
 
 @dataclass
 class _CodeIndex:
-    # 端点 / topic → 该处出现的**代码角色**（client / controller / producer / consumer）；
+    # 端点 → 该处出现的**代码角色**（client / controller / producer / consumer）；
     # 角色为空时记 `""`（能核到、但判不出调用方还是被调方，例如 topic 写在 yml 里）。
-    paths: Dict[Tuple[str, ...], Set[str]] = field(default_factory=dict)
+    #
+    # 键是 `(verb, segs)` 而不是裸 `segs`：端点身份是 `(path, method)` 二元组
+    # （OpenAPI 口径）。原先只按路径建索引，于是契约写 `POST /pay/pos`、代码里只有
+    # `@GetMapping("/pay/pos")` 也判「核到」——运行时是 405，台账说没问题。
+    # `verb` 为 `""` 表示该映射没写动词（`@RequestMapping` 无 method），比较时通配。
+    paths: Dict[Tuple[str, Tuple[str, ...]], Set[str]] = field(default_factory=dict)
+    # topic / 字符串字面量 → 角色。键是**原样小写**（不抹分隔符）：
+    # `order.paid` 与 `order_paid` 是两个 topic，抹平会把后者吃掉。
     literals: Dict[str, Set[str]] = field(default_factory=dict)
     classes: Dict[str, str] = field(default_factory=dict)      # 去非字母数字小写类名 → 相对路径
 
@@ -107,7 +121,44 @@ def _roles_of(text: str) -> Set[str]:
 
 
 def _norm_literal(s: str) -> str:
+    """**候选生成**用的宽松字面量键（抹掉非字母数字）。
+
+    判定与索引不能用它：`order.paid` / `order_paid` 会被抹成同一个键。
+    判定口径见 `_literal_key`；本函数只剩 blocking（RPC 类名索引）用途。
+    """
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _literal_key(s: str) -> str:
+    """topic / 配置值的**判定**键：只做大小写与空白归一，保留分隔符。"""
+    return re.sub(r"\s+", "", (s or "").strip().strip("'\"`")).lower()
+
+
+# topic 名的**形态**判据：只有长得像名字的字面量才进索引，也才算「这个库能判 topic」。
+#
+# 为什么必须在**索引处**就过滤（2026-12-06 实测）：`literals` 收的是源码里全部字符串
+# 字面量，真实仓库满是 `"x"/>`、`"not found"`、URL、SQL 片段。`_ready("mq")` 只问
+# 「literals 非空」，于是**一个**无关字面量就能让整库变成「topic 可判」，接着契约里
+# 任何 topic 都会判成「代码里不存在」→ 整批 MQ 契约被判杜撰剔除。售后系统 research
+# 现场就是：POS 侧 `<?xml version="1.0"?>` 让 `topic: order.paid` 判假、条目被丢。
+# 判据宁宽勿窄（只排「显然不是名字」的串）：字符集合 + 长度 + 至少一个字母，
+# 否则会把 `orderpaid` 这类无分隔符的合法 topic 一起排掉、变成新的误杀。
+_TOPIC_SHAPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
+
+
+def _topic_ok(raw: str) -> bool:
+    """该字面量是否可能是 topic 名（用于索引收纳与「能否判 topic」的容量判据）。
+
+    判据看**原串**、且是整串全匹配：`_literal_key` 会抹掉空格，`"not found"` 于是也
+    变成 `notfound`、长得像一个 topic；而按分隔符切出来的 `"order`（多词句子的前半）
+    也会看着像。topic 名只由字母数字与 `. _ : -` 组成，这一条就把提示语 / SQL / URL /
+    XML 属性值全排掉，同时保留 `orderpaid` 这类无分隔符的合法名字。
+    """
+    s = (raw or "").strip()
+    if not _TOPIC_SHAPE_RE.fullmatch(s):
+        return False
+    k = _literal_key(s)
+    return 4 <= len(k) <= 120 and bool(re.search(r"[a-z]", k))
 
 
 def _read_text(path: Path) -> str:
@@ -129,8 +180,53 @@ def _join(base: str, sub: str) -> str:
     return base.rstrip("/") + "/" + sub.lstrip("/")
 
 
+def _mapping_verb(anno: str, args: str) -> str:
+    """一条映射注解的 HTTP 动词；`""` = 没写（比较时通配）。"""
+    verb = _VERBS.get(anno, "")
+    if verb:
+        return verb
+    m = _REQUEST_METHOD_RE.search(args or "")
+    return (m.group(1) if m else "").upper()
+
+
+def _endpoint_routes(text: str) -> List[Tuple[str, str]]:
+    """一个文件里的**真实端点** `(verb, path)`：类级 `@RequestMapping` 只作前缀。
+
+    与 `_endpoint_paths` 同一套拼接规则（类级前缀 + 方法级路径；裸方法映射取前缀），
+    多带一个动词——端点身份是 `(path, method)` 二元组，只有路径无法区分
+    `GET /pay/pos` 与 `POST /pay/pos`。
+
+    类级映射的动词**不参与**：`@RequestMapping("/pay")` 上的 `method=` 不写就等于不限，
+    把它当成方法动词会凭空造出一条不存在的端点身份。
+    """
+    decl = _TYPE_DECL_RE.search(text)
+    split_at = decl.start() if decl else len(text)
+    base = ""
+    routes: List[Tuple[str, str]] = []
+    bare = False                    # 有方法级映射但没写路径 → 端点就是类级前缀
+    bare_verb = ""
+    for m in _MAPPING_RE.finditer(text):
+        anno = m.group(1)
+        args = m.group(2) or ""
+        lits = _STR_LIT_RE.findall(args)
+        if m.start() < split_at:
+            if lits:
+                base = lits[0]      # 类级只取第一个值（value / path）
+            continue
+        verb = _mapping_verb(anno, args)
+        if not lits:
+            bare = True
+            bare_verb = bare_verb or verb
+            continue
+        for s in lits:
+            routes.append((verb, _join(base, s)))
+    if base and (bare or not routes):
+        routes.append((bare_verb, base))
+    return [(v, p) for v, p in routes if p]
+
+
 def _endpoint_paths(text: str) -> List[str]:
-    """一个文件里的**真实端点**路径：类级 `@RequestMapping` 只作前缀，与方法级拼接。
+    """一个文件里的**真实端点**路径（不带动词的视图，保留给只关心路径的调用方）。
 
     两个坑都要避开：
       - 只取方法级字面量会漏：`@RequestMapping("/pos")` + `@RequestMapping("/pay")` 的真路径
@@ -139,25 +235,7 @@ def _endpoint_paths(text: str) -> List[str]:
         会因为「`/pos` 是它的后缀」被判成存在——实测就是这么放过一条颠倒路径的。
     因此类级只在「方法级没给路径」（如裸 `@GetMapping`）时才单独成条。
     """
-    decl = _TYPE_DECL_RE.search(text)
-    split_at = decl.start() if decl else len(text)
-    base = ""
-    subs: List[str] = []
-    bare = False                     # 有方法级映射但没写路径 → 端点就是类级前缀
-    for m in _MAPPING_RE.finditer(text):
-        lits = _STR_LIT_RE.findall(m.group(2) or "")
-        if m.start() < split_at:
-            if lits:
-                base = lits[0]      # 类级只取第一个值（value / path）
-            continue
-        if not lits:
-            bare = True
-            continue
-        subs.extend(lits)
-    out: List[str] = list(subs) if not base else [_join(base, s) for s in subs]
-    if base and (bare or not subs):
-        out.append(base)
-    return [p for p in out if p]
+    return [p for _verb, p in _endpoint_routes(text)]
 
 
 def _iface_symbol(iface: str) -> Optional[Tuple[str, str]]:
@@ -218,22 +296,22 @@ def _build_index(root: Path) -> Optional["_CodeIndex"]:
                 if not text:
                     continue
                 roles = _roles_of(text) or {""}
-                for raw in _endpoint_paths(text):
+                for verb, raw in _endpoint_routes(text):
                     segs = _path_key(raw)
                     if segs:
-                        idx.paths.setdefault(segs, set()).update(roles)
+                        idx.paths.setdefault((verb, segs), set()).update(roles)
                 for lit in _STR_LIT_RE.findall(text):
-                    n = _norm_literal(lit)
-                    if len(n) >= 4:
-                        idx.literals.setdefault(n, set()).update(roles)
+                    if not _topic_ok(lit):
+                        continue
+                    idx.literals.setdefault(_literal_key(lit), set()).update(roles)
                 for line in text.splitlines():
                     # yml / properties 的值也可能是 topic 名（`spring.kafka.topics=a.b.c`）
                     if ":" in line or "=" in line:
-                        val = re.split(r"[:=]", line, 1)[-1].strip().strip("'\"")
-                        n = _norm_literal(val)
-                        if len(n) >= 4:
-                            # 配置里没有注解可判角色 → 记空角色（能核到，但判不出哪一侧）
-                            idx.literals.setdefault(n, set()).add("")
+                        raw = re.split(r"[:=]", line, 1)[-1].split("#")[0]
+                        for tok in re.split(r"[,;\s]+", raw):
+                            # 值里的短词 / 纯数字不是 topic；配置里没有注解可判角色 → 记空角色
+                            if _topic_ok(tok):
+                                idx.literals.setdefault(_literal_key(tok), set()).add("")
                 rel = os.path.relpath(str(full), str(root)).replace("\\", "/")
                 for cls in _TYPE_DECL_RE.findall(text):
                     idx.classes.setdefault(_norm_literal(cls), rel)
@@ -263,24 +341,34 @@ def _ready(kind: str, idx: "_CodeIndex") -> bool:
     if kind == "rest":
         return bool(idx.paths)
     if kind == "mq":
+        # `literals` 在索引处已按 `_topic_ok` 过滤：只有「长得像 topic」的字面量才会让
+        # 本库被视为可判。否则源码里任何一个 `"x"/>` 都能把整库变成「topic 可判」，
+        # 进而把契约里的每个 topic 判成「不存在」。
         return bool(idx.literals)
     return bool(idx.classes)
 
 
-def _hit_roles(kind: str, key: str, idx: "_CodeIndex", root: Path) -> Set[str]:
-    """该库命中的**代码角色**集合；空集 = 没命中（注意 `{""}` 是「命中了但判不出角色」）。"""
+def _hit_roles(kind: str, key: str, idx: "_CodeIndex", root: Path,
+               verb: str = "") -> Set[str]:
+    """该库命中的**代码角色**集合；空集 = 没命中（注意 `{""}` 是「命中了但判不出角色」）。
+
+    `verb` 三态与 `flow.iface_key` 一致：`""`（契约没写动词）→ 通配任意动词；
+    写了则只认同动词（`@RequestMapping` 无 method 的端点也认——它的 verb 是 `""`）。
+    """
     if kind == "rest":
         segs = tuple(x for x in key.split("/") if x)
         if not segs:
             return set()
         roles: Set[str] = set()
-        for p, rs in idx.paths.items():
+        for (v, p), rs in idx.paths.items():
+            if verb and v and v != verb:
+                continue
             if _paths_compatible(segs, p):
                 roles |= rs
         return roles
     if kind == "mq":
-        n = _norm_literal(key)
-        return set(idx.literals.get(n) or ()) if n else set()
+        k = _literal_key(key)
+        return set(idx.literals.get(k) or ()) if k else set()
     cls, _, meth = key.partition(".")
     rel = idx.classes.get(_norm_literal(cls))
     if not rel:
@@ -296,8 +384,8 @@ def _hit(kind: str, key: str, idx: _CodeIndex, root: Path) -> bool:
 
 
 def _scan(kind: str, key: str,
-          bindings: Optional[List[Dict[str, Any]]]
-          ) -> Tuple[List[Dict[str, Any]], List[str]]:
+          bindings: Optional[List[Dict[str, Any]]],
+          verb: str = "") -> Tuple[List[Dict[str, Any]], List[str]]:
     """逐绑定库扫一遍：`(已索引的库记录, 压根没法索引的库名)`。
 
     每条记录：`{name, id, path, idx, ready, roles}`。`ready` 表示「这个仓里有同类形态」
@@ -324,30 +412,65 @@ def _scan(kind: str, key: str,
         records.append({
             "name": name, "id": (b or {}).get("id") or "", "path": r, "idx": idx,
             "ready": _ready(kind, idx),
-            "roles": _hit_roles(kind, key, idx, r),
+            "roles": _hit_roles(kind, key, idx, r, verb),
         })
     return records, unindexed
+
+
+_LEVEL_LABEL = {"rest": "端点映射", "mq": "topic / 配置字面量", "rpc": "类型声明"}
+
+
+def _capability(recs: List[Dict[str, Any]], unindexed: List[str],
+                kind: str) -> List[Dict[str, Any]]:
+    """每个绑定库的**判定能力**，随结论一起下发（判否必须可审计）。
+
+    为什么必须逐库列出：同一个 `verdict=False`，可能是「三个库都查了确实没有」，
+    也可能是「只有一个纯调用方仓可判」——后者是误杀。只写「路径不存在」无法区分。
+    """
+    label = _LEVEL_LABEL.get(kind, "同类形态")
+    out = [{"name": r["name"], "id": r.get("id") or "",
+            "level": (label if r["ready"] else f"无{label}"),
+            "can_judge": bool(r["ready"])} for r in recs]
+    out += [{"name": n, "id": "", "level": "无本地目录 / 索引失败", "can_judge": False}
+            for n in unindexed]
+    return out
+
+
+def _capability_note(cap: List[Dict[str, Any]]) -> str:
+    """能力矩阵的一句话摘要（进 reason，界面与日志都读它）。"""
+    yes = [f"{c['name']}（{c['level']}）" for c in cap if c["can_judge"]]
+    no = [f"{c['name']}（{c['level']}）" for c in cap if not c["can_judge"]]
+    parts = []
+    if yes:
+        parts.append("可判：" + "、".join(yes))
+    if no:
+        parts.append("不可判：" + "、".join(no))
+    return "；".join(parts)
 
 
 def verify_iface(iface: str, bindings: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """契约声明的接口能否在绑定代码库里核到。
 
-    返回 `{checked, verdict, kind, key, found_in, reason, symbol, unreadable}`：
+    返回 `{checked, verdict, kind, key, verb, found_in, reason, symbol, unreadable, capability}`：
       - `checked=False`：识别不出接口形态 / 所有绑定库都不可查 → `verdict=None`，不参与门禁；
       - `verdict=True`：在某一个绑定库里核到（`found_in` 给出是哪个系统）；
       - `verdict=False`：**所有可查的绑定库都查不到**——「疑似杜撰」的硬证据，
-        `reason` 说明是路径/topic 不存在，还是括号注的 `类.方法` 不存在。
+        `reason` 说明是路径 / 动词 / topic 不存在，还是括号注的 `类.方法` 不存在；
+      - `capability`：逐库的判定能力（可判 / 不可判及原因），`reason` 带一句摘要。
     """
-    kind, key = iface_identity(iface)
+    kind, key, verb = iface_key(iface)
     symbol = _iface_symbol(iface)
     res: Dict[str, Any] = {"checked": False, "verdict": None, "kind": kind, "key": key,
-                           "found_in": "", "reason": "", "symbol": "", "unreadable": []}
+                           "verb": verb, "found_in": "", "reason": "", "symbol": "",
+                           "unreadable": [], "capability": []}
     if not kind or not key:
         return res
-    recs, unindexed = _scan(kind, key, bindings)
+    recs, unindexed = _scan(kind, key, bindings, verb)
     res["unreadable"] = unindexed
+    res["capability"] = _capability(recs, unindexed, kind)
     judgeable = [r for r in recs if r["ready"]]
     label = {"rest": "请求路径", "mq": "topic", "rpc": "接口方法"}.get(kind, "接口")
+    shown = f"{verb} {key}" if verb else key
     hits = [r for r in recs if r["roles"]]
     if not judgeable:
         return res
@@ -356,10 +479,12 @@ def verify_iface(iface: str, bindings: Optional[List[Dict[str, Any]]] = None) ->
         # 有库没 clone / 索引失败时不能判「不存在」——那个库里可能就有这个端点。
         # 这条纪律原先只对符号生效，路径判决却无条件 False，会把未 clone 的正常契约打成杜撰。
         if unindexed:
-            res["reason"] = (f"{label}「{key}」在可查的 {len(judgeable)} 个库中未命中，"
+            res["reason"] = (f"{label}「{shown}」在可查的 {len(judgeable)} 个库中未命中，"
                              f"但 {'、'.join(unindexed)} 不可查，放弃判定")
             return res
-        res.update({"verdict": False, "reason": f"{label}「{key}」在代码中不存在"})
+        res.update({"verdict": False,
+                    "reason": (f"{label}「{shown}」在代码中不存在"
+                               f"（{_capability_note(res['capability'])}）")})
         return res
     # 符号可能在**另一个**系统里（接口定义在支付、调用方 Client 在订单），所以在全部已索引库里找
     # （含没有映射的仓：Feign Client / 纯接口类往往就在那种仓里）。
@@ -389,21 +514,23 @@ def verify_bilateral(iface: str,
     为什么需要角色而不是简单「都命中」：Feign Client 与 Controller 都用 `@PostMapping`，
     DTO 也会被两侧同时引用；只数命中数会把「双方都引用了同一个类」当成契约成立。
     """
-    kind, key = iface_identity(iface)
+    kind, key, verb = iface_key(iface)
     symbol = _iface_symbol(iface)
     res: Dict[str, Any] = {
-        "checked": False, "verdict": "unknown", "kind": kind, "key": key,
+        "checked": False, "verdict": "unknown", "kind": kind, "key": key, "verb": verb,
         "sides": {}, "caller": None, "callee": None, "reason": "", "unreadable": [],
-        "symbol": "",
+        "symbol": "", "capability": [],
     }
     if not kind or not key:
         res["reason"] = "识别不出接口形态（无路径 / topic / 类.方法），无从双侧核验"
         return res
-    recs, unindexed = _scan(kind, key, bindings)
+    recs, unindexed = _scan(kind, key, bindings, verb)
     res["unreadable"] = unindexed
+    res["capability"] = _capability(recs, unindexed, kind)
     judgeable = [r for r in recs if r["ready"]]
     res["checked"] = bool(judgeable)
     label = {"rest": "请求路径", "mq": "topic", "rpc": "接口方法"}.get(kind, "接口")
+    shown = f"{verb} {key}" if verb else key
     hits = [r for r in recs if r["roles"]]
     for r in hits:
         res["sides"][r["id"] or r["name"]] = {"name": r["name"],
@@ -432,11 +559,13 @@ def verify_bilateral(iface: str,
     if unindexed:
         # 已命中的一侧不足以定论：另一侧可能就在那个没 clone 的库里。
         res.update({"verdict": "unreadable",
-                    "reason": (f"{label}「{key}」在 {'、'.join(r['name'] for r in hits)} 命中，"
+                    "reason": (f"{label}「{shown}」在 {'、'.join(r['name'] for r in hits)} 命中，"
                                f"但 {'、'.join(unindexed)} 不可查，无法确认另一侧")})
         return res
     if not hits:
-        res.update({"verdict": "absent", "reason": f"{label}「{key}」在所有可判库中都不存在"})
+        res.update({"verdict": "absent",
+                    "reason": (f"{label}「{shown}」在所有可判库中都不存在"
+                               f"（{_capability_note(res['capability'])}）")})
         return res
     res.update({"verdict": "single",
                 "reason": (f"只有 {'、'.join(r['name'] for r in hits)} 命中（或两侧同为一种角色），"

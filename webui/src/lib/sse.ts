@@ -46,6 +46,8 @@ export interface RunHandlers {
   onReviewCollectFailed?: (msg: string) => void;
   // review 阶段：评审范围（4 要素）尚未确认 → 提示用户先确认范围
   onReviewScopeUnconfirmed?: (msg: string) => void;
+  // 执行器本机未登录（codebuddy 依赖终端 /login）→ 展示登录步骤，不是普通失败
+  onExecutorLoginRequired?: (msg: string, detail?: { command?: string; steps?: string[] }) => void;
   // 代码可信门禁：绑定分支与本地检出不一致 / 分支不存在 / HEAD 游离 → 未执行即拦截
   onBindingUntrusted?: (msg: string, bindings: any[]) => void;
   /** 需求被**别的执行**占着（跨节点 / 跨用户互斥）：本机没有可订阅的会话，
@@ -139,6 +141,13 @@ function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
     handlers.onReviewScopeUnconfirmed?.(String(ev.message || "评审范围待确认"));
     return true;
   }
+  if (ev.type === "executor_login_required") {
+    handlers.onExecutorLoginRequired?.(
+      String(ev.message || "执行器尚未登录，请先在本机终端完成登录"),
+      { command: String(ev.command || ""), steps: Array.isArray(ev.steps) ? ev.steps : [] },
+    );
+    return true;
+  }
   if (ev.type === "binding_untrusted") {
     handlers.onBindingUntrusted?.(String(ev.message || "代码分支与绑定不一致"), ev.bindings || []);
     return true;
@@ -149,6 +158,18 @@ function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
   }
   if (ev.type === "thought") {
     handlers.onThought?.(String(ev.text || ""), seq);
+    return false;
+  }
+  // 落库前正文改写链报告：把「流式所见 vs 最终落库」的差异显式告知（清单第 6 条）。
+  // 复用 banner 通道，不改接口；raw_text 原文快照随事件下发，供需要时对比。
+  if (ev.type === "draft_transforms" && Number(ev.changed_count) > 0) {
+    const names = (Array.isArray(ev.steps) ? ev.steps : [])
+      .filter((s: any) => s?.changed)
+      .map((s: any) => String(s.name || ""));
+    handlers.onBanner?.(
+      `ℹ️ 落库前已自动处理 ${Number(ev.changed_count)} 处：${names.join("、")}`
+      + `（原文 ${Number(ev.original_length) || 0} 字 → 落库 ${Number(ev.final_length) || 0} 字）`
+    );
     return false;
   }
   // banner / notice 均为「状态播报」：只进状态条，不进实时产出（避免阶段刚启动就
@@ -330,7 +351,7 @@ async function readErrorDetail(res: Response): Promise<RequirementLockDetail | n
 }
 
 /** 连续「断开且无新事件」达此上限即停止续订，避免空转高频轮询；有进展会清零。 */
-export const MAX_STALE_RECONNECTS = 30;
+const MAX_STALE_RECONNECTS = 30;
 
 /** 统一的阶段运行连接入口：启动运行（POST）或订阅续看（GET），并自动、有界地重连。 */
 export async function connectStageRun(opts: ConnectStageRunOptions): Promise<void> {

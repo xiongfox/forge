@@ -8,7 +8,7 @@ scope / format）。本文件仅做再导出，保证所有既有调用方
 """
 
 from .review import *  # noqa: F401,F403  （__all__ 已声明全部公开 + 内部符号）
-from .review import (  # 显式再导出，便于静态分析 / 编辑器跳转
+from .review import (  # noqa: F401  显式再导出，便于静态分析 / 编辑器跳转；勿删
     MAX_TOTAL_DIFF_CHARS,
     MAX_PER_COMMIT_CHARS,
     MAX_COMMITS,

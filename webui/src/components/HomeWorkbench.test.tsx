@@ -82,7 +82,7 @@ describe("HomeWorkbench · 首页工作台", () => {
     expect(screen.getByText("正常需求")).toBeInTheDocument();
 
     fireEvent.click(screen.getByText("卡点需求"));
-    expect(onSelect).toHaveBeenCalledWith("r1");
+    expect(onSelect).toHaveBeenCalledWith("r1", undefined);
   });
 
   it("默认管道区块给管理员一个「管理默认模板」一级入口", () => {

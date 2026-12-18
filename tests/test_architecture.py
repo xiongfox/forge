@@ -76,6 +76,10 @@ EXPECTED_MRO = [
     "RunnersVerifyMixin",
     "RunnersShellMixin",
     "StageReflectionMixin",
+    # 2026-12-05 stage_reflection.py 三段拆分：子 Mixin 紧随其后，方法名互不重叠，不改变任何方法解析结果。
+    "ReflectionRunMixin",
+    "ReflectionVerdictMixin",
+    "ReflectionPromptsMixin",
     "StageLedgerMixin",
     "LedgerStateMixin",
     # 代码事实清单：紧贴台账之后（它复用台账的绑定与条目，但有自己的 `self.ctx` 锁槽）。
@@ -290,6 +294,7 @@ THIN_FORWARDERS = {
             "facts_policy_value",
             "facts_mode",
             "facts_granularity",
+            "code_cite_mode",
             "reflection_policy",
         },
     ),
@@ -392,6 +397,7 @@ THIN_FORWARDERS = {
             "_codebase_str",
             "_multi_codebase_guidance",
             "_confirmed_inputs",
+            "_research_views",
             "_requirement_references_block",
             "_doc_references_block",
             "_append_references",
@@ -469,3 +475,44 @@ def test_thin_forwarders_do_not_keep_their_own_business_state():
             f"{mixin_name} 仍在写实例属性 {offenders}。转发层应无状态——"
             "运行态放 `stage_context`，缓存放服务内部，别再挂回编排器单例。"
         )
+
+
+def test_gate_service_callback_manifest_is_complete_and_wired():
+    """门禁装配对账（fail-loud）：清单必须 ①覆盖 GateService 全部可选回调
+    ②每一项都真实挂 StageOrchestrator 上。
+
+    背景：_gate_service() 曾用 getattr(..., None) 静默装配——任何一处方法改名，
+    对应门禁就无声消失（fail-open）。现在缺一项会 error 告警；而本测试保证
+    「告警清单」与「真实存在的方法」永远对得上：
+
+    - 给 GateService.__init__ 新增可选回调参数却忘了登记清单 → 红（门禁没申报）；
+    - 清单登记了编排器上不存在 / 改了名的属性 → 红（装配点已断）。
+    """
+    import inspect
+    import importlib
+
+    from forge.stage_gate import GATE_SERVICE_CALLBACK_MANIFEST
+
+    gate_service_cls = importlib.import_module("forge.gate_service").GateService
+    orchestrator = importlib.import_module("forge.stage_orchestrator").StageOrchestrator
+
+    # ① 清单覆盖度：__init__ 里除三个核心依赖（state/pipeline/config）外的
+    #    全部参数都必须在清单里，防止新回调漏申报。
+    core = {"self", "state", "pipeline", "config"}
+    params = {p for p in inspect.signature(gate_service_cls.__init__).parameters
+              if p not in core}
+    manifest_params = {param for param, _attr in GATE_SERVICE_CALLBACK_MANIFEST}
+    assert params == manifest_params, (
+        f"GateService 回调清单与构造参数不一致："
+        f"构造有而清单缺 {sorted(params - manifest_params)}，"
+        f"清单有而构造没有 {sorted(manifest_params - params)}。\n"
+        "新门禁回调请同步登记 stage_gate.GATE_SERVICE_CALLBACK_MANIFEST。"
+    )
+
+    # ② 接线真实性：清单里的属性名必须能在 StageOrchestrator 上找到且可调用。
+    missing = [attr for _param, attr in GATE_SERVICE_CALLBACK_MANIFEST
+               if not callable(getattr(orchestrator, attr, None))]
+    assert not missing, (
+        f"门禁清单登记的属性 {missing} 在 StageOrchestrator 上不存在或不可调用——"
+        "getattr 装配会拿到 None，对应门禁静默失效。请改回原名或补齐方法。"
+    )

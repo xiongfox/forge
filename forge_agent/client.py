@@ -79,6 +79,10 @@ class AgentClient:
                                json={"capabilities": capabilities})
         return out or {"ok": True}
 
+    async def cancel_ack(self, task_id: str) -> None:
+        """回执「本地执行已终止」：服务端心跳不再下发该任务的取消信号。"""
+        await self._json("POST", f"/api/agent/node/tasks/{task_id}/cancel-ack")
+
     async def claim(self, wait: int = 0) -> Optional[Dict[str, Any]]:
         """认领任务；没有就返回 None（服务端 204）。
 

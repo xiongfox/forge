@@ -37,7 +37,7 @@ Mixin 拆分之后，运行态一度散落在各 Mixin 里，靠 `getattr(self, 
 import asyncio
 import contextvars
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 @dataclass
@@ -64,12 +64,6 @@ class RunState:
     # shell 运行器最近一次产出的正文（测试据其断言「正文提取」正确；
     # 注意它**不是**构建变更检测的输入——变更检测读的是 git 状态）
     last_build_result: Optional[str] = None
-
-    def clear_slot(self, codebase_id: Optional[str] = None) -> None:
-        """清掉某个 codebase 槽位（同一 run 内重跑同一系统时用）。"""
-        key = codebase_id or ""
-        for d in (self.build_changes, self.build_check, self.test_check, self.facts_stamp):
-            d.pop(key, None)
 
 
 @dataclass

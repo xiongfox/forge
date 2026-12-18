@@ -23,6 +23,29 @@ const CHECKBOX_RE = /^(\s*)-\s\[([ xX])\]\s*(.*)$/;
 const PENDING_HEADING_RE = /待确认事项|待确认清单|待确认项|待确认/;
 const CONFIRMED_HEADING_RE = /已确认事项|确认结论|已确认清单|已确认项|已确认/;
 
+// 与后端 stage_constants.is_placeholder_pending_item 同一口径：`- [ ] 无` / `暂无待确认事项`
+// / `N/A` 这类否定式占位不是决策点。后端权威列表非空时以前端不解析；后端列表为空（阶段
+// 内容未就绪 / 解析遗漏）时本节回落解析必须与后端同口径，否则截图里那种「仍待确认（1 项）
+// — 无」会重新出现。
+const NEGATION_WORDS = new Set([
+  "无", "没有", "暂无", "空", "无内容", "无特殊要求", "无特殊", "不涉及", "不适用",
+  "none", "n/a", "na", "nothing", "-", "—",
+]);
+const NEGATION_PREFIXES = ["无需", "无须", "不需", "不用", "不必"];
+const PLACEHOLDER_RE = /^(?:本次|本轮|此次|目前|当前)?\s*(?:无任何|无|没有|暂无|无需|无须|不需|不用|不必)\s*(?:其他|其它|新增|任何|额外)?\s*(?:(?:待|需|需要)\s*(?:用户\s*)?(?:确认|补充|拍板|决策|提供|提供资料|输入)(?:的)?(?:事项|项|问题|内容|点)?|(?:确认|补充|拍板|决策)(?:事项|项|问题|内容|点)?|资料|输入|提供资料)\s*$/;
+
+function isPlaceholderPendingText(text: string): boolean {
+  let s = (text || "").normalize("NFKC").trim();
+  if (!s) return true;
+  s = s.replace(/[(（\[【][^)）\]】]*[)）\]】]/g, "").trim();
+  const whole = s.toLowerCase();
+  if (NEGATION_WORDS.has(whole) || NEGATION_PREFIXES.some((p) => whole.startsWith(p))) return true;
+  s = s.split(/[，,。；;、/|]+/)[0].trim().replace(/^[ .,:;!?。！？；：、"'`“”‘’]+|[ .,:;!?。！？；：、"'`“”‘’]+$/g, "");
+  if (!s) return true;
+  const head = s.toLowerCase();
+  return NEGATION_WORDS.has(head) || NEGATION_PREFIXES.some((p) => head.startsWith(p)) || PLACEHOLDER_RE.test(s);
+}
+
 /** 标题行是否为「待确认事项」章节（含"待确认"等变体）。"已确认事项"等不含"待确认"序列，天然不误命中。 */
 function pendingHeading(line: string): RegExpMatchArray | null {
   const m = HEADING_RE.exec(line);
@@ -55,6 +78,9 @@ export interface PendingGroup {
 export interface PendingSectionData {
   preamble: string[];
   groups: PendingGroup[];
+  // 被过滤掉的否定式占位项原始行：segmentPending 需用它在「空章节」分支里一并剔除，
+  // 否则 `- [ ] 无` 会从卡片列表消失后又被当作普通 markdown 渲染回页面。
+  droppedLines?: string[];
 }
 
 /** 把待确认章节体内的 checkbox 条目解析为结构化数据（按勾选状态分组）。无 checkbox 则原样返回。 */
@@ -104,7 +130,15 @@ function regroupPending(body: string[]): PendingSectionData {
   }
   flush();
 
-  const parsed: PendingEntry[] = raws.map((e) => {
+  const droppedLines: string[] = [];
+  const parsed: PendingEntry[] = raws.filter((e) => {
+    const title = e.lines.find((l) => CHECKBOX_RE.test(l)) || "";
+    if (isPlaceholderPendingText((CHECKBOX_RE.exec(title)?.[3] || "").trim())) {
+      droppedLines.push(...e.lines);
+      return false;
+    }
+    return true;
+  }).map((e) => {
     const titleLine = e.lines.find((l) => CHECKBOX_RE.test(l))!;
     const text = (CHECKBOX_RE.exec(titleLine)?.[3] || "").trim();
     let suggestion: string | undefined;
@@ -129,7 +163,7 @@ function regroupPending(body: string[]): PendingSectionData {
   const groups: PendingGroup[] = [];
   if (pending.length) groups.push({ label: `仍待确认（${pending.length} 项）`, entries: pending });
   if (confirmed.length) groups.push({ label: `已确认（${confirmed.length} 项）`, entries: confirmed });
-  return { preamble, groups };
+  return { preamble, groups, droppedLines };
 }
 
 /**
@@ -224,15 +258,16 @@ export function segmentPending(content: string): ContentSegment[] {
       }
       const data = regroupPending(body);
       if (data.groups.length === 0) {
-        // 无 checkbox（如表格清单 / 纯说明）：保持原样，作为普通 markdown 渲染，不抽成交互区。
-        // 但**彻底空白的章节**（只剩标题 + 空行 / 分隔线）直接丢弃：历史产出里「待确认事项」
-        // 的条目已被确认迁走（或后端 separate_confirmed 清理过），残留的空标题没有任何信息量，
-        // 渲染出来只会让用户以为「还有一章待确认却什么都没有」。
-        // 分隔线（--- / *** / ___）也算填充物——模型常把章节用横线隔开，它不是内容。
+        // 无真实 checkbox 项（表格清单 / 纯说明 / 只有否定式占位项）：不抽成交互区。
+        // 彻底空白的章节直接丢弃；占位项原始行也要一并剔除——否则 `- [ ] 无` 从卡片列表
+        // 消失后又被当普通 markdown 渲染回来（2026-12-12 截图回归）。
+        // 分隔线（--- / *** / ___）算填充物——模型常把章节用横线隔开，它不是内容。
+        const dropped = new Set(data.droppedLines || []);
+        const kept = body.filter((l) => !dropped.has(l));
         const isFiller = (l: string) => !l.trim() || /^\s*(?:[-*_]\s*){3,}$/.test(l);
-        if (!body.every(isFiller)) {
+        if (!kept.every(isFiller)) {
           buf.push(lines[i]);
-          buf.push(...body);
+          buf.push(...kept);
         }
       } else {
         segs.push({ kind: "pending-section", mode, heading: lines[i], preamble: data.preamble, groups: data.groups });

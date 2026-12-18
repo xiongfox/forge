@@ -20,11 +20,12 @@ from typing import (
     AsyncIterator,
 )
 from ..stage_constants import SHELL_CLIS
+from ..stage_purpose import stage_writes_code
 from ..stage_context import StageContextMixin
 from ..facts.common import stamp_facts_injection
 from ..executor_guard import build_guard_kwargs
+from ..executor_login import login_guidance, looks_like_login_error
 from ..cli_executors import (
-    DEFAULT_SHELL_CLI,
     build_dsh_gateway_patch,
     get_executor,
     is_known_cli,
@@ -40,7 +41,6 @@ from .cli_parsers import (
 from . import common
 from .watchdog import ExecWatchdog
 from .common import (
-    CLI_FIXED_OVERHEAD_TOKENS,
     DEFAULT_CLI_MAX_OUTPUT_TOKENS,
     ExecutorCancelled,
     _EXEC_CANCEL,
@@ -92,11 +92,17 @@ class RunnersShellMixin(StageContextMixin):
 
         不写死 "design"：design 被停用 / 改序 / 换成自定义阶段时，依然取到
         正确的上游依据，而不是绕开编排硬取某个内置阶段 id。
+
+        **必须剥待确认章节**：这份正文会原样写进工作区的 `CLAUDE.md`「开发任务」段，
+        而 build 提示词明写「上游待确认事项已闭环、不再出现在本阶段输入」。不剥的话
+        `- [x]` 已闭环项会跟着进去，模型据提示词与正文的冲突重列一遍待确认——
+        这正是「确认过了还再问」的直接成因。口径与注入下游的上下文保持一致
+        （`confirmed_inputs` 同样走 `_strip_pending`）。
         """
         for up in reversed(list(stage.get("input_doc_types") or [])):
             text = await self.state.get_confirmed_input(requirement_id, up, codebase_id)
             if text:
-                return text
+                return self.strip_pending_section(text)
         return ""
 
     async def _run_shell_stage(self, stage: dict, requirement_id: str,
@@ -113,7 +119,9 @@ class RunnersShellMixin(StageContextMixin):
           {phase.<role>} 引用前置子阶段产出——与自研 _run_multi_doc 同构；
         - 其余 kind（research/plan 等 doc 阶段）：顶层 prompt 单次执行（edit_files=False）。
         LLM 出口按执行器类型分派：claude 经 LiteLLM 代理（ANTHROPIC_BASE_URL）统一路由；
-        codebuddy / trae / dsh 自带账号与模型配置，forge 不注入、不覆盖。
+        native 执行器（codebuddy / trae / dsh）按 uses_gateway 决定：走网关时经各自通道
+        注入端点/模型，不走网关时完全交给 CLI 自身账号与模型配置（codebuddy 默认 native
+        + 免费模型 hy4flash-free）。
 
         code_changes: 评审（review）阶段采集的 git 变更，透传给各子阶段提示词的
             {code_changes} 占位符（与自研 _run_multi_doc 一致）。
@@ -121,7 +129,9 @@ class RunnersShellMixin(StageContextMixin):
         # 执行器归一化：未知 id 回落默认（claude），其余一律以描述符为准
         ex = get_executor(shell_cli)
         shell_cli = ex.id
-        is_build = stage.get("kind") == "claude_code"
+        # 构建/写码判定走用途判据（writes_code 优先，kind 兜底），与零产出豁免、
+        # 契约回归门禁同口径；不再把「执行器类型」当「是不是构建阶段」。
+        is_build = stage_writes_code(stage)
 
         # 解析执行器后端（provider 须为 claude_cli 类型，经 LiteLLM 代理）
         cli_provider_name, cli_model = await self._effective_llm(
@@ -212,6 +222,14 @@ class RunnersShellMixin(StageContextMixin):
             filter_ids=[codebase_id] if codebase_id else None,
             repo_budget_chars=repo_budget, line_index=not code_facts)
         inputs = await self._confirmed_inputs(requirement_id, stage, codebase_id)
+        # 需求级事实投影（RQ 校验视图 / 调研测试视图 / 构建变更）：与台账同口径，按需求
+        # 直接取定稿产出，不看 input_doc_types——否则依赖没连的需求永远拿不到，模板里的
+        # 占位符会原样漏进提示词。取不到时返回写明原因的提示串（不是空串）。
+        research_views = await self._research_views(
+            requirement_id, codebase_id=codebase_id)
+        rq_view = research_views.get("rq_view", "")
+        research_test_view = research_views.get("research_test_view", "")
+        build_change = research_views.get("build_change", "")
 
         if is_build:
             # ---- 构建：需要已确认 Design + 可用本地代码库，CLI 直接改码 ----
@@ -224,9 +242,12 @@ class RunnersShellMixin(StageContextMixin):
                    f"\n📝 提示词生效来源：{self._prompt_source_label(prompt_src)}"
                    "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
                    + self._prompt_health_notice(stage, "main")}
-            # ---- 构建依据按有效管道的 input_doc_types（由编排顺序推导）取最近一份
-            # 已确认上游产出，不写死内置阶段 id。取在它前面是因为：下面的上下文清单核对
-            # 要以它为输入，而「没有已确认设计」这种硬失败没必要先把提示词渲染一遍。
+            # ---- 构建依据按有效管道的 input_doc_types 取最近一份已确认上游产出 ----
+            # 注意口径：需求级 input_doc_types = **显式 needs**（未声明即无上游），不是
+            # catalog 的顺序切片——所以在编排面板里没连 design 的需求，这里会取不到并
+            # 直接报错，不会悄悄退化成「拿不到也照跑」。
+            # 取在渲染之前是因为：下面的上下文清单核对要以它为输入，而「没有已确认设计」
+            # 这种硬失败没必要先把提示词渲染一遍。
             design = await self._build_upstream_design(requirement_id, stage, codebase_id)
             if not design:
                 raise RuntimeError(
@@ -258,6 +279,12 @@ class RunnersShellMixin(StageContextMixin):
                 code_facts=code_facts,
                 # 设计上下文清单的失效核对（无话可说时整段为空，不占提示词预算）
                 context_file_check=(ctx_check or {}).get("text") or "",
+                # 需求条目校验视图：仅用于自检「改动覆盖了哪些需求点」，模板已写明
+                # 「不是实现依据、禁止据此扩展」——注入的是视图而非调研原文，口径见 §1.1
+                rq_view=rq_view,
+                # 另外两个视图主要给 test 用；这里一并传入，避免自定义提示词引用时漏出字面量
+                research_test_view=research_test_view,
+                build_change=build_change,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
@@ -331,7 +358,7 @@ class RunnersShellMixin(StageContextMixin):
                 async for chunk in self._run_shell_stream(shell_cli, workspace_path, short_prompt,
                                                           allowed_tools, cli_provider, cli_model, edit_files=True,
                                                           requirement_id=requirement_id, stage=stage.get("id"),
-                                                          codebase_id=codebase_id):
+                                                          codebase_id=codebase_id, stage_def=stage):
                     yield chunk
             finally:
                 self._cleanup_workspace(workspace_path)
@@ -365,7 +392,10 @@ class RunnersShellMixin(StageContextMixin):
                         yield {"type": "notice",
                                "text": f"  · {r['repo']}: 跳过构建验证（{r['skipped']}）\n"}
                     else:
-                        status = "✅ 通过" if r.get("passed") else "❌ 未通过"
+                        if r.get("inconclusive"):
+                            status = "⚠️ 验不了（副本缺依赖）"
+                        else:
+                            status = "✅ 通过" if r.get("passed") else "❌ 未通过"
                         yield {"type": "notice", "text": f"  · {r['repo']}: {status}（命令：{r.get('command')}）\n"}
             except Exception as e:
                 logger.warning(f"构建验证执行失败（非致命）: {e}")
@@ -436,6 +466,11 @@ class RunnersShellMixin(StageContextMixin):
                         requirement_id, filter_ids=[codebase_id] if codebase_id else None),
                     # 执行器 multi_doc（design/review/test）同样只给已核验的可引用清单
                     code_facts=code_facts,
+                    # 需求级投影：test 子阶段要的是「需求锚点 + 实际变更 + 调研缺口」，
+                    # 与 build 共用同一份渲染值（改一次服务、两条执行路径同步生效）
+                    rq_view=rq_view,
+                    research_test_view=research_test_view,
+                    build_change=build_change,
                     pending_format_guide=_PENDING_FORMAT_GUIDE,
                 )
                 # 注入本阶段引用的技能方法论（SKILL.md 正文），与自研 _run_multi_doc 一致。
@@ -471,7 +506,7 @@ class RunnersShellMixin(StageContextMixin):
                             shell_cli, scratch, prompt, [], cli_provider, cli_model,
                             edit_files=False,
                             requirement_id=requirement_id, stage=stage.get("id"),
-                            codebase_id=codebase_id):
+                            codebase_id=codebase_id, stage_def=stage):
                         if isinstance(chunk, dict):
                             # thought/notice 等事件：仅前端展示，不计入本子阶段正文
                             emit(chunk)
@@ -523,6 +558,10 @@ class RunnersShellMixin(StageContextMixin):
                 realized=realized_text,
                 multi_codebase_guidance=guidance_text,
                 code_facts=code_facts,
+                # 需求级投影（同 build / multi_doc）：自定义阶段提示词引用时也能拿到
+                rq_view=rq_view,
+                research_test_view=research_test_view,
+                build_change=build_change,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # 执行器 doc 阶段同样注入关联技能方法论与可用技能清单（与 build / multi_doc 路径一致：
@@ -590,7 +629,7 @@ class RunnersShellMixin(StageContextMixin):
                 stage_prompt += "\n\n" + fix_feedback
             # 可观测性：提示词体量分段。超窗预检只报总数，看不出是哪一块撑爆的，
             # 故把模板 / 需求 / 多库指引 / 台账 / 已实现 / 技能逐项记进日志，便于定位压缩点。
-            logger.info(
+            logger.debug(
                 "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
                 "多库指引 %d / 台账 %d / 已实现 %d / 技能 %d / 输出规范 %d ｜ 只读探索=%s",
                 stage["id"], len(stage_prompt), estimate_tokens(stage_prompt),
@@ -619,7 +658,7 @@ class RunnersShellMixin(StageContextMixin):
                 async for chunk in self._run_shell_stream(shell_cli, work_dir, stage_prompt,
                                                           allowed_tools, cli_provider, cli_model, edit_files=False,
                                                           requirement_id=requirement_id, stage=stage.get("id"),
-                                                          codebase_id=codebase_id):
+                                                          codebase_id=codebase_id, stage_def=stage):
                     if isinstance(chunk, str):
                         buf.append(chunk)
                     yield chunk
@@ -713,15 +752,18 @@ class RunnersShellMixin(StageContextMixin):
     async def _run_shell_stream(self, cli: str, cwd, dev_doc, allowed_tools, cli_provider,
                                 override_model=None, edit_files: bool = False,
                                 requirement_id: str = None, stage: str = None,
-                                codebase_id: str = None):
+                                codebase_id: str = None, stage_def: dict = None):
+        # stage_def：完整阶段定义 dict（`stage` 参数只传 id 字符串，两者并存）。
+        # 阶段级超时覆盖（exec_timeout / idle_timeout）从它读取；缺省 {} 回落 env/默认。
         """启动外部 CLI 执行器执行本阶段。
 
         按执行器描述符决定「怎么起、怎么注环境、怎么取正文」：
 
         - `env_kind=anthropic`（claude）：把 claude_cli 供应商的 base_url / api_key / model
           注入为 ANTHROPIC_*，请求发到 LiteLLM 代理，模型名映射与协议翻译由代理完成；
-        - `env_kind=native`（codebuddy / trae / dsh）：默认走网关（见 uses_gateway），
-          端点/模型经各自通道注入；仅显式 use_gateway:false 才完全交给 CLI 自身配置；
+        - `env_kind=native`（codebuddy / trae / dsh）：按 uses_gateway 决定——trae / dsh
+          默认走网关（端点/模型经各自通道注入）；codebuddy 默认 native（免费模型
+          hy4flash-free，完全交给 CLI 自身配置），仅显式 use_gateway: true 才走网关；
         - `output_mode`：`stream-json` 逐行解析事件（含思考 thought）/ `text` 逐行累积
           stdout / `last-message-file` 结束后从落盘文件取最终正文（stdout 仅作过程展示）。
         """
@@ -917,8 +959,24 @@ class RunnersShellMixin(StageContextMixin):
             # 两种终止都只做「SIGTERM → 宽限 → SIGKILL」，并把原因留在看门狗实例上，由收尾段
             # 转成 fatal 事件（reason=timeout，reason_detail 说明是静默还是总时长）——
             # 否则正文非空时会被上层当成功保存，重演「假成功」。
-            _exec_timeout = float(os.environ.get("FORGE_EXECUTOR_TIMEOUT") or 1800)
-            _idle_timeout = float(os.environ.get("FORGE_EXECUTOR_IDLE_TIMEOUT") or 600)
+            # 超时三层覆盖（与 pending_scope 等声明式开关同构）：阶段定义 exec_timeout /
+            # idle_timeout > 环境变量 > 默认。build 挂 5 个技能、要装依赖 + 编译，是最长
+            # 的阶段，全局 1800s 对它偏紧；而把全局值调大又会让失控的轻量阶段空等。
+            def _stage_or_env_timeout(stage_def: dict, key: str, env_key: str, default: float) -> float:
+                raw = stage_def.get(key)
+                try:
+                    v = float(raw) if raw is not None and str(raw).strip() != "" else None
+                except (TypeError, ValueError):
+                    v = None
+                if v is None:
+                    try:
+                        v = float(os.environ.get(env_key) or default)
+                    except (TypeError, ValueError):
+                        v = default
+                return max(0.001, v)
+
+            _exec_timeout = _stage_or_env_timeout(stage_def or {}, "exec_timeout", "FORGE_EXECUTOR_TIMEOUT", 1800)
+            _idle_timeout = _stage_or_env_timeout(stage_def or {}, "idle_timeout", "FORGE_EXECUTOR_IDLE_TIMEOUT", 600)
 
             async def _on_watchdog_stop(why: str):
                 logger.warning(
@@ -1061,6 +1119,9 @@ class RunnersShellMixin(StageContextMixin):
                 final_result = ""
                 streamed_text = ""
                 buf = b""
+                # 本机未登录（CLI 的 `-p` 退出码仍为 0，报错只出现在事件/文本里）——
+                # 必须显式识别：否则报错文本会被当草稿正文或判成 parse_miss。
+                login_required = False
                 while True:
                     try:
                         chunk = await proc.stdout.read(65536)
@@ -1078,12 +1139,24 @@ class RunnersShellMixin(StageContextMixin):
                             continue
                         if clean_text_mode:
                             # 纯文本执行器（dsh headless）：stdout 即最终响应，逐行进正文
+                            if looks_like_login_error(line):
+                                login_required = True
+                                continue
                             full += line + "\n"
                             yield line + "\n"
                             continue
                         if ex.output_mode == "last-message-file":
                             # 最终正文从落盘文件取；stdout 只是过程日志 → 仅前端可见
                             yield {"type": "thought", "text": line, "src": "cli_stdout"}
+                            continue
+                        if login_required:
+                            # 已判定未登录：后续事件（含报错文本 / result）不再透传，
+                            # 既不进正文也不当思考过程——统一由收尾处的引导事件说明。
+                            continue
+                        if looks_like_login_error(line):
+                            login_required = True
+                            logger.error(
+                                f"[{cli}] 执行器未登录（输出命中登录提示）：{line[:300]}")
                             continue
                         p_ev = try_parse_json_line(line)
                         if p_ev is None:
@@ -1103,6 +1176,9 @@ class RunnersShellMixin(StageContextMixin):
                                 yield ev
                 # 行缓冲区残留（最后一行没有换行符）
                 tail = buf.decode("utf-8", errors="replace").strip()
+                if tail and looks_like_login_error(tail):
+                    login_required = True
+                    tail = ""
                 if tail:
                     if clean_text_mode:
                         full += tail
@@ -1123,7 +1199,24 @@ class RunnersShellMixin(StageContextMixin):
                                         streamed_text += ev["text"]
                                     yield ev
                 await proc.wait()
-                if ex.output_mode == "last-message-file":
+                # stderr 兜底：部分版本只在 stderr 打登录提示（事件流里没有）。
+                err = ((await proc.stderr.read()).decode("utf-8", errors="replace")
+                       if proc.stderr else "")
+                if not login_required and err and looks_like_login_error(err):
+                    login_required = True
+                if login_required:
+                    # 未登录：报错文本不是模型产出，绝不能落成草稿；直接判致命失败并给出
+                    # 可照做的登录步骤（与 API / 门禁同一份文案：executor_login）。
+                    g = login_guidance(
+                        ex.id, ex.label, command=(ex.bins[0] if ex.bins else ex.id))
+                    full = ""
+                    logger.error(
+                        f"[{cli}] 检测到本机未登录（退出码={proc.returncode}），"
+                        f"已拦截并给出登录引导；stderr:\n{err[:500]}")
+                    yield {"type": "error", "fatal": True, "reason": "upstream_error",
+                           "login_required": True,
+                           "text": "\n" + str(g["text"]) + "\n"}
+                elif ex.output_mode == "last-message-file":
                     file_text = extract_final_text(final_file or "")
                     if file_text:
                         # CLI 未落文件时退回 stdout 兜底拼接（部分版本参数可能不生效）
@@ -1147,18 +1240,12 @@ class RunnersShellMixin(StageContextMixin):
                         yield {"type": "error", "fatal": True, "reason": "parse_miss",
                                "text": f"\n❌ {ex.label} 输出无法解析出正文，判为失败。"
                                        "请核对该执行器的输出格式与 stream-json 兼容性。\n"}
-                if proc.returncode != 0:
-                    err = (await proc.stderr.read()).decode("utf-8", errors="replace")
+                if proc.returncode != 0 and not login_required:
                     if err.strip():
                         logger.warning(f"[{cli}] 子进程退出码={proc.returncode}，stderr:\n{err[:800]}")
                         yield f"\n⚠️ {ex.label} 警告:\n```\n{err[:500]}\n```\n"
-                        # 典型故障：CLI 装好了但没登录 / token 过期。headless 模式无法交互，
-                        # 必须显式提示，否则用户只会看到「跑完但没产出」。
-                        if any(k in err.lower() for k in ("login", "sign in", "auth", "token", "unauthorized", "401")):
-                            yield (f"\n> 💡 {ex.label} 疑似未登录或凭证过期：请先在终端执行 "
-                                   f"`{ex.bins[0]}` 完成登录（headless 模式无法弹出登录界面）。\n")
             # F7 取消钩子收尾：若子进程是用户「停止」终止的，抛 ExecutorCancelled，
-            # 由 stage_run_manager._run 捕获并标记阶段为 error（提示已取消，可重跑）。
+            # 由上层（forge_agent.run_stage_task / 执行节点）捕获并标记阶段为 error（提示已取消，可重跑）。
             # `not _wd_state.reason`：看门狗主动终止的进程不能记成「用户取消」——那是两种归因，
             # 混在一起会让「卡死 10 分钟」在统计里显示为用户主动放弃。
             if _exec_key and _EXEC_CANCEL.get(_exec_key) and not (_wd_state and _wd_state.reason):

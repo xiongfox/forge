@@ -26,6 +26,7 @@ from .deps import _require_admin, _require_requirement_access
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from .state import db, orchestrator, state
 from ..agent_event_view import to_browser_event
+from ..gate_events import GATE_BLOCK_EVENT_TYPES
 from ..agent_result import (_TERMINAL_TASK_STATUS, ResultConflict, ResultScopeError,
                             apply_result)
 from ..agent_snapshot import (build_snapshot, config_snapshot_record,
@@ -33,7 +34,7 @@ from ..agent_snapshot import (build_snapshot, config_snapshot_record,
 from ..doc_meta import doc_meta_from_revision, render_export
 from ..gate_service import gate_result_fresh
 from ..media_service import harvest_assets_for_stage
-from ..stage_run_manager import lock_message
+from ..requirement_lock import lock_message
 from ..sse import PING_FRAME, frame, should_ping, sse_headers
 from ..store.common import norm_mid
 from ..store.db_agent import TASK_TYPES
@@ -49,6 +50,34 @@ LEASE_SECONDS = 1800
 # 租约扫描节流：认领循环每 1.5s 一轮，若每轮都全表扫 agent_tasks 会白烧 CPU
 _SWEEP_INTERVAL = 15.0
 _last_sweep = 0.0
+# 服务端自主租约扫描周期。租约扫描此前寄生在「节点认领循环」（api_node_claim 的
+# 15s 节流）：所有节点同时失联时没人认领，expire_agent_tasks / expire_requirement_locks
+# 无人触发——锁与任务全部冻结到管理员强释。这条后台循环保证扫描与服务是否有人
+# 在用无关（也顺带跑指针对账，见 db_revisions.reconcile_pointer_lag）。
+_SERVER_SWEEP_INTERVAL = 60.0
+
+
+async def _lease_sweep_loop():
+    """服务端自主租约扫描（lifespan 启动，随进程退出取消）。"""
+    while True:
+        await asyncio.sleep(_SERVER_SWEEP_INTERVAL)
+        try:
+            await db.expire_agent_tasks()
+            await db.expire_requirement_locks()
+        except Exception as e:  # noqa: BLE001 - 扫描失败下轮重试
+            logger.warning("服务端租约扫描失败（下轮重试）: %s", e)
+        try:
+            from ..store.db_revisions import reconcile_pointer_lag
+            fixed = await reconcile_pointer_lag(db)
+            if fixed:
+                logger.warning("指针对账：补齐 %d 条「有版本、没状态」的阶段指针", fixed)
+        except Exception as e:  # noqa: BLE001 - 对账失败不影响租约扫描
+            logger.warning("阶段指针对账失败（下轮重试）: %s", e)
+
+
+def start_lease_sweeper() -> "asyncio.Task":
+    """供 server lifespan 启动服务端租约扫描（返回任务句柄，关闭时取消）。"""
+    return asyncio.ensure_future(_lease_sweep_loop())
 
 # 需求锁 TTL：与任务租约同一个值。两个独立定时器必然漂移，
 # 表现出来就是「任务还在跑，锁先过期被别人抢走」。
@@ -193,8 +222,40 @@ async def api_node_heartbeat(request: Request, body: Dict[str, Any] = Body(defau
     # 需求锁与任务租约同一份心跳、同一个 TTL：分两个定时器必然漂移，
     # 结果是「任务还在跑，锁先过期被别人抢走」
     await db.renew_requirement_locks_for_node(node_id, LOCK_SECONDS)
+    # 反向取消下行：本节点被取消且未回执的任务随心跳带下去，节点终止本地进程后
+    # 经 /cancel-ack 回执。没有这条通道，控制面「取消」只是宣布作废，节点上的
+    # LLM 进程会继续烧完整个阶段。
+    try:
+        unacked = await db.list_unacked_cancelled_tasks(node_id)
+    except Exception as e:  # noqa: BLE001 - 取消清单失败不影响心跳主责
+        logger.warning("读取待回执取消清单失败（本次心跳不带）: %s", e)
+        unacked = []
     return {"ok": True, "node_id": node_id,
-            "server_time": datetime.now().isoformat(), "lease_seconds": LEASE_SECONDS}
+            "server_time": datetime.now().isoformat(), "lease_seconds": LEASE_SECONDS,
+            "cancelled_tasks": [{
+                "task_id": _split_task_id(t.get("id") or t.get("task_id") or ""),
+                "stage": t.get("stage"),
+                "requirement_id": t.get("requirement_id"),
+                "attempt_no": t.get("attempt_no"),
+            } for t in unacked if (t.get("id") or t.get("task_id"))]}
+
+
+@router.post("/api/agent/node/tasks/{task_id}/cancel-ack")
+async def api_cancel_task_ack(task_id: str, request: Request):
+    """节点回执「本地执行已终止」：回执后心跳不再下发该任务的取消信号。
+
+    挂在 /api/agent/node/* 命名空间下：这是**节点接口**（节点令牌鉴权 + 归属校验），
+    与「执行面客户端只访问 node 接口」的架构红线一致（test_execution_plane_no_db）。
+    归属校验与快照同款：只允许任务租约节点本人回执，防止别的节点替它「已停止」。
+    """
+    node = await _require_node(request)
+    task = await db.get_agent_task(_split_task_id(task_id))
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
+    if str(task.get("lease_owner") or "") != _node_id(node):
+        raise HTTPException(status_code=409, detail="任务不归本节点持有，不能回执取消")
+    await db.ack_task_cancel(_split_task_id(task_id))
+    return {"ok": True, "task_id": _split_task_id(task_id)}
 
 
 @router.get("/api/agent/node/tasks")
@@ -434,7 +495,7 @@ async def api_create_task(request: Request, body: Dict[str, Any] = Body(...)):
 
 
 def _lock_message(holder: Dict[str, Any]) -> str:
-    """锁占用文案：**委托** `stage_run_manager.lock_message`，不在此另写一份。
+    """锁占用文案：**委托** `requirement_lock.lock_message`，不在此另写一份。
 
     同一条事实（谁在何时何机占着需求）有 4 处出口，各写一份文案必然漂移：
     历史上单机通道说「当前在 本机」、Agent 通道说「尚未被节点认领」，同锁不同话。
@@ -559,10 +620,8 @@ async def api_task_stream(task_id: str, request: Request,
                     continue
                 cursor = seq
                 payload = to_browser_event(ev)
-                if payload.get("done") or payload.get("error") or str(payload.get("type") or "") in (
-                        "blocked_pending", "interaction_ledger_blocked", "own_pending_blocked",
-                        "review_config_required", "review_collect_failed",
-                        "review_scope_unconfirmed", "binding_untrusted"):
+                if payload.get("done") or payload.get("error") or str(
+                        payload.get("type") or "") in GATE_BLOCK_EVENT_TYPES:
                     terminal_payload_sent = True
                 yield frame(payload)
                 last_write = time.monotonic()
@@ -608,6 +667,37 @@ async def api_gate_results(request: Request, requirement_id: str = Query(...)):
 # ===========================================================================
 # 取消 / 需求锁
 # ===========================================================================
+async def cancel_task_record(task: dict, user: dict) -> bool:
+    """把一条未结束的任务置为 cancelled 并释放其需求锁；已是终态返回 False。
+
+    边界：**控制面无法杀掉节点上的进程**（没有反向控制通道）。这里做的是
+    「宣布这次执行作废 + 放开锁」，节点随后交上来的结果会因 execution_id 已被占位
+    走幂等分支（不落产出）；节点在下一次心跳收到 cancelled_tasks 后自行取消本地执行。
+    单条取消（`/api/agent/tasks/{task_id}/cancel`）与整阶段取消
+    （`/api/stage/run/{stage}/cancel/all`）共用这一份实现。
+    """
+    status = str(task.get("status") or "")
+    if status in ("done", "failed", "blocked", "cancelled", "interrupted"):
+        return False
+    tid = _split_task_id(str(task.get("task_id") or task.get("id") or ""))
+    now = datetime.now().isoformat()
+    # 占位 execution_id：迟到结果因此走「同一执行重传 → 幂等接受、不落库」，
+    # 节点不会陷入无限重传，产出也不会在取消后偷偷写进来
+    await db.update_agent_task(tid, {
+        "status": "cancelled",
+        "outcome": "cancelled",
+        "execution_id": str(task.get("attempt_no") or tid),
+        "finished_at": now,
+        "reason_detail": f"{user.get('username') or '用户'} 于 {now[:19].replace('T', ' ')} 取消；"
+                         f"节点上的进程可能仍在运行，其结果不会被写入",
+        "cancelled_by": user.get("id"),
+    })
+    await db.release_requirement_lock(
+        task.get("requirement_id"), task_id=tid,
+        scope_key=task.get("lock_scope_key"), reason="用户取消")
+    return True
+
+
 @router.post("/api/agent/tasks/{task_id}/cancel")
 async def api_cancel_task(task_id: str, request: Request):
     """取消一个尚未结束的任务，并释放它持有的需求锁。
@@ -624,25 +714,8 @@ async def api_cancel_task(task_id: str, request: Request):
     await _require_requirement_access(request, task.get("requirement_id"))
     user = getattr(request.state, "user", None) or {}
 
-    status = str(task.get("status") or "")
-    if status in ("done", "failed", "blocked", "cancelled", "interrupted"):
-        return {"ok": True, "status": status, "already_terminal": True}
-
-    now = datetime.now().isoformat()
-    # 占位 execution_id：迟到结果因此走「同一执行重传 → 幂等接受、不落库」，
-    # 节点不会陷入无限重传，产出也不会在取消后偷偷写进来
-    await db.update_agent_task(tid, {
-        "status": "cancelled",
-        "outcome": "cancelled",
-        "execution_id": str(task.get("attempt_no") or tid),
-        "finished_at": now,
-        "reason_detail": f"{user.get('username') or '用户'} 于 {now[:19].replace('T', ' ')} 取消；"
-                         f"节点上的进程可能仍在运行，其结果不会被写入",
-        "cancelled_by": user.get("id"),
-    })
-    await db.release_requirement_lock(
-        task.get("requirement_id"), task_id=tid,
-        scope_key=task.get("lock_scope_key"), reason="用户取消")
+    if not await cancel_task_record(task, user):
+        return {"ok": True, "status": str(task.get("status") or ""), "already_terminal": True}
     return {"ok": True, "status": "cancelled"}
 
 
@@ -794,8 +867,6 @@ async def api_adopt_revision(revision_no: int, request: Request,
         "status": "draft",
         "draft_content": target.get("content") or "",
         "confirmed_content": None,
-        # 正文变了 → 旧反思不再代表当前产出，确认门会要求先重新反思（与人工编辑同口径）
-        "reflection_stale": True,
         "last_revision_no": revision_no,
         "last_doc_hash": target.get("content_hash"),
         "last_actor": target.get("actor_user"),
@@ -811,6 +882,9 @@ async def api_adopt_revision(revision_no: int, request: Request,
     })
     for k in ("stale", "stale_from", "stale_at", "last_actor_note"):
         st.pop(k, None)
+    # 正文变了 → 旧反思不再代表当前产出，确认门会要求先重新反思（与人工编辑同口径）。
+    # 置标行为统一走 state_store 入口（顺带清停滞预警，与 mark_reflection_stale 同口径）。
+    state.apply_reflection_stale(st)
     await state._persist(requirement_id, stage, st, codebase_id=cb or None)
     await orchestrator.mark_downstream_stale(requirement_id, stage, cb or None)
     return {"ok": True, "revision_no": revision_no, "status": "draft",

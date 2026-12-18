@@ -24,10 +24,43 @@ _RETRY_SLEEP = 5.0
 # outbox 补发周期。并发多路 worker 时**不能**每轮各自补发：同一份 outbox 文件会被
 # 重复上传（服务端幂等接受，但白白放大请求量），故收拢成一条后台循环。
 _RESEND_INTERVAL = 30.0
+# 运行期心跳看守周期：执行阶段节点不再「认领循环」里，此前整段运行没有任何心跳——
+# 租约 1800s 内能跑完是侥幸，跑不完就被判 interrupted；取消信号也送不到。
+# 看守循环每 20s 心跳一次（续租）并检查服务端下行取消清单。
+_RUN_HEARTBEAT_INTERVAL = 20.0
 
 
 class _FatalNodeError(RuntimeError):
     """节点级致命错误（令牌被吊销 / 节点被删）：整机停，不是「这一轮失败继续」。"""
+
+
+async def _run_heartbeat_watch(cfg: NodeConfig, client: AgentClient,
+                               running: "asyncio.Task", task_id: str) -> None:
+    """执行期心跳 + 反向取消看守。
+
+    ① 续租：运行期间没有心跳，租约到期会被服务端判失联（interrupted）；
+    ② 取消：心跳响应带 cancelled_tasks（服务端已作废且未回执的任务）——命中当前
+       任务就回执并 cancel 本地执行（LLM 子进程随 asyncio 取消链终止），
+       结果不再落库（服务端已用占位 execution_id 走幂等丢弃）。
+    """
+    while True:
+        await asyncio.sleep(_RUN_HEARTBEAT_INTERVAL)
+        try:
+            resp = await client.heartbeat(client.capabilities(cfg.repos))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - 心跳失败不中断执行
+            logger.warning("运行期心跳失败（继续）: %s", e)
+            continue
+        cancelled = {str(t.get("task_id") or "") for t in (resp.get("cancelled_tasks") or [])}
+        if task_id and task_id in cancelled:
+            logger.warning("收到服务端取消信号，终止本地执行：%s", task_id)
+            try:
+                await client.cancel_ack(task_id)
+            except Exception as e:  # noqa: BLE001 - 回执失败不影响本地终止
+                logger.warning("取消回执失败（服务端会随心跳重发）: %s", e)
+            running.cancel()
+            return
 
 
 async def _resend_outbox(client: AgentClient) -> int:
@@ -92,7 +125,24 @@ async def _run_one(cfg: NodeConfig, wait: int, *, resend: bool = True) -> bool:
         task_id = task.get("task_id") or ""
         logger.info("认领任务 %s type=%s stage=%s requirement=%s",
                     task_id, task.get("type"), task.get("stage"), task.get("requirement_id"))
-        payload = await run_task(cfg, client, task)
+        # 执行 + 运行期心跳看守：run_task 放进独立 Task，看守循环负责续租与
+        # 反向取消（收到取消信号 → cancel 本地执行）。
+        run_t = asyncio.create_task(run_task(cfg, client, task))
+        hb_t = asyncio.create_task(
+            _run_heartbeat_watch(cfg, client, run_t, task_id))
+        try:
+            payload = await run_t
+        except asyncio.CancelledError:
+            # 取消路径：服务端在 cancel 时已把任务置终态（占位 execution_id），
+            # 本地结果不再提交；worker 继续下一轮，不做整机退出。
+            logger.warning("任务 %s 已被取消，本地执行终止（结果不落库）", task_id)
+            return True
+        finally:
+            hb_t.cancel()
+            try:
+                await hb_t
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         logger.info("任务 %s 执行结束：outcome=%s（写回 %s）",
                     task_id, payload.get("outcome"),
                     {k: v for k, v in (payload.get("writes") or {}).items() if v})
@@ -193,6 +243,17 @@ def main(argv=None) -> int:
     wait = args.wait if args.wait is not None else cfg.poll_wait
     if args.max_parallel is not None:
         cfg.max_parallel = max(1, args.max_parallel)
+
+    # 执行护栏可见性：节点跑的是 LLM 驱动的 CLI（可写文件 / 起进程），资源限额
+    # 关着等于裸奔。本地单人开发可以关，但必须让运维在启动日志里看见这件事。
+    try:
+        from forge.executor_guard import guard_enabled
+        if not guard_enabled():
+            logger.warning(
+                "⚠️ FORGE_EXEC_GUARD 未开启：执行器子进程无 CPU / 内存 / 输出限额。"
+                "多机 / 多人部署请设 FORGE_EXEC_GUARD=1（必要时再开 FORGE_EXEC_SANDBOX=1 沙箱）。")
+    except Exception:
+        pass
 
     if args.resend:
         async def _only_resend():

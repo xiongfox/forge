@@ -134,6 +134,21 @@ def test_mq_topic_verified_from_listener_literal(tmp_path):
     assert verify_iface("Kafka topic: tpay_payment_syn_ord", [pay])["verdict"] is False
 
 
+def test_stray_literal_does_not_make_repo_topic_judgeable(tmp_path):
+    """仓库里有一个「不像 topic 名」的字面量，不等于「这个库能判 topic」。
+
+    实测事故（2026-12-06 售后系统 research）：POS 侧一个 `<?xml version="1.0"?>` 的
+    属性值进了字面量索引 → `_ready("mq")` 为真 → `topic: order.paid` 被判「代码里不存在」
+    → 整条契约当杜撰剔除。真实仓库满是 URL / SQL / 提示语，判据不收紧会把所有 MQ 契约打死。
+    """
+    pos = _repo(tmp_path, "pos-core", {
+        "src/Mapper.xml": '<?xml version="1.0"?>\n<mapper namespace="x.Y"/>\n',
+        "src/PosClient.java": 'public class PosClient { String m = "order not found"; }',
+    })
+    rec = verify_iface("topic: order.paid", [pos])
+    assert rec["checked"] is False and rec["verdict"] is None
+
+
 # ---------------------------------------------------------------------------
 # 不判的情形：库不可查 / 识别不出接口形态 —— 必须与「查了没有」区分
 # ---------------------------------------------------------------------------

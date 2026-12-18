@@ -42,7 +42,6 @@ from .common import (
     extract_new_decls,
     extract_refs,
     fact_key,
-    facts_stamp_of,
     ref_token,
 )
 from .mixin import CodeFactsMixin

@@ -23,6 +23,7 @@ from forge.stage_config import (
     REFLECTION_GATE_KEY,
     CONFIRM_EXEMPTIONS_KEY,
 )
+from forge.reflection_verdict import preserve_objective_unmet
 from forge.stage_gate import UpstreamPendingError
 from forge.stage_store import StageStateStore
 from tests.conftest import make_orchestrator, REQ
@@ -77,6 +78,79 @@ def test_classify_reflection_sources(orch: StageOrchestrator):
     assert src[1] == "interaction_gate"
     assert src[2] == "objective"
     assert src[3] == "llm"
+
+
+def test_classify_reflection_sources_strict_keywords(orch: StageOrchestrator):
+    """收窄回归：裸词「契约 / 交互 / 对接」不再归 interaction_gate（格式类）。
+
+    「前端原型已与后端接口契约对齐」是单系统实质质量标准——旧关键词表按裸词
+    「契约」命中会把它归成格式类，F7 就可能对实质质量问题自动重跑。
+    """
+    data = {"items": [
+        {"criterion": "前端原型已与后端接口契约对齐", "met": False, "comment": ""},
+        {"criterion": "含接口契约、数据模型、关键改动点", "met": False, "comment": ""},
+        {"criterion": "对端系统的接口清单已梳理", "met": False, "comment": ""},
+    ]}
+    out = orch._classify_reflection_sources({}, "", [], [], data)
+    src = [i["source"] for i in out["items"]]
+    assert src[0] == "llm"
+    assert src[1] == "llm"
+    assert src[2] == "interaction_gate"  # 「对端系统」是跨系统级明确标记，仍命中
+
+
+# ---------------------------------------------------------------------------
+# 纯单元：全量重判保护 preserve_objective_unmet（re-reflect 不翻案客观事实）
+# ---------------------------------------------------------------------------
+def _old_obj_item():
+    return {"criterion": "本地构建/编译通过", "met": False,
+            "comment": "构建失败", "source": "objective"}
+
+
+def test_preserve_objective_unmet_blocks_flip():
+    fresh = {"overall": "partial", "checked": 1, "unmet": 0,
+             "items": [{"criterion": "本地构建/编译通过", "met": True,
+                        "comment": "正文称已构建", "source": "llm"}]}
+    out = preserve_objective_unmet([_old_obj_item()], fresh)
+    it = out["items"][0]
+    assert it["met"] is False  # 客观事实不许文字翻案
+    assert "不因文字重判翻案" in it["comment"]
+    assert out["unmet"] == 1 and out["overall"] == "fail"
+    assert out["objective_preserved"] is True
+
+
+def test_preserve_objective_unmet_keeps_unmet_untouched():
+    fresh = {"overall": "partial", "checked": 1, "unmet": 1,
+             "items": [{"criterion": "本地构建/编译通过", "met": False,
+                        "comment": "仍未通过", "source": "llm"}]}
+    out = preserve_objective_unmet([_old_obj_item()], fresh)
+    assert out["items"][0]["met"] is False
+    assert "objective_preserved" not in out  # 无改动不置标记、不加注释
+
+
+def test_preserve_objective_unmet_section_pass_allows_flip():
+    old = {"criterion": "现状分析章节完整", "met": False,
+           "comment": "缺章", "source": "section_contract"}
+    fresh = {"overall": "partial", "checked": 1, "unmet": 0,
+             "items": [{"criterion": "现状分析章节完整", "met": True,
+                        "comment": "已补写", "source": "llm"}]}
+    # 章节校验当前仍有失败 → 保守不翻案
+    out1 = preserve_objective_unmet([old], fresh, all_sections_pass=False)
+    assert out1["items"][0]["met"] is False
+    # 章节确定性校验当前全部通过 → 现实已变，允许翻案
+    out2 = preserve_objective_unmet([old], fresh, all_sections_pass=True)
+    assert out2["items"][0]["met"] is True
+
+
+def test_preserve_objective_unmet_respects_deterministic_pass():
+    old = {"criterion": "现状分析章节完整", "met": False,
+           "comment": "缺章", "source": "section_contract"}
+    fresh = {"overall": "pass", "checked": 1, "unmet": 0,
+             "items": [{"criterion": "现状分析章节完整", "met": True,
+                        "comment": "章节校验通过", "source": "section_pass"}]}
+    # 新判定本身带确定性通过信号（section_pass），比旧结论硬 → 不翻回
+    out = preserve_objective_unmet([old], fresh, all_sections_pass=None)
+    assert out["items"][0]["met"] is True
+    assert "objective_preserved" not in out
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +322,26 @@ async def test_update_reflection_clears_stale(real_orch):
     await st.update_reflection(REQ, "research", PASS_REFLECTION())
     s = await st.get_state(REQ, "research")
     assert s.get(REFLECTION_STALE_KEY) is not True
+
+
+async def test_apply_reflection_stale_clears_stalled(real_orch):
+    """三条置 stale 路径行为一致的锁：置过期必须顺带清停滞预警。
+
+    此前人工编辑 / 采纳历史版本两处直接写字段、漏清 reflection_stalled，
+    出现「手动改稿（基准已换）后自动修复仍被停滞拦住」的矛盾状态。
+    """
+    st = real_orch.state
+    rec = {"overall": "partial", "items": [{"criterion": "a", "met": False,
+                                            "comment": "", "source": "llm"}],
+           "unmet": 1, "checked": 1}
+    await st.save_draft(REQ, "research", "out1", reflection=rec, iteration=0, fix_mode="run")
+    await st.save_draft(REQ, "research", "out2", reflection=rec, iteration=1, fix_mode="reflection_fix")
+    s = await st.get_state(REQ, "research")
+    assert s["reflection_stalled"] is True
+    # 人工编辑路径的置标入口（api/stages 编辑接口同款调用）
+    st.apply_reflection_stale(s)
+    assert s[REFLECTION_STALE_KEY] is True
+    assert s.get("reflection_stalled") is None  # 停滞预警已随基准变更一起清除
 
 
 async def test_confirm_exemption_roundtrip(real_orch):

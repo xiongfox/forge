@@ -18,7 +18,7 @@ import { locksApi, type RequirementLock } from "../lib/api";
  */
 
 /** 轮询间隔：锁的争抢以「人」为粒度（分钟级），15s 足够发现且不打扰库。 */
-export const LOCK_POLL_MS = 15000;
+const LOCK_POLL_MS = 15000;
 
 export function useRequirementLock(requirementId: string | null, opts?: {
   /** 关闭轮询（如需求未选中 / 无权访问时） */

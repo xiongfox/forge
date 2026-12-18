@@ -260,6 +260,7 @@ export function useStageRun(deps: StageRunDeps) {
 
   // 刷新页面后本地没有任何订阅，但后端仍可能有多个阶段在跑：开局探测一次，
   // 让「并行中」胶囊与步骤条状态从第一帧就正确；不做轮询，避免给每个阶段常驻请求。
+  // 探测走 /status（后端只读 Agent 任务表，与订阅同一事实源）。
   const stageIdsKey = stages.map((s) => s.id).join(",");
   useEffect(() => {
     if (!selectedId || !stageIdsKey) return;
@@ -412,7 +413,9 @@ export function useStageRun(deps: StageRunDeps) {
       openCodebaseSettings();
       push("评审需要先绑定代码库：请在「编辑需求 · 关联代码库」中绑定本需求的 git 仓库（含本地路径与分支）", "err");
     },
-    onReviewCollectFailed: (m) => { push(m, "err"); },    // 代码可信门禁：绑定分支 ≠ 本地检出。这是「结论看起来跟真的一样」的失真源头，
+    onReviewCollectFailed: (m) => { push(m, "err"); },    // 执行器本机未登录：不是「运行失败」，给可照做的登录步骤；登录后直接重跑即可
+    onExecutorLoginRequired: (m) => { push(m, "err"); },
+    // 代码可信门禁：绑定分支 ≠ 本地检出。这是「结论看起来跟真的一样」的失真源头，
     // 提示里必须同时给两条出路：切分支，或改绑定（分支名写错时后者才是对的）。
     onBindingUntrusted: (m) => { push(m, "err"); },
     // 后端门禁兜底：评审范围未确认（签名已失效 / 前端状态滞后）→ 提示先确认
@@ -624,12 +627,12 @@ export function useStageRun(deps: StageRunDeps) {
       const res = await api.cancelStageRunAll(stageId, selectedId);
       push(
         res.count
-          ? `已请求停止 ${res.count} 个系统的执行器子进程`
-          : "当前没有可停止的执行器（自研路径无长驻子进程，需等本轮结束）",
+          ? `已请求取消 ${res.count} 个系统的运行任务（节点收到后中止本地执行）`
+          : "当前没有进行中的运行任务",
         res.count ? "ok" : "info"
       );
       if (res.count) {
-        // 已请求停止：立即释放本地订阅并收敛运行态，否则「已停止」仍显示实时输出、
+        // 已请求取消：立即释放本地订阅并收敛运行态，否则「已停止」仍显示实时输出、
         // 轮询也继续跑（旧实现只弹 Toast，什么都没清）。
         abortStageConnections(stageId);
         const key = runKey(stageId, currentCodebaseId);

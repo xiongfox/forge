@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight, ArrowRight, Check, CheckCircle2, ChevronDown, ChevronRight, ClipboardCheck,
-  Eraser, EyeOff, Hourglass, Inbox, Loader2, Package, Pencil, RefreshCw, Scale, Trash2,
+  Eraser, EyeOff, Hourglass, Inbox, Loader2, Pencil, RefreshCw, Scale, Trash2,
   TriangleAlert, Waypoints,
 } from "lucide-react";
 import { cn } from "../lib/utils";
@@ -119,6 +119,7 @@ export function InteractionLedgerPanel({
   data, busy, onConfirm, onReingest, onRebuild, onClear, onDeleteEntry,
   onConfirmEntry, onResolveEntry, onMergeEntry, onEditEntry, onRejudge, stages,
   onPromoteCandidate, onDismissCandidate, onSetScope, onScanUnregistered,
+  onDecideUnregistered,
 }: {
   data: InteractionLedger;
   busy?: boolean;
@@ -155,6 +156,14 @@ export function InteractionLedgerPanel({
    * 因此做成按需触发，不并进打开面板时的台账读取。
    */
   onScanUnregistered?: (force?: boolean) => Promise<LedgerUnregistered | null>;
+  /**
+   * 漏写清单的人工决定：采纳（要补录）/ 忽略（确认不是漏写）/ 撤销。
+   * 没有这个动作，「反查提示准不准」永远没有分母（discover_adopt_rate）。
+   */
+  onDecideUnregistered?: (
+    item: { kind?: string; caller_id?: string; callee_id?: string; iface: string },
+    decision: "adopted" | "ignored" | "clear",
+  ) => Promise<LedgerUnregistered | null>;
 }) {
   // 校准/重建要读本机源码，控制面实例没有这个能力（服务端 501）。
   const { executionAvailable } = usePlane();
@@ -608,7 +617,25 @@ export function InteractionLedgerPanel({
                     && `；${scan.skipped.length} 个库没有本地目录、无法反查（${scan.skipped.join("、")}）`}
                   {scan.unresolved_peer > 0
                     && `；${scan.unresolved_peer} 条调用的服务名落不到绑定系统，未计入`}
+                  {(scan.ignored ?? 0) > 0 && `；${scan.ignored} 条已被人工忽略`}
                 </div>
+                {/* 落不到绑定的明细：只报一个整数时用户无法判断「这是真漏写，还是服务名
+                    对不上仓库名」——后者才是最常见的原因（Feign name 是注册中心名）。 */}
+                {(scan.unresolved_detail?.length ?? 0) > 0 && (
+                  <details className="text-[11px] text-muted-foreground">
+                    <summary className="cursor-pointer select-none">
+                      待配对：{scan.unresolved_detail!.length} 条调用对不上绑定系统（可点开看明细）
+                    </summary>
+                    <div className="mt-1 space-y-0.5">
+                      {scan.unresolved_detail!.map((u, i) => (
+                        <div key={`${u.caller_id}-${u.iface}-${i}`} className="font-mono">
+                          {u.caller} · {u.peer_hint || "?"} · {u.iface}
+                          {u.file ? ` · ${u.file}` : ""}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
                 {scan.items.length === 0 ? (
                   <div className="rounded-md border border-dashed border-border px-2 py-1.5 text-[11px] text-muted-foreground">
                     没有发现漏记的跨系统交互。
@@ -640,6 +667,11 @@ export function InteractionLedgerPanel({
                             {it.caller} → {it.callee}
                           </span>
                           <span className="font-mono text-foreground">{it.iface}</span>
+                          {it.decision === "adopted" && (
+                            <span className="rounded border border-emerald-200 bg-emerald-100 px-1 py-0.5 text-[11px] text-emerald-800">
+                              已采纳（待补录）
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-muted-foreground">{it.evidence}</div>
                         <div className="mt-0.5 text-muted-foreground">
@@ -651,6 +683,54 @@ export function InteractionLedgerPanel({
                               若代码里的端点是新增的，先确认契约要点（字段 / 时机 / 幂等）再补。</>
                           )}
                         </div>
+                        {/* 采纳 / 忽略：留痕是「反查准不准」唯一的度量来源。忽略不再展示，
+                            但可撤销；采纳的条目保留到 research 补写后自然消失。 */}
+                        {onDecideUnregistered && it.status !== "reversed" && (
+                          <div className="mt-1 flex items-center gap-1.5">
+                            {it.decision === "adopted" ? (
+                              <button
+                                type="button"
+                                className="text-[11px] text-muted-foreground hover:underline"
+                                onClick={async () => {
+                                  const r = await onDecideUnregistered(
+                                    { kind: it.kind, caller_id: it.caller_id, callee_id: it.callee_id, iface: it.iface },
+                                    "clear");
+                                  if (r) setScan(r);
+                                }}
+                              >
+                                撤销采纳
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  className="text-[11px] text-brand hover:underline"
+                                  onClick={async () => {
+                                    const r = await onDecideUnregistered(
+                                      { kind: it.kind, caller_id: it.caller_id, callee_id: it.callee_id, iface: it.iface },
+                                      "adopted");
+                                    if (r) setScan(r);
+                                  }}
+                                >
+                                  采纳（去补录）
+                                </button>
+                                <span className="text-muted-foreground">·</span>
+                                <button
+                                  type="button"
+                                  className="text-[11px] text-muted-foreground hover:underline"
+                                  onClick={async () => {
+                                    const r = await onDecideUnregistered(
+                                      { kind: it.kind, caller_id: it.caller_id, callee_id: it.callee_id, iface: it.iface },
+                                      "ignored");
+                                    if (r) setScan(r);
+                                  }}
+                                >
+                                  忽略（不是漏写）
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </>
@@ -735,6 +815,41 @@ export function InteractionLedgerPanel({
                 </span>
               </p>
             ))}
+          </div>
+        )}
+        {/* 台账自检（lint）：记重 / 悬挂 / 方向自相矛盾 / 无证据 / 未裁决争议。
+            它回答的是「这本账本身干不干净」，不是「某条契约对不对」——只提示不拦门禁，
+            拿它拦门禁只会把用户逼去删条目。重复率与效果度量同一分母来源（后端唯一算）。 */}
+        {!!data.lint && Object.values(data.lint.counts).some((n) => n > 0) && (
+          <div className="rounded-lg border border-border bg-card px-3 py-2 text-[12px]">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="font-semibold text-foreground">台账自检（lint）</span>
+              <span className="text-[11px] text-muted-foreground">
+                {data.lint.duplicate_rate.value === null
+                  ? "重复率：无条目，无法计算"
+                  : `重复率 ${(data.lint.duplicate_rate.value * 100).toFixed(1)}%`
+                    + `（冗余 ${data.lint.duplicate_rate.numerator}/${data.lint.duplicate_rate.denominator} 条）`}
+              </span>
+            </div>
+            <div className="mt-1 flex flex-wrap gap-1.5">
+              {Object.entries(data.lint.counts).filter(([, n]) => n > 0).map(([rule, n]) => (
+                <span
+                  key={rule}
+                  title={data.lint!.rules[rule] || rule}
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 text-[11px]",
+                    rule === "duplicate_key" || rule === "direction_conflict"
+                      ? "border-amber-200 bg-amber-50 text-amber-800"
+                      : "border-border bg-muted/50 text-muted-foreground"
+                  )}
+                >
+                  {data.lint!.rules[rule] || rule}：{n}
+                </span>
+              ))}
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+              只提示，不拦门禁。「记重」优先用「合并接口」收敛；「方向自相矛盾」按代码事实修订。
+            </p>
           </div>
         )}
         </>
@@ -900,6 +1015,21 @@ export function InteractionLedgerPanel({
                           {e.contract!.divergent
                             .map((d) => `${d.dim}（${d.values.join(" / ")}）`)
                             .join("；")}
+                        </div>
+                      )}
+                      {/* 单侧漏写核心维度：比措辞差异更该看见——「对端根本没考虑幂等」照着
+                          半份契约施工，联调时才发现。只提示，不拦门禁。 */}
+                      {(e.contract?.absent_dims?.length ?? 0) > 0 && (
+                        <div className="mt-1 max-w-[340px] text-[11px] text-amber-700">
+                          对端未说明：{e.contract!.absent_dims!.join("、")}
+                        </div>
+                      )}
+                      {/* 规则表盲区：两侧写法不同但没命中任何规则（同义表没覆盖）。低调展示，
+                          不并进「矛盾」——把它当矛盾报，用户只会学会无视整个面板。 */}
+                      {(e.contract?.unclassified?.length ?? 0) > 0 && (
+                        <div className="mt-1 max-w-[340px] text-[11px] text-muted-foreground">
+                          未归类差异：{e.contract!.unclassified!
+                            .map((d) => `${d.dim}（${d.values.join(" / ")}）`).join("；")}
                         </div>
                       )}
                       {detailText.length > 120 && (

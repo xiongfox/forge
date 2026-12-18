@@ -193,3 +193,86 @@ class RevisionsRepoMixin:
             await self._q("CREATE $rid CONTENT $data",
                           {"rid": self._rid_obj(rid), "data": data})
         return _norm_rev({**data, "id": rid})
+
+
+# ---------------------------------------------------------------------------
+# 指针对账（apply_result 两写之间的崩溃兜底）
+# ---------------------------------------------------------------------------
+# apply_result 的写回顺序是「先 append_stage_revision 写版本链、再 upsert_stage_state
+# 写指针」，db_core._exec 的重试只覆盖单次操作——两个 await 之间进程崩溃会留下
+# 「有版本、没状态」：产出在界面彻底消失、pending / 门禁按没跑过算。版本链是不可变
+# 唯一历史（本模块红线），所以崩溃窗口可以事后修复：把链上 status=current 且指针
+# 没跟上的版本回放到状态指针上。
+_POINTER_RECONCILE_LIMIT = 50
+
+
+async def reconcile_pointer_lag(db, hours: int = 24) -> int:
+    """对账「有版本、没指针」的阶段状态。返回补齐的条数。
+
+    只回放**内容与署名指针**（draft_content / last_* 字段）；reflection、gate 结论、
+    changed_files 等随执行 payload 下发的派生字段在崩溃时已丢失，不伪造——反思缺失
+    会走 reflection_stale 重新判定，契约回归按现有代码重算，语义自洽。
+
+    范围限定：status=current 且 execution_id 非空（Agent 结果路径；人工编辑路径
+    本就在同一进程内连续写，不走这里）且 created_at 在 window 内（默认 24h），
+    避免全表扫描。指针已 ≥ 该版本号的跳过（幂等，可周期调用）。
+    """
+    from datetime import timedelta
+
+    cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+    rows = parse_records(await db._q(
+        "SELECT * FROM stage_doc_revisions WHERE status = 'current' "
+        "AND execution_id IS NOT NONE AND created_at > $cutoff LIMIT $limit",
+        {"cutoff": cutoff, "limit": _POINTER_RECONCILE_LIMIT}))
+    fixed = 0
+    for rev in rows:
+        # Python 侧再过滤一次：不依赖 SurrealQL 方言对 IS NOT NONE / 时间比较的
+        # 具体行为，过滤条件与查询保持同一口径。
+        if str(rev.get("status") or "") != "current" \
+                or not rev.get("execution_id") \
+                or str(rev.get("created_at") or "") <= cutoff:
+            continue
+        mid = str(rev.get("requirement_id") or "")
+        sid = str(rev.get("stage_id") or "")
+        cb = str(rev.get("codebase_id") or "")
+        rev_no = int(rev.get("revision_no") or 0)
+        if not mid or not sid or rev_no <= 0:
+            continue
+        # 单一事实源：record id 只认 stage_state_rid（控制面快照同款）
+        from .backend import stage_state_rid
+        rid = stage_state_rid(mid, sid, cb or None)
+        state = await db.get_stage_state(rid)
+        if state and int(state.get("last_revision_no") or 0) >= rev_no:
+            continue  # 指针已跟上（正常路径 / 已对账）
+        patch = {
+            "requirement_id": mid,
+            "stage_id": sid,
+            "codebase_id": cb,
+            "draft_content": rev.get("content") or "",
+            "last_revision_no": rev_no,
+            "last_doc_hash": rev.get("content_hash"),
+            "last_actor": rev.get("actor_user") or rev.get("actor_node"),
+            "last_actor_label": rev.get("actor_label") or rev.get("node_label"),
+            "last_node": rev.get("actor_node"),
+            "last_node_label": rev.get("node_label"),
+            "last_model": rev.get("model"),
+            "last_run_id": rev.get("execution_id"),
+            "last_revision_at": rev.get("created_at"),
+        }
+        if state:
+            # 已有状态记录（旧指针落后）：MERGE 只动指针与署名，不覆盖其余字段
+            patch["last_actor_note"] = "指针对账补齐（版本链为准）"
+            await db._q("UPDATE $rid MERGE $patch",
+                        {"rid": db._rid_obj(rid), "patch": patch})
+        else:
+            # 状态记录整个缺失（upsert 前崩溃）：按草稿重建最小状态。
+            # minor_version 取 0 保守起步——版本号链仍是权威，这里只是看板指针。
+            full = {**patch, "status": "draft", "minor_version": 0,
+                    "created_at": rev.get("created_at") or datetime.now().isoformat(),
+                    "token_usage": {}}
+            await db._q("UPSERT $rid CONTENT $data",
+                        {"rid": db._rid_obj(rid), "data": full})
+        fixed += 1
+        logger.warning("指针对账：%s/%s 补齐到 r%s（execution=%s）",
+                       mid, sid, rev_no, rev.get("execution_id"))
+    return fixed

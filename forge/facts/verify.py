@@ -298,7 +298,6 @@ def verify_doc_references(text: str,
     bad_lines = {x["token"]: x["reason"] for x in
                  (verify_code_lines(line_tokens, binds, require_lines=True).get("bad") or [])}
 
-    exempted: Set[str] = set()
     for c in judged_cands:
         path = _norm_rel(c.get("path") or "")
         as_written = str(c.get("path") or "").strip() or path

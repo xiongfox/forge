@@ -14,7 +14,8 @@ import yaml
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import orchestrator, state, db
+from .agent import _ACTIVE_TASK_STATUS
 from .deps import _require_requirement_access, _require_admin
 from ..stage_config import (
     FACTS_MODE_LABELS, FACTS_MODES, LEDGER_MODE_LABELS, LEDGER_MODES,
@@ -179,13 +180,31 @@ def _sharing_meta(d: Dict[str, Any], requirement_id: str) -> Dict[str, Any]:
     }
 
 
+async def _active_run_stages(requirement_id: str) -> set:
+    """该需求当前有 Agent 任务在跑的阶段集合（运行态唯一数据源：任务表）。
+
+    旧实现读进程内 run_manager 会话；本地通道下线后与前端订阅同一事实源。
+    查询失败按「无运行中」展示（只影响流程图配色，不能把面板整体拖 500）。
+    """
+    try:
+        rows = await db.list_agent_tasks(requirement_id=requirement_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("查询阶段任务失败（流程图按无运行中展示）: %s", e)
+        return set()
+    return {
+        str(r.get("stage") or "") for r in (rows or [])
+        if str(r.get("type") or "") == "stage_run"
+        and str(r.get("status") or "") in _ACTIVE_TASK_STATUS
+    }
+
+
 async def _stage_run_status(requirement_id: str,
                             stage_ids: List[str]) -> Dict[str, str]:
     """按阶段聚合运行 / 确认状态，供编排面板给流程图节点上色。
 
     多系统需求下同一阶段可以有多条 (阶段, 系统) 记录，这里收敛成一个「整体进度」：
 
-    - `running`：任一系统正在跑（运行态不在库里，取自 run_manager）；
+    - `running`：任一系统正在跑（运行态取自 Agent 任务表）；
     - `stale`：有产出但上游 / 需求已变，需要重跑；
     - `draft`：有草稿未确认（或已驳回）；
     - `confirmed`：至少一个系统已确认，且没有任何系统停留在草稿；
@@ -202,14 +221,12 @@ async def _stage_run_status(requirement_id: str,
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for (sid, _cb), rec in (all_states or {}).items():
         grouped.setdefault(sid, []).append(rec or {})
+    running = await _active_run_stages(requirement_id)
     for sid in stage_ids:
         recs = grouped.get(sid) or []
-        try:
-            if run_manager.any_running(requirement_id, sid):
-                out[sid] = "running"
-                continue
-        except Exception:           # 运行管理器是内存态，异常时按库里的状态展示
-            pass
+        if sid in running:
+            out[sid] = "running"
+            continue
         if any(r.get("stale") for r in recs):
             out[sid] = "stale"
         elif any(r.get("draft_content") for r in recs

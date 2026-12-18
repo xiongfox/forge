@@ -67,9 +67,67 @@ CLI_ALLOWED_ENV = (
     "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
     "NODE_PATH", "NODE_EXTRA_CA_CERTS",
     "SSL_CERT_FILE", "SSL_CERT_DIR",
-    # 仅保留 localhost 例外名单（不启用任何外部代理），使 CLI 直连本地 LiteLLM 代理。
+    # 仅保留 localhost 例外名单（不透传任何外部代理），使 CLI 直连本地 LiteLLM 代理。
+    # 外网代理不从这里走：父进程的 HTTP(S)_PROXY 可能指向本机伪代理（如宿主 AI 工具的
+    # 127.0.0.1 隧道），透传会把 pip/git 劫持到拒绝 CONNECT 的端口；需要出网代理时用
+    # FORGE_EXEC_PROXY 显式配置（见 _exec_proxy_env）。
     "NO_PROXY", "no_proxy",
 )
+
+# ---------------------------------------------------------------------------
+# 阶段执行的外网代理（FORGE_EXEC_PROXY）
+# ---------------------------------------------------------------------------
+
+_PROXY_PASSTHROUGH_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+# 本地服务必须直连：LiteLLM 网关（127.0.0.1:4000）、SurrealDB HTTP 面等。
+_LOCAL_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _exec_proxy_env() -> Dict[str, str]:
+    """计算阶段执行的外网代理环境变量（`FORGE_EXEC_PROXY`）。
+
+    默认（未设置）：返回空——CLI 及其 fork 出的 pip / git / curl **直连**外网。
+    本机直连可达时这就是正确姿态；同时避免父进程代理变量指向本机伪代理时把流量
+    劫持到不存在的隧道（start.sh 的 FORGE_LITELLM_CLEAR_LOCAL_PROXY 注释即此坑）。
+
+    - `FORGE_EXEC_PROXY=inherit`：透传父进程的代理变量（企业网络直连不可用时用；
+      父进程没有代理变量则告警并保持直连）；
+    - `FORGE_EXEC_PROXY=<url>`：显式指定代理地址，六种大小写形态全部注入；
+    - 两种形态都会把 NO_PROXY / no_proxy **补齐**本地主机名单（保留父进程原有例外）：
+      LiteLLM 走代理等于自断粮道，这条是硬约束。
+    """
+    raw = (os.environ.get("FORGE_EXEC_PROXY") or "").strip()
+    if not raw:
+        return {}
+    out: Dict[str, str] = {}
+    if raw.lower() == "inherit":
+        for k in _PROXY_PASSTHROUGH_KEYS:
+            v = os.environ.get(k)
+            if v:
+                out[k] = v
+        if not out:
+            logger.warning("FORGE_EXEC_PROXY=inherit 但父进程没有任何代理变量，"
+                           "阶段执行将直连外网")
+            return {}
+    else:
+        for k in _PROXY_PASSTHROUGH_KEYS:
+            out[k] = raw
+    # no_proxy = 本地主机名单 ∪ 父进程已有例外（保序去重）
+    hosts: List[str] = []
+    for h in _LOCAL_NO_PROXY_HOSTS:
+        if h not in hosts:
+            hosts.append(h)
+    for key in ("NO_PROXY", "no_proxy"):
+        for item in (os.environ.get(key) or "").split(","):
+            item = item.strip().lower()
+            if item and item not in hosts:
+                hosts.append(item)
+    out["NO_PROXY"] = ",".join(hosts)
+    out["no_proxy"] = ",".join(hosts)
+    return out
 
 _EXEC_PROCS: Dict[tuple, "asyncio.subprocess.Process"] = {}
 
@@ -186,13 +244,14 @@ def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
 
     - `anthropic`（claude）：注入 ANTHROPIC_* 使 CLI 经 LiteLLM 代理路由，做到
       「所有 LLM 调用统一走 LiteLLM」。
-    - `native` + 走网关（codebuddy / trae / dsh **默认**）：注入该 CLI 自己的端点变量
-      （`gateway_env`，如 codebuddy 的 CODEBUDDY_BASE_URL / API_KEY / MODEL），指向 LiteLLM。
-      这是「执行器兼容 forge LLM 配置」的落点：模型名、供应商目录、上下文预算全部
-      回到 providers.yaml 那一套，且不碰用户全局配置（进程级隔离）。走网关是默认值，
-      不必逐台机器声明；各 CLI 的注入通道见 gateway_inject。
-    - `native` + 显式 `use_gateway: false`（逃生口，仅当 CLI 已登录且要用自己账号）：
-      **不注入**任何代理变量；模型选择通过 --model（模型 ID）表达。
+    - `native` + 走网关（trae / dsh 默认；codebuddy 仅显式 use_gateway: true 时）：
+      注入该 CLI 自己的端点变量（`gateway_env`，如 codebuddy 的 CODEBUDDY_BASE_URL /
+      API_KEY / MODEL），指向 LiteLLM。这是「执行器兼容 forge LLM 配置」的落点：
+      模型名、供应商目录、上下文预算全部回到 providers.yaml 那一套，且不碰用户全局配置
+      （进程级隔离）。各 CLI 的注入通道见 gateway_inject。
+    - `native` + 不走网关（trae / dsh 显式 `use_gateway: false`；codebuddy **默认**）：
+      **不注入**任何代理变量；模型选择通过 --model（模型 ID）表达。codebuddy 默认
+      native + `hy4flash-free`（其免费模型只在 CLI 自身账号/端点下可用）。
 
     ⚠️ 模型名双轨制（关键，Claude Code 2.x 客户端校验）：
     - ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL 必须是对 CLI 合法的「档位名」
@@ -202,6 +261,8 @@ def _build_cli_env(cli: str, base: str, model: str, small: str, api_key: str,
       等 *_DEFAULT_* 变量里，由 CLI 在发请求时按档位映射回该别名，再经代理路由到本地模型。
     """
     env: Dict[str, str] = _inherited_env()
+    # 外网代理：默认直连；FORGE_EXEC_PROXY 配置时注入（ LiteLLM 本机直连不受影响）
+    env.update(_exec_proxy_env())
     # 局部导入：本模块被 cli_executors 间接复用时不产生导入环
     from ..cli_executors import get_executor, uses_gateway
     ex = get_executor(cli)

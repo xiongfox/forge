@@ -25,6 +25,7 @@ import logging
 from typing import Any, Dict, List, Optional, Set
 
 from .common import STATUS_CONFIRMED, STATUS_CONFLICT, binding_display_name
+from .contract import entry_contract
 from .direction import direction_complete
 from .endpoints import verify_bilateral
 from ..repo_state import unreliable_bindings
@@ -106,20 +107,30 @@ def _side_gap(entry: Dict[str, Any], sides: Dict[str, List[str]],
 
 def evaluate(entry: Dict[str, Any],
              bindings: Optional[List[Dict[str, Any]]] = None,
-             bound_ids: Optional[Set[str]] = None) -> Dict[str, Any]:
+             bound_ids: Optional[Set[str]] = None,
+             contract: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """算一条契约的结论（纯函数，不改入参、不落库）。
 
     判定顺序即优先级，先命中先返回：
       1. 争议 → problem（两侧说法冲突，必须人来裁决）；
       2. 接口在代码中查不到 → problem（下游照不存在的端点施工，比没契约更危险）；
       3. 代码角色与声明方向相反 → problem（照着反方向施工会把调用方实现成服务端）；
-      4. 已确认 → confirmed；
-      5. 其余 → pending，原因取「最先要补的那一项」。
+      4. 规则表判 `breaking` 的说法冲突 → problem（如两侧 HTTP 动词不同，运行必 405）；
+      5. 已确认 → confirmed；
+      6. 其余 → pending，原因取「最先要补的那一项」。
+
+    `contract`：调用方已算好的 `entry_contract` 结果（`decorate_entry` 会传，避免重算）；
+    不传时本函数自己算一次。severity → 结论的映射**只在这里**：`warn` 不改结论，
+    `unclassified` 只展示——不要在 `research.py` / `confirm` 各写一套。
     """
     e = entry or {}
     bindings = list(bindings or [])
     detail = e.get("detail") or ""
     iface = e.get("iface") or ""
+    # 契约说法比对（规则表 + 同义表）：调用方已算过就复用，避免台账一页几十条重复解析。
+    contract = contract if contract is not None else entry_contract(e)
+    breaking = [f for f in (contract.get("findings") or [])
+                if (f.get("severity") or "") == "breaking"]
 
     names = {(b.get("id") or ""): binding_display_name(b) for b in bindings if b.get("id")}
     caller_id = e.get("caller_id") or ""
@@ -212,6 +223,12 @@ def evaluate(entry: Dict[str, Any],
         action = ACTION_FIX
     elif code_dir_conflict:
         state, reason, action = STATE_PROBLEM, code_dir_conflict, ACTION_FIX_DIRECTION
+    elif breaking:
+        # 规则表判 breaking 的说法冲突（severity 由配置派生，不按阶段 / 规则名硬编码）：
+        # 两侧 HTTP 动词不同、正文字段与代码事实互斥之类，照着施工必然联调失败。
+        first = breaking[0]
+        state, reason = STATE_PROBLEM, first.get("message") or "两侧契约说法存在硬冲突"
+        action = first.get("fix") or ACTION_FIX
     elif status == STATUS_CONFIRMED:
         state = STATE_CONFIRMED
         if manually_decided(e):
@@ -250,6 +267,10 @@ def evaluate(entry: Dict[str, Any],
         # 代码核验的可信度：非空说明有条绑定的本地检出与绑定不一致，
         # 「核到 / 没核到」都只能当参考（前端据此在结论旁提示，而不是换一套结论）
         "stale_bindings": stale,
+        # 规则表 findings（breaking / warn / unclassified）随结论下发：
+        # 前端只渲染，不另起一套判断；`unclassified` 是诚实的盲区刻度。
+        "findings": contract.get("findings") or [],
+        "finding_counts": contract.get("severity") or {},
         "confirmed_by": ("human" if (status == STATUS_CONFIRMED and manually_decided(e))
                          else "code" if status == STATUS_CONFIRMED else ""),
     }
@@ -257,7 +278,8 @@ def evaluate(entry: Dict[str, Any],
 
 def attach(entry: Dict[str, Any],
            bindings: Optional[List[Dict[str, Any]]] = None,
-           bound_ids: Optional[Set[str]] = None) -> Dict[str, Any]:
+           bound_ids: Optional[Set[str]] = None,
+           contract: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """给条目挂上结论，并**用当前事实覆盖**落库的历史判据字段。
 
     覆盖是这一步的关键：`iface_verified` / `evidence_sides` 存的是写库那一刻的代码事实，
@@ -265,7 +287,7 @@ def attach(entry: Dict[str, Any],
     历史值降级为「审计痕迹」而不是结论。
     """
     out = dict(entry or {})
-    v = evaluate(out, bindings, bound_ids)
+    v = evaluate(out, bindings, bound_ids, contract=contract)
     out["verdict"] = v
     out["state"] = v["state"]
     out["needs_action"] = v["state"] != STATE_CONFIRMED

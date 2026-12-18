@@ -31,7 +31,12 @@
 # （便于增量迁移）。
 #
 # 字段说明（stage_catalog 每个阶段）：
-#   id / name / label / kind(doc|multi_doc|claude_code|shell) / execution_mode(self|shell)
+#   id / name / label / kind(doc|multi_doc|claude_code) / execution_mode(self|shell)
+#     kind 只表达「产出形态 / 用什么执行器」：doc / multi_doc / claude_code；
+#     shell 不是合法 kind（它是 execution_mode 的取值）。校验见 pipeline_service.VALID_STAGE_KINDS。
+#   writes_code          该阶段是否改动代码（用途判定，构建/写码类为 true）。这是判断
+#     「是不是构建阶段」的权威字段，与 kind（执行器类型）、execution_mode（self/shell）正交；
+#     未声明时按 kind==claude_code 兜底（判据唯一实现见 forge/stage_purpose.py）。
 #   provider / model / roles / skills / doc_type / accept_role
 #   acceptance            验收标准清单（注入提示词 + 展示给人工确认）
 #   acceptance_llm        本阶段的「验收方案」：execution_mode / shell_cli / provider / model。
@@ -85,6 +90,13 @@ sdlc:
       # 这个告警是当前唯一能让人看见「结论来自自评」的信号（不阻断，只如实暴露）。
       # 配了真正独立的裁判（另一 provider/model，或 acceptance_llm 走执行器）后告警自然消失。
       strict_evidence: true        # true = met=true 必须给出可定位依据
+    # research「已实现判定」的业务角色 / 意图信号（P1-9 外置）：
+    # 通用层不再硬编码某业务域的角色名，换业务域部署时在此覆盖。缺省用
+    # research_service 内置默认（CORE_ORCHESTRATION_ROLES 等）。
+    # realized_detection:
+    #   core_roles: ["调度任务（定时入口）", "编排服务（拉取→分类→转换→落库）", "数据转换器"]
+    #   outbound_intent_markers: ["履约", "配送单", "生产履约", "推送", "下发", "出站", "推给", "同步至", "同步到"]
+    #   inbound_role_markers: ["拉取", "同步入站", "渠道订单同步"]
     interaction_ledger:
       enabled: true
       gate: true
@@ -110,10 +122,11 @@ sdlc:
       # 收口」——判定要读仓库，仓库没 clone / 文件数超上限时会大量落到「无法判定」。
       gate: true
       # source_stages 不在此写死：由 default_workflow 顺序推导（首阶段产出即清单原料）。
-      # 只有 strict 才判假，且**刻意只给 design 上强拦**（阶段级 `facts_mode` 可覆盖）：
-      #   · plan 写的是概念级引用（「订单侧调支付预扣」），按符号判会把正常业务口径当造假，
-      #     要收紧就在该阶段声明 facts_granularity: concept（只校路径存在）；
-      #   · build 的正文多由执行器产出、常含新建文件，且它已有「构建变更一致性」这道硬门。
+      # `stage_modes` 决定「要不要按清单口径判假」：strict 恒判；其余阶段在 `cite_mode:
+      # enforce` 时也判「文件/行号根本不存在」（2026-12-06 用户口径：全流程严格）。
+      # 注意两档判据的差别——判假看「真不真」，`cite_mode` 还看「够不够定位」：
+      #   · plan 写概念级引用（「订单侧调支付预扣」）时靠 `facts_granularity: concept` 放宽
+      #     符号要求，而不是靠关掉判据；
       # 存量豁免：判定只认**带注入水位线的产出**（那次运行确实拿到过清单）。P0 之前写的、
       # 或当时清单没料时写的产出一律不判——没料不等于造假。误杀可走 accept_refs 带责放行，
       # 留痕在 state 的 code_facts_ack（记 reason / by / 判定计数）。
@@ -125,6 +138,22 @@ sdlc:
       budget_chars: 6000       # 无窗口上限（云端大模型）时投影块的字符上限
       budget_ratio: 0.35       # 有窗口上限时按「代码库现状」预算的比例分摊
       inject_new: true         # 是否投影 ④ 层（上游声明为新增的目标路径，无 ID、不可当既有证据）
+      # ---- 引用完整性（2026-12-06）：与上面的「真伪判定」正交 ----
+      # 判据在 `forge/facts/cites.py`；这里只决定**拦不拦**与**要求哪些形态**。
+      # 背景：上面的判定允许「真文件 + 没行号」，也不看代码块，于是产出可以通篇
+      # 「真路径但行号缺失」或「贴一段看着像的代码」而全绿。用户口径是：
+      # 凡引用代码就必须能定位到 文件 / 相对路径 / 行号，贴出的代码必须真是那段。
+      #   · build 例外（stage_modes 覆盖为 observe）：它的正文多由执行器产出、常含新建
+      #     文件——且引用门禁跑在确认前，沙箱副本的新文件此刻必然不在真实仓库，
+      #     `file_missing` / `no_line` 判据会把「如实报告新建了什么」判成造假
+      #     （实测 4 场景复现）→ 本阶段只记度量不拦；「改动落点与方案一致」由
+      #     changed_files + 契约回归兜底。
+      cite_mode: enforce        # enforce=拦 | observe=只记入度量 | off=完全不做
+      cite_stage_modes: {build: observe}   # {阶段id: enforce|observe|off}；缺省跟随 cite_mode
+      require_path: true        # 引用须给仓库内相对路径（只写文件名 / 类名不合格）
+      require_line: true        # 引用须带行号
+      cite_fences: true         # 代码围栏须标出处，且贴出的首行要与文件该行对得上
+      fence_slack: 20           # 行号漂移容差：±N 行内找到同一段代码 → 报「偏移」并给出真行号
   stage_catalog:
   - id: research
     name: Research · 需求调研
@@ -137,8 +166,11 @@ sdlc:
     # 都不能运行 / 确认 research；人工确认痕跨绑定合并池（任一绑定确认即算确认）。
     # 默认（未声明）为 codebase：只看当前绑定的产出，多绑定互不干扰。
     pending_scope: requirement
-    provider: vllm
-    model: chat
+    # 声明式能力开关：剔除「自问自答」型待确认项（正文已给结论却重复提问的项，
+    # P1-9 声明化：自定义流程替换 research 后声明此项即可继承）。
+    pending_self_answer_cleanup: true
+    provider: ollama
+    model: qwen3:30b-a3b
     # 断言级自查（最小 loop 的 R2）：R1 起草后，用代码库事实断言表对结论逐条核对
     # （支持/推断/无依据）。只核对不改写，核对表追加到草稿末尾。默认关，灰度量。
     assertion_loop: false
@@ -182,12 +214,12 @@ sdlc:
     label: 规划
     kind: doc
     execution_mode: self
-    provider: vllm
+    provider: ollama
     # 规划要判「规模档位（Epic/Feature/BugFix）」与「现状/缺口」——这是纯推理判断，
     # 用免思考档（chat-nothink）时模型倾向于顺着模板填空，规模评估与缺口结论经常
     # 与调研事实脱节。改用思考档（chat）；代价是单次耗时上升，若逼近执行器 wall
     # 上限（FORGE_EXECUTOR_TIMEOUT=1800s）可改回 chat-nothink 并同步放宽超时。
-    model: chat
+    model: qwen3:30b-a3b
     roles:
     - product_designer
     skills:
@@ -221,8 +253,8 @@ sdlc:
     label: 设计
     kind: multi_doc
     execution_mode: self
-    provider: vllm
-    model: chat
+    provider: ollama
+    model: qwen3:30b-a3b
     roles:
     - code_analyst
     - system_architect
@@ -294,6 +326,21 @@ sdlc:
     - 改动与技术方案一致，未擅自扩大范围
     - 关键逻辑有注释或单测支撑
     - 当绑定多个代码库时，跨系统交互的代码实现须与台账「已确认」契约条目一致；构建中新发现的契约冲突须以「- [ ] 契约修订：[C-xx] <冲突说明>」列入待确认事项，不得静默偏离已确认契约
+    # 章节契约（build 是六个内置阶段中此前唯一没有的）：执行器正文完全自由发挥时，
+    # 「改了什么、验了什么」无固定落点，人确认时只能通篇翻。最小两章，骨架在
+    # config/stage_content/build.prompt.md（骨架只在阶段提示词一处，红线 27）。
+    required_sections:
+    - id: change_summary
+      match: 构建变更说明|变更说明|改动说明
+      guidance: 缺「构建变更说明」章节：逐文件列出本次新增 / 修改 / 删除及每处改动的目的，与变更文件清单互为人读对照
+    - id: verify_result
+      match: 验证结果|构建验证|自检结果
+      guidance: 缺「验证结果」章节：记录本地构建 / 编译验证的命令与结果（通过 / 失败原因）；无法验证时如实说明验不了的原因，不得编造通过
+    # 阶段级超时覆盖（runners_shell 三层：阶段定义 > FORGE_EXECUTOR_* env > 默认）：
+    # build 挂 5 个技能、要装依赖 + 编译，是全流程最长阶段，全局 1800s 对它偏紧；
+    # 而把全局值调大又会让失控的轻量阶段空等。各阶段按需声明即可。
+    exec_timeout: 3600
+    idle_timeout: 900
     confirm_without_run: true
     shell_cli: claude
     # 本阶段产出会改动代码 → 确认前跑「契约回归核验」：把台账确认时的接口快照与当前代码
@@ -305,8 +352,11 @@ sdlc:
     label: 评审
     kind: multi_doc
     execution_mode: self
-    provider: vllm
-    model: chat
+    # 声明式能力开关（run_stage 按 flag 触发，不按 stage_id 硬编码）：
+    # 运行前从绑定代码库采集「整条分支 + 需求关键词」评审范围（P1-9 声明化）。
+    review_scope: true
+    provider: ollama
+    model: qwen3:30b-a3b
     roles:
     - static_reviewer
     - business_reviewer
@@ -364,8 +414,11 @@ sdlc:
     label: 测试
     kind: multi_doc
     execution_mode: self
-    provider: vllm
-    model: chat
+    # 声明式能力开关：草稿保存前在真实代码库执行自动化测试、采集客观证据
+    # （P1-9 声明化：自定义流程替换 test 后声明此项即可继承）。
+    objective_verify: true
+    provider: ollama
+    model: qwen3:30b-a3b
     roles:
     - test_architect
     - test_executor_webview
@@ -381,8 +434,8 @@ sdlc:
     acceptance:
     - 已基于规划 + 方案产出测试用例 / 测试计划
     - 测试计划覆盖核心业务分支与边界
-    - 已执行自动化测试并产出执行报告
-    - 通过率达标，阻塞项已记录
+    - 已产出执行报告：有真实执行记录时给出执行用例数与通过率，无执行记录时如实标注「未执行」并说明它对发布判断的影响
+    - 通过率达标（有真实执行记录时）；无执行记录时须如实标注未执行、不得编造通过率，阻塞项已记录
     - 当绑定多个代码库时，测试用例已覆盖台账「已确认」的跨系统契约条目（接口 / 消息 / 共享存储 / 定时任务），其边界与异常（超时 / 幂等补偿）已纳入
     required_sections:
     - id: use_cases

@@ -1,13 +1,12 @@
 """forge · 共享依赖（认证 / 会话缓存 / 公开用户视图），供各 router 复用"""
 import logging
 import time
-from typing import Optional, Dict, Any
+from typing import Dict
 
 from fastapi import Request, HTTPException
 
-from .. import auth as auth_mod
 from ..stage_store import record_id_to_str
-from .state import orchestrator, state, db, run_manager
+from .state import db
 
 logger = logging.getLogger(__name__)
 

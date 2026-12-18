@@ -51,6 +51,7 @@ probe_file.txt
 
 # 测试与编辑器缓存
 .pytest_cache/
+.coverage
 .idea/
 .DS_Store
 *.bak

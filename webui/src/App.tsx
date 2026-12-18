@@ -16,7 +16,6 @@ import { StageOverrideDialog } from "./components/StageOverrideDialog";
 import { SystemCapsuleBar, type SystemStatus } from "./components/SystemCapsuleBar";
 import { CreateRequirementDialog } from "./components/CreateRequirementDialog";
 import { RequirementEditDialog } from "./components/RequirementEditDialog";
-import { ClarificationPanel } from "./components/ClarificationPanel";
 import { UserManagementDialog } from "./components/UserManagementDialog";
 import { Login } from "./components/Login";
 import { FullscreenReaderDialog } from "./components/dialogs/FullscreenReaderDialog";
@@ -43,7 +42,7 @@ import { useRequirementLock } from "./hooks/useRequirementLock";
 import { useStageActions } from "./hooks/useStageActions";
 import { useRequirementActions } from "./hooks/useRequirementActions";
 import { useStages } from "./hooks/useStages";
-import { useIsMobile } from "./hooks/useIsMobile";
+import { useIsMobile, useIsWide } from "./hooks/useIsMobile";
 import { connectStageRun } from "./lib/sse";
 import { ledgerEntryVisible } from "./lib/ledgerVisibility";
 import { deriveStageState } from "./lib/stageState";
@@ -72,13 +71,13 @@ function AppInner() {
   } = useRequirements();
   // ---- 供应商 / 模型 / 需求摘要（抽入 useProviders hook）----
   const {
-    providers, setProviders,
+    providers,
     executors, selfLabel,
     executorModels, loadExecutorModels,
-    defaultProvider, setDefaultProvider,
-    provider, setProvider,
+    defaultProvider,
+    provider,
     model,
-    modelsByProvider, setModelsByProvider,
+    modelsByProvider,
     summaries, setSummaries,
     refreshMeta,
   } = useProviders({ push });
@@ -114,6 +113,9 @@ function AppInner() {
   // 正在切换到的需求 id：点击后立刻给侧栏卡片一个加载态（阶段总览要 100~300ms 才回来，
   // 期间旧卡片仍是选中样式会让用户以为点击没生效，只能再点一次）。
   const [pendingSelectId, setPendingSelectId] = useState<string | null>(null);
+  // 首页「待我处理」直达阶段：切换需求的同时记住要落到的阶段 id，
+  // 等阶段总览加载完（loading → false）再定位，否则会被 useStages 的重置覆盖。
+  const [pendingFocusStage, setPendingFocusStage] = useState<string | null>(null);
   const pendingEnteredLoadingRef = useRef(false);
   const summaryIds = useMemo(() => summaries.map((s) => s.id), [summaries]);
   const codebaseNamesById = useAllCodebaseNames(summaryIds, cbBadgeKey);
@@ -144,7 +146,7 @@ function AppInner() {
 
   // ---- 阶段总览（stages / content / 评审范围 / 编辑态 / 加载态 / 刷新）抽入 useStages hook ----
   const {
-    stages, content, codebaseStatuses, pipelineHealth, reviewScope, viewingStage, editingStage, editingDirty, loading,
+    stages, content, codebaseStatuses, pipelineHealth, reviewScope, viewingStage, editingStage, loading,
     editingStateRef, setStages, setContent, setCodebaseStatuses, setPipelineHealth, setReviewScope,
     setViewingStage, setEditingStage, setEditingDirty, setLoading,
     loadRequirement, refreshStages, gateGuide, handleSwitch,
@@ -175,6 +177,9 @@ function AppInner() {
   // 窄屏（<768px）：侧栏从 300px 常驻列改为「56px 细轨 / 浮层抽屉」，否则详情页主区只剩 32px，
   // 顶部环节工具条的 shrink-0 段会把页面撑出横向滚动（实测 390 → 544px）。
   const isMobile = useIsMobile();
+  // 三栏（侧栏 300 + 主区 + 右栏 212）需要 ≥1024：768–1023 强行三栏会把主区压到 256–468px，
+  // 卡片标题逐字竖排、操作条折 4 行（实测 768 宽）。右栏在该区间不渲染，用顶部前后环节按钮导航。
+  const isWide = useIsWide();
 
   // 左侧需求列表收起态：默认收起（桌面端首屏也收成 56px 细轨，让首页看板占满宽度），
   // 用户可手动展开 / 收起；窄屏强制收起。collapsed=true 即细轨。
@@ -323,19 +328,32 @@ function AppInner() {
     if (pendingEnteredLoadingRef.current) {
       pendingEnteredLoadingRef.current = false;
       setPendingSelectId(null);
+      // 首页「待我处理」带来的定位：总览就绪后落到卡点阶段（先清标记防重复定位）
+      if (pendingFocusStage) {
+        setViewingStage(pendingFocusStage);
+        setPendingFocusStage(null);
+      }
     }
-  }, [pendingSelectId, loading]);
+  }, [pendingSelectId, loading, pendingFocusStage]);
 
 
   // 侧栏 / 首页 / 命令面板统一的「切换需求」入口：先落一个"切换中"标记再真正加载。
   // 点击立刻有反馈（卡片转圈 + 高亮），不用等下一条加载链路回来才知道点中了；
   // 重复点同一需求直接忽略——否则会白跑一次 git 采集（评审范围）。
-  const handleSelectRequirement = useCallback((id: string) => {
-    if (id === selectedId) return;
+  const handleSelectRequirement = useCallback((id: string, focusStage?: string | null) => {
+    // 窄屏抽屉：选中即收起。否则点完需求抽屉还盖在主区上，用户必须再手动找一次「<」，
+    // 「点了没反应」的观感就是这么来的（抽屉模式与桌面常驻侧栏是两种交互，不能共用收起逻辑）。
+    if (isMobile) setSidebarCollapsed(true);
+    if (focusStage) setPendingFocusStage(focusStage); else setPendingFocusStage(null);
+    if (id === selectedId) {
+      // 同一需求重复点「待我处理」：不重载，直接定位到卡点阶段
+      if (focusStage) setViewingStage(focusStage);
+      return;
+    }
     pendingEnteredLoadingRef.current = false;
     setPendingSelectId(id);
     void loadRequirement(id);
-  }, [selectedId, loadRequirement]);
+  }, [selectedId, loadRequirement, isMobile]);
 
   // 回到工作台概览：清掉选中态回到首页看板。
   // 「选中需求」是单向的——点开需求后必须有显式入口才能回到概览页（顶栏 F / 侧栏看板图标）。
@@ -356,7 +374,7 @@ function AppInner() {
   const {
     ledger, setLedger,
     ledgerOpen, setLedgerOpen,
-    ledgerBusy, setLedgerBusy,
+    ledgerBusy,
     refreshLedger,
     handleConfirmLedgerItem,
     handleReingestLedger,
@@ -372,6 +390,7 @@ function AppInner() {
     handleDismissCandidate,
     handleSetScope,
     handleScanUnregistered,
+    handleDecideUnregistered,
   } = useLedger({ selectedId, currentCodebaseId, push, refreshStages });
 
   // 回收站：归档是软删，必须有 UI 入口把需求找回来，否则等于数据丢失
@@ -469,10 +488,10 @@ function AppInner() {
   const {
     runningStage, setRunningStage,
     runningStageIds,
-    streamText, setStreamText,
+    streamText,
     streamBanners,
-    streamThought, setStreamThought,
-    thoughtStage, setThoughtStage,
+    streamThought,
+    thoughtStage,
     exemption, setExemption,
     sectionFill, setSectionFill,
     gateFix, setGateFix,
@@ -536,6 +555,7 @@ function AppInner() {
     refreshMeta,
     refreshLedger,
     gateGuide,
+    openLedger: () => setLedgerOpen(true),
   });
 
   // 需求占用：选中需求期间低频轮询「谁在跑」（锁是别人在自己机器上抢的，本浏览器
@@ -749,7 +769,8 @@ function AppInner() {
   // 1. **问对通道**：前端订阅的是 Agent 任务通道，判据就必须是
   //    `GET /api/agent/tasks/active`。早先问的是本机 `run_manager` 的
   //    `/api/stage/run/{stage}/status`——它答的是「旧的本地执行通道有没有会话」，
-  //    与前端能订阅的东西互不可见：要么永远判「没在跑」（该续看的续不上），
+  //    与前端能订阅的东西互不可见（后端 /status 现已改为只读 Agent 任务表，旧通道已下线）：
+  //    要么永远判「没在跑」（该续看的续不上），
   //    要么判「在跑」却连不上（本地会话根本没有 Agent 任务）。后者的收尾刷新会改掉
   //    本 effect 的依赖（stages → followStage 身份），于是再次进入本 effect，成环。
   // 2. **不依赖 followStage 身份**：它依赖 stages，每次 refreshStages 都是新函数，
@@ -834,6 +855,8 @@ function AppInner() {
         inProgressCount={inProgressCount}
         pendingCount={pendingTotal}
         onBackToOverview={selectedId ? handleBackToOverview : undefined}
+        // 窄屏抽屉的展开入口（桌面由顶栏 CSS 隐藏，常驻侧栏自带展开）。断点与 useIsMobile 同为 767px。
+        onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
       />
 
       {/* 控制面实例的能力提示：顶部一条，所有执行入口由此统一禁用 / 隐藏。
@@ -885,7 +908,7 @@ function AppInner() {
         {/* 主区是单一滚动容器：产出与卡片内容统一在这一层滚动，避免
             「外层 overflow-y-auto + 产出区 max-h-[560px] 内滚」的双层滚动打断阅读位置。
             执行日志面板已按用户要求移除（2026-11-18），命令输出/失败留痕仍在产出区展示。 */}
-        <main className="flex-1 min-w-0 flex flex-col min-h-0 p-4">
+        <main className="flex-1 min-w-0 flex flex-col min-h-0 p-2 sm:p-4">
           <div className="flex-1 min-h-0 overflow-y-auto thin-scroll space-y-4">
           {/* 空态：直接给出「新建 / 浏览已有 / 继续上次」三个出口，而不是一句「请从左侧选择」——
               侧栏默认收成细轨，首屏必须自己给得出入口 */}
@@ -906,6 +929,8 @@ function AppInner() {
               onContinue={handleSelectRequirement}
               // 默认管道区块的一级入口：只有管理员能维护系统内置阶段的内容模板
               onOpenStageTemplates={authUser?.role === "admin" ? openTemplateAdmin : undefined}
+              // 门禁有效性卡（2026-12-01 产品拍板的效果度量落点）：仅管理员，数据来自 /api/effect-metrics
+              showGateMetrics={authUser?.role === "admin"}
             />
           )}
 
@@ -918,7 +943,7 @@ function AppInner() {
                   系统胶囊常驻但只占中间弹性区（可横向滚动，不再把整条撑折行）。
                   所有图标按钮都带 title，键盘与读屏仍能拿到被压缩掉的文字信息。 */}
               {stages.length > 0 && (
-                <div className="flex items-center gap-2 rounded-xl border border-border bg-card shadow-sm px-2.5 py-1.5 min-w-0">
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-card shadow-sm px-2.5 py-1.5 min-w-0 sm:flex-nowrap">
                   {/* 段 1：环节上下文（上一 / 当前 / 下一 + 状态 + 序号），整体不收缩 */}
                   <div className="flex items-center gap-1 shrink-0">
                     {prevStage ? (
@@ -963,10 +988,11 @@ function AppInner() {
                     )}
                   </div>
 
-                  <span className="h-4 w-px bg-border shrink-0" aria-hidden="true" />
+                  <span className="hidden h-4 w-px bg-border shrink-0 sm:block" aria-hidden="true" />
 
-                  {/* 段 2：系统上下文（常驻可见、宽度弹性、内部横向滚动） */}
-                  <div className="flex-1 min-w-0">
+                  {/* 段 2：系统上下文（常驻可见、宽度弹性、内部横向滚动）。
+                      窄屏独占一行（basis-full）：与环节段挤在同一行时只剩 ~70px，胶囊会被截成「✓ fo」。 */}
+                  <div className="order-2 min-w-0 flex-1 basis-full sm:order-none sm:basis-auto">
                     <SystemCapsuleBar
                       codebases={codebases}
                       currentCodebaseId={currentCodebaseId}
@@ -995,17 +1021,20 @@ function AppInner() {
 
                   {/* 段 3：视图开关（专注模式），与系统操作区分开。
                       刻意不提供「并行阶段切换器」：多阶段并行执行时工作台视图保持固定，
-                      不随运行中的阶段来回跳。各阶段进度只在步骤条 / 卡片的状态徽标上呈现。 */}
-                  <Button
-                    size="icon"
-                    variant={focusMode ? "primary" : "ghost"}
-                    className="h-7 w-7 shrink-0"
-                    onClick={toggleFocusMode}
-                    title={`专注模式（当前${focusMode ? "已开启，点击退出" : "关闭，点击开启"}）：主区只显示当前阶段产出，自动收起需求列表、隐藏流程进度`}
-                    aria-label="切换专注模式"
-                  >
-                    <Focus className="h-3.5 w-3.5" />
-                  </Button>
+                      不随运行中的阶段来回跳。各阶段进度只在步骤条 / 卡片的状态徽标上呈现。
+                      窄屏：order-1 提前到第一行右端（否则 basis-full 的胶囊会把按钮挤到第三行）。 */}
+                  <div className="order-1 ml-auto shrink-0 sm:order-none sm:ml-0">
+                    <Button
+                      size="icon"
+                      variant={focusMode ? "primary" : "ghost"}
+                      className="h-7 w-7 shrink-0"
+                      onClick={toggleFocusMode}
+                      title={`专注模式（当前${focusMode ? "已开启，点击退出" : "关闭，点击开启"}）：主区只显示当前阶段产出，自动收起需求列表、隐藏流程进度`}
+                      aria-label="切换专注模式"
+                    >
+                      <Focus className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
               )}
 
@@ -1044,17 +1073,6 @@ function AppInner() {
                     />
                   )}
 
-                  {/* intake 澄清轮：正文信息量不足的「标题型需求」，在跑管道前补齐关键事实。
-                      只渲染 pending 状态；answered/skipped 由组件内部返回 null，不占版面。 */}
-                  <ClarificationPanel
-                    requirement={selectedRequirement}
-                    onSaved={(updated) => {
-                      setRequirements((prev) =>
-                        prev.map((r) => (r.id === updated.id ? { ...r, clarification: updated.clarification } : r)));
-                      push("澄清已保存，会补充进各阶段", "ok");
-                    }}
-                  />
-
                   {activeStage ? (
                     <>
                   {/* 当前阶段产出 —— 看板主体，置顶优先占据视口 */}
@@ -1076,6 +1094,8 @@ function AppInner() {
                     // 反思闭环：改进重跑（F2/F7，依据上一轮反思差分反馈重跑）+ 重新反思（F5，仅重跑反思不清迭代）
                     onReRunFix={() => handleRun(activeStage.id, "reflection_fix")}
                     onReReflect={() => handleReReflect(activeStage.id)}
+                    // 台账门禁 / 契约回归拦截时的可点出口：直接打开台账面板
+                    onOpenLedger={() => setLedgerOpen(true)}
                     reReflecting={reReflecting === activeStage.id}
                     onSave={(c) => handleSave(activeStage.id, c)}
                     onFullscreen={handleViewDoc}
@@ -1156,7 +1176,7 @@ function AppInner() {
             撑宽、数据回来再被挤回去（一次点击抖两下），且用户完全看不到"进度正在来"。
             流程编排不合法时整栏收起（2026-11-18 用户要求）：此时"流程进度"要么没阶段可显示，
             要么显示的是被静默收敛过的残缺链路，两种都会误导用户——主区已有唯一的问题卡片。 */}
-        {selectedId && !focusMode && !isMobile && !pipelineInvalid && (
+        {selectedId && !focusMode && isWide && !pipelineInvalid && (
           stages.length > 0 ? (
             <StageStepper
               stages={stages}
@@ -1220,6 +1240,7 @@ function AppInner() {
           onDismissCandidate: handleDismissCandidate,
           onSetScope: handleSetScope,
           onScanUnregistered: handleScanUnregistered,
+          onDecideUnregistered: handleDecideUnregistered,
         }}
       />
 

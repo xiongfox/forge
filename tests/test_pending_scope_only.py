@@ -9,6 +9,7 @@
 拍板，静默丢弃等于把缺口藏了。两条边界都在这里守住。
 """
 
+from forge.stage_constants import is_placeholder_pending_item
 from forge.pending.pending_extract import PendingExtractMixin, is_scope_only_item
 
 
@@ -75,3 +76,40 @@ class TestDerivePendingItems:
         items = PendingExtractMixin.derive_pending_items(DOC)
         flagged = [i for i in items if i.get("source_section") == "confirmed"]
         assert any("IAfterSaleProvideRpcService" in i["text"] for i in flagged)
+
+
+# ---------------------------------------------------------------------------
+# 否定式占位项：`- [ ] 无` 不是决策点，用户点确认确认不出任何结论（2026-12-12 截图）
+# ---------------------------------------------------------------------------
+class TestPlaceholderPendingItem:
+    def test_judge_table(self):
+        for text in ("无", "暂无", "N/A", "n/a", "none", "无（按现状实现）", "无待确认事项",
+                     "暂无待确认事项", "本次无待确认事项", "无需确认", "无须确认",
+                     "无需额外资料", "没有需要确认的问题", "无新增待确认项"):
+            assert is_placeholder_pending_item(text), f"{text} 应为占位"
+        # 反向对照：这些「无 X」是实质内容 / 真实诉求，不能被静默丢弃。
+        for text in ("无关决策", "无字段映射表", "无法确认的字段映射", "无权限访问第三方",
+                     "无接口变更需确认"):
+            assert not is_placeholder_pending_item(text), f"{text} 不应被判占位"
+
+    def test_placeholder_absent_from_derive_and_extract(self):
+        doc = """# 技术方案
+
+## 待确认事项
+
+- [ ] 无
+- [ ] 暂无待确认事项
+- [ ] 扣款接口超时取哪个值
+  - 建议：沿用 5s
+
+## 已确认事项
+
+- [x] 无
+- [x] 不新增 API 端点
+  - 决策意见：沿用现有端点
+"""
+        derived = [i["text"] for i in PendingExtractMixin.derive_pending_items(doc)]
+        assert derived == ["扣款接口超时取哪个值", "不新增 API 端点"]
+        assert "无" not in [i["text"] for i in PendingExtractMixin.extract_pending_items(
+            doc, include_checked=True)]
+        assert "无" not in [i["text"] for i in PendingExtractMixin.extract_confirmed_items(doc)]

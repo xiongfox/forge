@@ -165,24 +165,51 @@ def test_codebuddy_probe_parses_help_and_merges_custom_models(monkeypatch, tmp_p
     assert "fast-model" in ids
 
 
+def test_codebuddy_probe_includes_default_model_missing_from_help(monkeypatch, tmp_path):
+    """账号可用模型与 help 清单不一致时，默认模型仍要出现在下拉里。
+
+    2026-12-17 实测：help 列 hy4-preview，账号侧却只支持 hy4flash-free；如果探测
+    只返回 help 候选，用户选过别的模型后就再也选不回默认，只能清空选择。
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    stub = _write_stub(tmp_path, "codebuddy", f"print({_HELP_LIKE!r})\n")
+    monkeypatch.setenv("FORGE_CLI_CODEBUDDY_BIN", stub)
+
+    r = asyncio.run(list_executor_models("codebuddy"))
+    ids = [m["id"] for m in r["models"]]
+    assert "hy4flash-free" in ids
+    assert r["models"][ids.index("hy4flash-free")]["source"] == "default"
+    assert ids.index("hy4flash-free") < ids.index("fast-model")
+    assert "账号实际可用模型" in r["hint"]
+
+
 def test_probe_is_cached_until_refresh(monkeypatch, tmp_path):
-    """缓存必须真的省掉 fork：否则每次打开阶段卡片都跑一次 --help。"""
+    """缓存必须真的省掉 fork：否则每次打开阶段卡片都跑一次 --help。
+
+    只计 `--help`（模型清单探测）调用次数：登录态探测是独立缓存（只缓存正向结果），
+    不能和清单缓存混在一起断言。
+    """
     counter = tmp_path / "calls.txt"
     stub = _write_stub(
         tmp_path, "codebuddy",
-        f"import pathlib\np = pathlib.Path({str(counter)!r})\n"
-        "p.write_text((p.read_text() if p.exists() else '') + 'x')\n"
+        "import sys, pathlib\n"
+        f"p = pathlib.Path({str(counter)!r})\n"
+        "with p.open('a') as f:\n"
+        "    f.write('h\\n' if '--help' in sys.argv else 'p\\n')\n"
         f"print({_HELP_LIKE!r})\n",
     )
     monkeypatch.setenv("FORGE_CLI_CODEBUDDY_BIN", stub)
     monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
 
+    def _help_calls() -> int:
+        return counter.read_text().splitlines().count("h")
+
     asyncio.run(list_executor_models("codebuddy"))
     asyncio.run(list_executor_models("codebuddy"))
-    assert counter.read_text() == "x"          # 第二次命中缓存，没有再 fork
+    assert _help_calls() == 1               # 第二次命中缓存，没有再 fork --help
 
     asyncio.run(list_executor_models("codebuddy", refresh=True))
-    assert counter.read_text() == "xx"         # refresh 强制重探
+    assert _help_calls() == 2               # refresh 强制重探
 
 
 def test_trae_probe_reads_models_json(monkeypatch, tmp_path):
@@ -249,8 +276,8 @@ def test_native_executor_passes_selected_model(monkeypatch, tmp_path):
     assert argv[argv.index("--model") + 1] == "deepseek-v4-pro"
 
 
-def test_native_executor_omits_model_when_empty(monkeypatch, tmp_path):
-    """留空 = 用 CLI 自身默认模型，此时不该出现空的 --model。"""
+def test_native_executor_uses_default_model_when_empty(monkeypatch, tmp_path):
+    """没选模型时用描述符默认模型（codebuddy 免费模型 hy4flash-free），仍显式传 --model。"""
     argv_file = _capture_argv(tmp_path, "codebuddy")
     monkeypatch.setenv("FORGE_CLI_CODEBUDDY_BIN", str(tmp_path / "codebuddy"))
 
@@ -258,6 +285,19 @@ def test_native_executor_omits_model_when_empty(monkeypatch, tmp_path):
         "codebuddy", str(tmp_path), "任务", [], {}, "", edit_files=False))
 
     argv = json.loads(open(argv_file, encoding="utf-8").read())
+    assert argv[argv.index("--model") + 1] == "hy4flash-free"
+
+
+def test_native_executor_omits_model_when_empty_and_no_default(monkeypatch, tmp_path):
+    """没有描述符默认模型的执行器（trae）：留空 = 用 CLI 自身默认模型，不追加 -m。"""
+    argv_file = _capture_argv(tmp_path, "traecli")
+    monkeypatch.setenv("FORGE_CLI_TRAE_BIN", str(tmp_path / "traecli"))
+
+    _drain(RunnersShellMixin()._run_shell_stream(
+        "trae", str(tmp_path), "任务", [], {}, "", edit_files=False))
+
+    argv = json.loads(open(argv_file, encoding="utf-8").read())
+    assert "-m" not in argv
     assert "--model" not in argv
 
 

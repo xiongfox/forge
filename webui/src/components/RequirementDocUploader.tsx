@@ -8,8 +8,8 @@ import { Button } from "./ui";
 import { cn, fmtSize } from "../lib/utils";
 import { fileToMarkdown, getExt } from "../lib/docConvert";
 
-export const DOC_ACCEPT = ".md,.markdown,.txt,.csv,.json,.jsonc,.docx,.pdf";
-export const DOC_MAX_BYTES = 20 * 1024 * 1024;
+const DOC_ACCEPT = ".md,.markdown,.txt,.csv,.json,.jsonc,.docx,.pdf";
+const DOC_MAX_BYTES = 20 * 1024 * 1024;
 const ALLOWED_EXT = new Set(["md", "markdown", "txt", "csv", "json", "jsonc", "docx", "pdf"]);
 const MAX_FILES = 8;
 

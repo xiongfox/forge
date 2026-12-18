@@ -12,6 +12,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA_DIR="${ROOT}/data"
 mkdir -p "${DATA_DIR}"
+LOG_DIR="${ROOT}/logs"
+mkdir -p "${LOG_DIR}"
 
 # 加载本地环境变量（.env 含 FORGE_LLM_KEY 等密钥，已被 .gitignore 排除）。
 # set -a 使 source 的变量自动 export，供 run_forge.py / run_litellm.py 继承。
@@ -125,16 +127,16 @@ else
   "${ROOT}/.venv/bin/python" "${ROOT}/run_litellm.py" \
     --config "${ROOT}/config/litellm_config.yaml" \
     --port "${LITELLM_PORT}" --host "${LITELLM_HOST}" \
-    > "${ROOT}/litellm.log" 2>&1 &
+    > "${LOG_DIR}/litellm.log" 2>&1 &
   # 就绪探测（最多 ~30s）：不阻断后续组件（forge 调用时才连代理，此处只做状态提示）
   for _ in $(seq 1 60); do
     [ "$(litellm_health)" = "200" ] && break
     sleep 0.5
   done
   if [ "$(litellm_health)" = "200" ]; then
-    echo "    LiteLLM 就绪：http://127.0.0.1:${LITELLM_PORT}（日志 ${ROOT}/litellm.log）"
+    echo "    LiteLLM 就绪：http://127.0.0.1:${LITELLM_PORT}（日志 ${LOG_DIR}/litellm.log）"
   else
-    echo "    ⚠️ LiteLLM 未就绪，请查看日志：${ROOT}/litellm.log"
+    echo "    ⚠️ LiteLLM 未就绪，请查看日志：${LOG_DIR}/litellm.log"
   fi
 fi
 
@@ -146,12 +148,12 @@ echo "==> 启动 forge 后端（默认 :8011，本地 DB 直连）"
 cd "${ROOT}"
 no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost" \
 FORGE_PORT=8011 "${ROOT}/.venv/bin/python" run_forge.py \
-  > "${ROOT}/forge.log" 2>&1 &
+  > "${LOG_DIR}/forge.log" 2>&1 &
 
 # 4) 启动前端工程（Vite 开发服务器，后台运行，日志写入 webui.log）
 echo "==> 启动前端工程（Vite 开发服务器，默认 :5173，Node $("${NODE_BIN}/node" -v 2>/dev/null || echo 'n/a')）"
 cd "${ROOT}/webui"
-"${NPM}" run dev > "${ROOT}/webui.log" 2>&1 &
+"${NPM}" run dev > "${LOG_DIR}/webui.log" 2>&1 &
 
 # 5) 本地执行节点自举 + 常驻（前端已全量走任务通道，必须有节点在拉任务，
 #    否则点「运行」只会把任务留在 pending、界面毫无动静）。
@@ -159,21 +161,21 @@ cd "${ROOT}/webui"
 # 自举失败不能让 start.sh 在 set -e 下静默退出——必须显眼告警，否则又是「点了没反应」。
 echo "==> 自举并拉起本地执行节点（forge-agent）"
 cd "${ROOT}"
-if "${ROOT}/.venv/bin/python" -m forge_agent.bootstrap_local >> "${ROOT}/agent.log" 2>&1; then
+if "${ROOT}/.venv/bin/python" -m forge_agent.bootstrap_local >> "${LOG_DIR}/agent.log" 2>&1; then
   # 节点连本地 8011 同样不能走 HTTP 代理（同后端直连口径）。
   no_proxy="127.0.0.1,localhost" NO_PROXY="127.0.0.1,localhost" \
-    "${ROOT}/.venv/bin/python" -m forge_agent.__main__ >> "${ROOT}/agent.log" 2>&1 &
-  echo "    ✅ 本地执行节点已拉起，日志：${ROOT}/agent.log"
+    "${ROOT}/.venv/bin/python" -m forge_agent.__main__ >> "${LOG_DIR}/agent.log" 2>&1 &
+  echo "    ✅ 本地执行节点已拉起，日志：${LOG_DIR}/agent.log"
 else
-  echo "    ⚠ 本地执行节点自举失败 —— 点「运行」的任务会停在 pending，详见 ${ROOT}/agent.log" >&2
+  echo "    ⚠ 本地执行节点自举失败 —— 点「运行」的任务会停在 pending，详见 ${LOG_DIR}/agent.log" >&2
 fi
 
 echo "==> 启动完成。"
 echo "    SurrealDB 日志  ：${DATA_DIR}/surreal.log"
-echo "    LiteLLM 日志   ：${ROOT}/litellm.log"
-echo "    forge 后端日志  ：${ROOT}/forge.log"
-echo "    前端工程日志    ：${ROOT}/webui.log"
-echo "    执行节点日志    ：${ROOT}/agent.log"
+echo "    LiteLLM 日志   ：${LOG_DIR}/litellm.log"
+echo "    forge 后端日志  ：${LOG_DIR}/forge.log"
+echo "    前端工程日志    ：${LOG_DIR}/webui.log"
+echo "    执行节点日志    ：${LOG_DIR}/agent.log"
 echo "    前端访问地址    ：http://127.0.0.1:5173/"
 echo "    LiteLLM 网关    ：http://127.0.0.1:${LITELLM_PORT}/"
 echo "    停止：bash ${ROOT}/stop.sh（stop.sh status 可先看谁在跑；也可只停单个组件，如 bash stop.sh agent）"

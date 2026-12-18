@@ -11,7 +11,7 @@ import asyncio
 
 import pytest
 
-from forge.stage_context import StageContext, StageContextMixin, RunState
+from forge.stage_context import StageContext, StageContextMixin
 
 
 def test_unbound_run_falls_back_to_loose_state():
@@ -148,17 +148,3 @@ def test_mixin_lazily_provides_ctx():
     f = Foo()
     assert isinstance(f.ctx, StageContext)
     assert f.ctx is f.ctx
-
-
-def test_run_state_clear_slot_only_touches_given_codebase():
-    rs = RunState(requirement_id="r")
-    rs.build_changes["A"] = {"a": 1}
-    rs.build_check["A"] = {"a": 1}
-    rs.test_check["A"] = {"a": 1}
-    rs.build_check["B"] = {"b": 1}
-
-    rs.clear_slot("A")
-
-    assert rs.build_changes == {}
-    assert rs.test_check == {}
-    assert rs.build_check == {"B": {"b": 1}}

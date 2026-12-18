@@ -7,8 +7,9 @@ forge 原先只支持 Claude Code 一种执行器，命令拼装 / 环境注入 
                 工具授权参数怎么拼（`--allowedTools` / `--allowed-tools` / `--allowed-tool`）、
                 最终正文怎么拿（stream-json 的 result 事件 / 纯 stdout / 落文件）
     环境注入 —— 是否把代理地址注入成 `ANTHROPIC_*`（claude 系，经 LiteLLM 统一路由）、
-                注入成该 CLI 自己的端点变量（codebuddy 的 `CODEBUDDY_BASE_URL`，需显式
-                开启 `use_gateway`）、还是完全交给 CLI 自身的登录态与模型配置
+                注入成该 CLI 自己的端点变量（codebuddy 的 `CODEBUDDY_BASE_URL`，需
+                `use_gateway` 开启；codebuddy 默认 native 用免费模型 hy4flash-free）、
+                还是完全交给 CLI 自身的登录态与模型配置
     事件解析 —— stream-json 事件形状各 CLI 不同，统一交给 cli_parsers 归一化
 
 新增执行器只要在 `EXECUTORS` 里加一个描述符即可，runners / prompts / API / 前端下拉
@@ -79,6 +80,10 @@ class CliExecutor:
     readonly_permission_mode: Optional[str] = None
     model_flag: Optional[str] = "--model"
     model_style: str = "raw"                  # raw = 原样传；claude-tier = 只能传档位名
+    # native 模式（未走网关）且页面没显式选模型时的默认模型 ID（CLI 自身命名空间）。
+    # 留空 = 用 CLI 自身默认模型；`executors.yaml` 的 overrides.<id>.model 优先于它。
+    # codebuddy 设为 hy4flash-free：免费模型，只在 CLI 自身账号/端点下可用。
+    native_default_model: str = ""
     extra_args: Tuple[str, ...] = ()          # 恒定追加
     build_args: Tuple[str, ...] = ()           # edit_files=True（build 阶段）追加
 
@@ -89,6 +94,13 @@ class CliExecutor:
     #   none   无法枚举（dsh headless 没有模型参数）
     models_probe: str = "none"
     model_hint: str = ""                      # 拿不到清单 / 只能留空时给用户的说明
+
+    # ---- 本机登录态（native / 不走网关时）----
+    #   none        不做登录态探测
+    #   login_probe 用无效哨兵模型发一次 `-p`：未登录时 CLI 在模型校验前就报
+    #               Authentication required；已登录则返回「模型不存在 + 账号可用列表」。
+    # 产出的登录引导文案由 forge/executor_login.py 统一提供（API / 门禁 / 运行期共用）。
+    auth_probe: str = "none"
 
     # ---- 环境与预算 ----
     env_kind: str = "native"                  # anthropic = 强制走代理；native = 默认用 CLI 自身配置
@@ -103,6 +115,12 @@ class CliExecutor:
     # （机器级开关：同一台机器是否统一走 LiteLLM 是部署属性，不该逐阶段选）。
     # 默认开启（未配置即 true），仅显式 false/0/no/off 关闭——见 gateway_enabled()。
     gateway_env: Dict[str, str] = field(default_factory=dict)
+
+    # 未显式配置 `use_gateway`（executors.yaml 的 overrides.<id>.use_gateway）时的默认取向。
+    # 默认 true = 走 forge 的 LiteLLM 网关（统一出口、模型取 providers.yaml）。
+    # codebuddy 例外（2026-12-17）：其免费模型 hy4flash-free 只在 CodeBuddy 自身端点/账号
+    # 下可用（网关的 providers.yaml 模型清单里没有它）→ 默认 native（不走网关）。
+    gateway_default: bool = True
 
     # 网关开启时 base_url / model / api_key 通过什么通道下发给 CLI：
     #   env           写 gateway_env 指定的环境变量（claude 走 anthropic 分支、codebuddy 走这里）
@@ -229,13 +247,19 @@ class CliExecutor:
 
     @property
     def default_model(self) -> str:
-        """native 执行器使用的模型（来自 executors.yaml 的 `overrides.<id>.model`）。
+        """native 执行器使用的默认模型。
+
+        优先级：`executors.yaml` 的 `overrides.<id>.model`（显式配置，含 "" 清除）
+        > 描述符的 `native_default_model`（产品默认，如 codebuddy 的 hy4flash-free）
+        > 留空（用 CLI 自身默认）。
 
         刻意**不**复用 forge 的「模型别名」：那些是 LiteLLM 别名（chat / qwen3:14b），
-        传给自带账号体系的 CLI 会被当成不存在的模型直接拒绝。留空 = 用 CLI 自身默认，
-        这是最不容易出错的选择。
+        传给自带账号体系的 CLI 会被当成不存在的模型直接拒绝。
         """
-        return str((_load_overrides().get(self.id) or {}).get("model") or "").strip()
+        ov = _load_overrides().get(self.id) or {}
+        if "model" in ov and ov.get("model") is not None:
+            return str(ov.get("model") or "").strip()
+        return str(self.native_default_model or "").strip()
 
     def configured_extra_args(self) -> Tuple[str, ...]:
         """`executors.yaml` 里给该执行器追加的额外参数（版本差异兜底，不改代码）。"""
@@ -268,17 +292,18 @@ class CliExecutor:
         **这是「兼容 forge LLM 配置」的总开关**：开启后该执行器的模型清单、模型名、
         供应商选择全部回到 providers.yaml / LiteLLM 这一套，不再用 CLI 自带账号。
 
-        默认**开启**：统一 LLM 出口，避免各 CLI 用自带账号 / 自带模型导致同一团队
-        产出质量参差（尤其 dsh / trae 的 native 模式模型与局域网模型不一致）。
-        只有明确的假值（`false` / `0` / `no` / `off`，含布尔 False）才关闭——给
-        「已登录且想用自己的账号」留逃生口。claude 无网关能力以外的问题：它
+        未显式配置时取描述符的 `gateway_default`（默认 true）：trae / dsh 默认走网关，
+        统一 LLM 出口；**codebuddy 默认 false（native）**——其免费模型 hy4flash-free
+        只在 CodeBuddy 自身端点/账号下可用，网关的 providers.yaml 模型清单里没有它。
+        显式配置仍可覆盖：`use_gateway: true` 强制回网关，`false` / `0` / `no` /
+        `off`（含布尔 False）关闭。claude 无网关能力以外的问题：它
         `requires_proxy=True`，恒走代理，不看这个开关。
         """
         if not self.supports_gateway:
             return False
         raw = (_load_overrides().get(self.id) or {}).get("use_gateway")
         if raw is None:
-            return True
+            return self.gateway_default
         if isinstance(raw, bool):
             return raw
         return str(raw).strip().lower() not in ("", "0", "false", "no", "off")
@@ -303,6 +328,8 @@ class CliExecutor:
             "model_flag": self.model_flag,
             "models_probe": self.models_probe,
             "model_hint": self.model_hint,
+            # native 模式下未显式选模型时实际使用的模型（codebuddy 为 hy4flash-free）
+            "default_model": self.default_model,
             # 代理接入能力：前端据此决定「模型下拉取 providers.yaml 还是取 CLI 内建清单」
             "supports_gateway": self.supports_gateway,
             "gateway_enabled": self.gateway_enabled(),
@@ -359,13 +386,25 @@ EXECUTORS: Dict[str, CliExecutor] = {
         readonly_permission_mode="bypassPermissions",
         env_kind="native",
         requires_proxy=False,
-        # `codebuddy --help` 的 --model 说明里直接列出当前账号可用的全部模型 ID
-        # （含 models.json 里的 custom-local:*），且随登录态 / 自定义模型变化，是唯一权威来源。
+        # 2026-12-17：默认走 native（不走网关），模型固定选 CodeBuddy 免费模型 hy4flash-free。
+        # hy4flash-free 只在 CodeBuddy 自身账号/端点下可用——网关的 providers.yaml 模型清单
+        # 没有它，走网关会以「未知模型」失败（或退化成别的付费模型）。显式 use_gateway: true
+        # 仍可切回 LiteLLM 代理（需同时接受模型名回到 providers.yaml 命名空间）。
+        gateway_default=False,
+        native_default_model="hy4flash-free",
+        # `codebuddy --help` 给出产物内置的候选模型（含 models.json 的 custom-local:*），
+        # 但**不是账号实际可用集合**：服务端在运行时校验账号，实测 help 里的
+        # hy4-preview 被账号侧以「service info not found」拒绝，账号可用的是
+        # hy4flash-free。探测结果因此只是候选，默认模型必须强制并入下拉（见 executor_models）。
         models_probe="help",
-        model_hint="留空 = 用 CodeBuddy 当前默认模型",
+        # 依赖用户在终端完成 `codebuddy` → `/login`（headless 无法弹登录界面）；
+        # 未登录时模型清单接口会带 auth 状态，供前端在选模型处直接给出登录指引。
+        auth_probe="login_probe",
+        model_hint=("留空 = 用 CodeBuddy 免费模型 hy4flash-free（executors.yaml 的 model 可覆盖）；"
+                    "--help 清单可能与账号实际可用模型不同，以运行时提示为准"),
         # CodeBuddy 官方支持纯环境变量指向自定义端点，且「无需修改 models.json」——
-        # 这是唯一能做到进程级隔离（不污染用户全局 ~/.codebuddy）的接入方式，
-        # forge 的 LiteLLM 代理策略与 providers.yaml 模型目录因此可以原样复用。
+        # 这是唯一能做到进程级隔离（不污染用户全局 ~/.codebuddy）的接入方式；
+        # 仅显式 use_gateway: true 时启用（默认 native 不用）。
         gateway_env={
             "base_url": "CODEBUDDY_BASE_URL",
             "api_key": "CODEBUDDY_API_KEY",
@@ -374,7 +413,7 @@ EXECUTORS: Dict[str, CliExecutor] = {
             # 子任务却仍打官方网关，出现「一部分请求经代理、一部分没经」的静默分裂。
             "small_model": "CODEBUDDY_SMALL_FAST_MODEL",
         },
-        note="使用 CodeBuddy 自身的登录态与模型配置（支持 custom-local:<模型> 自定义模型）",
+        note="使用 CodeBuddy 自身的登录态，默认免费模型 hy4flash-free（不走 LiteLLM 代理）",
     ),
     "trae": CliExecutor(
         id="trae",
@@ -581,10 +620,3 @@ def _load_overrides() -> Dict[str, dict]:
             logger.warning(f"读取 {_EXECUTORS_CONFIG} 失败（忽略覆盖配置）: {e}")
         _overrides_cache = data
         return data
-
-
-def reload_overrides() -> None:
-    """测试 / 热更新用：清空配置缓存与探测结果。"""
-    global _overrides_cache
-    with _overrides_lock:
-        _overrides_cache = None

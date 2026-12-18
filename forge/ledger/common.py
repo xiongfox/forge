@@ -216,7 +216,9 @@ _IFACE_REST_VERB_PATH_RE = re.compile(
     # `POST /api/trade/sync（TradeSyncController.tradeInfoSync）` 括号紧贴路径、
     # 中间没有空格 → 括号注被吃进路径键（`trade/sync（tradesynccontroller…）`），
     # 拿去和代码里的 `@RequestMapping` 比对必然不相等，真实接口被整批判成「代码中查不到」。
-    r"\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+"
+    # 动词必须是**捕获组**：端点身份是 `(path, method)` 二元组，只取路径会让
+    # `GET /pay/pos` 与 `POST /pay/pos` 变成同一个键（假阳 + 假阴同一根因）。
+    r"\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+"
     r"(/[^\s（）()，。、；;,：:？?！!】\"'`]*)", re.I)
 
 _IFACE_REST_PATH_RE = re.compile(

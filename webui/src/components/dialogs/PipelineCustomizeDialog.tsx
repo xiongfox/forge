@@ -60,12 +60,17 @@ type ToastKind = "ok" | "err" | "info";
  * 执行器 / 共享范围 / 技能 / 校验 / 文案只有一份实现（lib/stageForm.ts 供选项契约），
  * 这里只负责把 payload 写进当前需求并刷新流程配置。 */
 
-/** 并行组就地运行的状态文案（与 /api/stage/run/{stage}/status 的取值对齐）。 */
+/** 并行组就地运行的状态文案（与 /api/stage/run/{stage}/status 的任务态取值对齐）。 */
 const GROUP_STATUS_LABEL: Record<string, string> = {
   starting: "启动中",
+  pending: "排队中",
+  claimed: "已认领",
   running: "运行中",
   done: "已完成",
+  failed: "失败",
   error: "失败",
+  cancelled: "已取消",
+  interrupted: "已中断",
   blocked: "被拦下",
   idle: "空闲",
   unknown: "状态未知",

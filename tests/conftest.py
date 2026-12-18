@@ -96,6 +96,8 @@ class MemoryStore:
     # 「反思过期」只有一个写实现：内存替身直接复用 StageStateStore 的方法（它有
     # list_states / _persist，语义一致），避免测试里再写一份会漂移的判定。
     mark_reflection_stale = StageStateStore.mark_reflection_stale
+    # 编辑 / 采纳接口的单记录置标入口：同上复用真实实现（纯 dict 操作，替身安全）。
+    apply_reflection_stale = StageStateStore.apply_reflection_stale
 
     async def delete_stage_state_for_stage(self, requirement_id, stage_id: str) -> int:
         """对齐真实 StageStateStore：删除自定义阶段时级联清理其全部系统产出。"""

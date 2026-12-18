@@ -14,7 +14,7 @@ import { usePlane } from "../lib/plane";
  * 作为兜底（防止配置里误混入 LiteLLM 路由别名 `<供应商key>/<模型>` 这类噪声）。正常配置下
  * 此过滤为 no-op。
  */
-export function filterUsableModels(models: string[] | undefined): string[] {
+function filterUsableModels(models: string[] | undefined): string[] {
   return (models || []).filter((m) => typeof m === "string" && !m.includes("/"));
 }
 

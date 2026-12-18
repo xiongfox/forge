@@ -1,22 +1,20 @@
 """
-forge · 阶段运行后台任务管理器
+forge · 阶段运行后台任务管理器（已下线，仅保留为历史单测工具）
 
-把「阶段执行」与「HTTP 连接」解耦，使阶段运行在客户端断开（页面切换 / 刷新 / 关闭）后仍能
-继续并完成落库：
+⚠️ 生产链路已不再使用本模块：阶段运行统一走 Agent 任务通道
+（`POST /api/agent/tasks` 建任务 → 执行节点 `forge-agent` 认领执行 → 浏览器订阅
+任务事件流）。旧的本地执行通道（`/api/stage/run/{stage}`、`/stream`、`/cancel`）
+已标废弃并返回 410，新的执行链路改动不要再改本文件。
 
-- `StageRunManager` 维护 (requirement_id, stage, codebase_id) → RunSession 的注册表；
-- `start()` 把 `orchestrator.run_stage` 作为独立 asyncio 后台任务启动，运行事件（正文 / 思考 /
-  门禁 / done / error）写入 RunSession 的环形缓冲，并通知订阅者；
-- SSE 端点改为「附加 / 订阅」：客户端断开只关闭该条 SSE 流，后台任务不受影响；草稿由后台任务
-  在 `run_stage` 的 finally 中落库，与连接无关；
-- 重连 / 刷新页面时，前端订阅同一 RunSession，从给定 cursor 补发缓冲事件并实时续看。
+保留原因：`tests/test_stage_run_subscribe.py`、`test_run_recovery.py`、
+`test_stage_fanout.py` 仍以它作为纯内存回归基线。`RequirementLocked` / `lock_message`
+已迁至 `forge/requirement_lock.py`（生产代码引用那一份）。
 
-设计要点：
-- `start()` 的「检查运行中 + 创建会话」关键区段无 await，保证原子，避免并发 POST 同时越过门禁
-  起两条运行（同一需求同一阶段同一系统仍不允许并发执行，沿用旧约束）；多代码库下
-  codebase_id 参与会话键，不同系统可并行运行彼此独立、互不挤占；
-- 后台任务持有 asyncio.Lock（按 key）做防御性串行；
-- 事件缓冲上限默认 5000 条，超出截断最旧，控制内存占用。
+原设计要点（历史参考）：
+- 把「阶段执行」与「HTTP 连接」解耦，使阶段运行在客户端断开后仍能继续并落库；
+- `StageRunManager` 维护 (requirement_id, stage, codebase_id) → RunSession 注册表；
+- `start()` 把 `orchestrator.run_stage` 作为独立 asyncio 后台任务启动；
+- 事件缓冲上限 5000 条，超出截断最旧，控制内存占用。
 """
 
 import asyncio
@@ -24,6 +22,9 @@ import logging
 import time
 from datetime import datetime
 from typing import Dict, Any, Optional, AsyncIterator
+
+from .requirement_lock import RequirementLocked, lock_message  # noqa: F401 - 历史测试经此模块导入
+from .gate_events import GATE_BLOCK_EVENT_TYPES  # noqa: F401 - 拦截事件闭集唯一源
 
 logger = logging.getLogger(__name__)
 
@@ -34,49 +35,11 @@ LOCAL_RUN_LOCK_TTL = 4 * 3600
 _LOCK_RENEW_INTERVAL = 600
 
 
-def lock_message(holder: Dict[str, Any]) -> str:
-    """「谁在什么时候、在哪台机器上占着这个需求」的唯一文案实现。
-
-    为什么单独抽一个函数：这句话有 4 处出口（单机运行 409、Agent 建任务 409、
-    扇出/并行组的 locked 明细、前端占用条），各写一份必然漂移（历史上就出现过
-    「当前在 MacBook-A」与「当前在 本机」两种说法描述同一把锁）。判据与文案都只留一处。
-    """
-    h = holder or {}
-    who = h.get("holder_user") or "其他成员"
-    node = h.get("holder_node") or "尚未被节点认领"
-    stage = h.get("holder_stage") or "任务"
-    since = str(h.get("acquired_at") or "").replace("T", " ")[:19]
-    when = f" 于 {since}" if since else ""
-    return (f"该需求正在执行：{who}{when} 发起「{stage}」，当前在 {node}。"
-            f"同一需求同一时刻只允许一次执行——请等待其结束，"
-            f"或由管理员强制释放占用。")
-
-
-class RequirementLocked(RuntimeError):
-    """需求已被另一次执行占用（跨节点 / 跨通道互斥）。
-
-    为什么不用「返回 (None, existing)」表示：那个返回值表示「本进程里同一阶段已在跑，
-    去订阅它就行」；而锁冲突表示「**别人的**执行占着这个需求，本机无从订阅」——
-    两者的前端处置完全不同（续看 vs 等/强制释放），不能混成同一种结果。
-    """
-
-    def __init__(self, holder: Dict[str, Any] = None):
-        self.holder = holder or {}
-        super().__init__(self.message())
-
-    def message(self) -> str:
-        return lock_message(self.holder)
-
-
 # 会话终态：事件流到此结束，订阅者必须收到「收尾信号」才能触发一次刷新。
 _TERMINAL_STATUSES = ("done", "error", "blocked")
 # 本身就是「收尾信号」的事件类型（前端收到即终止消费）。
-_TERMINAL_EVENT_TYPES = frozenset({
-    "blocked_pending", "interaction_ledger_blocked", "own_pending_blocked",
-    "review_config_required", "review_collect_failed", "review_scope_unconfirmed",
-    # 代码可信门禁：绑定分支与本地检出不一致，未执行即拦截
-    "binding_untrusted",
-})
+# 门禁拦截闭集的唯一权威定义在 forge/gate_events.py。
+_TERMINAL_EVENT_TYPES = GATE_BLOCK_EVENT_TYPES
 
 
 class RunSession:
@@ -238,6 +201,9 @@ class StageRunManager:
         # 需求锁存储：与 agent 通道共用同一个 ForgeDB（单一锁实现）。
         # 未注入（单测 / 文件模式）时不做互斥——此时也没有跨进程并发可言。
         self.forge_db = None
+        # 控制面进程代（boot_id）：由 server 启动时注入，写进持有的需求锁，
+        # 使启动收敛能区分「死进程遗留锁」与「别的活控制面持有的锁」。
+        self.control_boot_id = None
         self.sessions: Dict[str, RunSession] = {}
         self._locks: Dict[str, asyncio.Lock] = {}
 
@@ -474,7 +440,8 @@ class StageRunManager:
             return
         out = await db.acquire_requirement_lock(
             requirement_id, session.lock_task_id, user=user, stage=stage,
-            ttl_seconds=LOCAL_RUN_LOCK_TTL, scope_key=session.lock_scope_key)
+            ttl_seconds=LOCAL_RUN_LOCK_TTL, scope_key=session.lock_scope_key,
+            holder_boot_id=self.control_boot_id)
         if not out.get("acquired"):
             raise RequirementLocked(out.get("holder") or {})
 
@@ -547,12 +514,7 @@ class StageRunManager:
                             # 没有时回落到结构化码（老路径兼容）。
                             failure_detail = ev.get("reason_detail") or None
                             continue
-                        if etype in (
-                            "blocked_pending", "interaction_ledger_blocked",
-                            "own_pending_blocked", "review_config_required",
-                            "review_collect_failed", "review_scope_unconfirmed",
-                            "binding_untrusted",
-                        ):
+                        if etype in GATE_BLOCK_EVENT_TYPES:
                             # 门禁拦截：未真正执行，标记 blocked 后结束本会话。
                             # P0-4：拦截同样要落记录（outcome=blocked，不计入失败率分母）。
                             session.emit(ev)
@@ -603,7 +565,3 @@ class StageRunManager:
                     failure_reason="upstream_error", reason_detail=str(e)[:300],
                     finished_at=datetime.now().isoformat(),
                     **{k: v for k, v in planned.items()})
-
-
-# 全局单例（server 启动时把 orchestrator 注入 self.orchestrator）
-run_manager = StageRunManager()

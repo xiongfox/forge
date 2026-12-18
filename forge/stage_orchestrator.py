@@ -7,7 +7,11 @@ forge · 阶段编排器（Stage Orchestrator）—— 协调器 / 门面
 
 本文件只保留「协调」职责：
   - `StageOrchestrator.__init__`：装配共享资源（llm / forge_db / state / sdlc 配置）；
-  - `run_stage`：阶段运行主入口（门禁 → 运行 → 保存草稿 → token 记录），按 kind 派发给各运行器；
+  - `run_stage`：阶段运行主入口，只保留四段骨架——
+      ① 门禁链（stage_gates.GATE_CHAIN 有序判定对象，按 pipeline/prerun/exec 分段）
+      ② 执行（按 kind 派发给各 runner）
+      ③ 落库前处理（`_apply_post_run_transforms` 显式改写链）
+      ④ 收尾（`_finalize_stage_draft` 落库 + 反思自动修复；token 统计与 ctx 解绑留在本层）
 其余关注点（配置/确认门/提示词/内容/仓库扫描/research 判定/待确认/review/运行引擎/台账/编排）
 已拆到独立模块，由本类多重继承组合——所有 `self.` 语义保持不变，对外公开 API 完全兼容：
 
@@ -25,18 +29,14 @@ forge · 阶段编排器（Stage Orchestrator）—— 协调器 / 门面
 import asyncio
 import logging
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Any, AsyncIterator, List, Optional
 
 from .llm_client import LLMClient
 from .stage_store import StageStateStore, ForgeDB
-from .code_review import (
-    format_code_changes,
-    format_code_changes_multi,
-    REVIEW_STAGE_ID,
-)
 from .stage_constants import _acc_usage
-from .stage_config import StageConfigMixin, RESEARCH_STAGE_ID, BUILD_STAGE_ID, TEST_STAGE_ID, ITERATION_KEY, REFLECTION_STALLED_KEY, SECTION_FILL_KEY, GATE_FEEDBACK_KEY
+from .stage_config import StageConfigMixin, RESEARCH_STAGE_ID, BUILD_STAGE_ID, ITERATION_KEY, REFLECTION_STALLED_KEY, SECTION_FILL_KEY, GATE_FEEDBACK_KEY
 from .stage_gate import StageGateMixin, UpstreamPendingError
 from .stage_prompts import StagePromptsMixin
 from .stage_content import StageContentMixin
@@ -51,6 +51,10 @@ from .ledger import StageLedgerMixin
 from .facts import CodeFactsMixin
 from .stage_pipeline import StagePipelineMixin
 from .stage_context import StageContextMixin
+from .stage_gates import (
+    GateContext, run_checkpoint,
+    CHECKPOINT_PIPELINE, CHECKPOINT_PRERUN, CHECKPOINT_EXEC,
+)
 from .repo_state import unreliable_bindings
 from .ledger.evidence import evidence_line, locate_ref_lines, ref_snippet
 
@@ -58,6 +62,35 @@ logger = logging.getLogger(__name__)
 
 # 供内部 / 其它模块按原路径引用的阶段 id 常量（亦可从 stage_config 直接导入）。
 __all__ = ["StageOrchestrator", "UpstreamPendingError", "RESEARCH_STAGE_ID", "BUILD_STAGE_ID"]
+
+
+@dataclass
+class FinalizeContext:
+    """收尾段（草稿落库 + 落库后处理 + 反思自动修复）的输入快照。
+
+    审查清单第 3 条：把 `run_stage` 的「收尾」拆成独立方法。18 个输入一次性取齐，
+    避免逐个透传把方法签名变成噪声；只读快照——section_fill 合并后的正文是方法内
+    局部变量，不回写主流程（原实现也不回写）。
+    """
+
+    full: str
+    requirement_id: str
+    stage_id: str
+    codebase_id: Optional[str]
+    stage: Dict[str, Any]
+    fix_mode: Optional[str]
+    reflection: Optional[Dict[str, Any]]
+    section_fill_original: Optional[str]
+    section_fill_missing: List[Dict[str, Any]]
+    fatal_error: Optional[str]
+    degraded_reason: Optional[str]
+    failure_notice_sent: bool
+    auto_fix_depth: int
+    provider: Optional[str]
+    model: Optional[str]
+    mode: Optional[str]
+    shell_cli: Optional[str]
+
 
 # 门禁意见里的一处待修项：`「交互名」→ 路径`（可带尾部括号说明）。
 # 与前端 `GateFixDialog.parseGateIssue` 同一句式（后端生成、前端解析），
@@ -355,6 +388,100 @@ class StageOrchestrator(
             return original  # 补写未产出任何缺章 → 不改动原文
         return original.rstrip() + "\n\n" + "\n\n".join(extracted)
 
+    # ============ 落库前正文改写链（显式处理链 + 可审计） ============
+    async def _apply_post_run_transforms(
+            self, full: str, stage: Dict[str, Any], requirement_id: str,
+            stage_id: str, codebase_id: Optional[str],
+            stage_provider: str, stage_model: str) -> tuple:
+        """把「流式所见」到「落库正文」之间的所有隐式改写收敛到一个显式有序链。
+
+        历史问题（11-30 审查清单第 6 条）：stream 结束后，正文还会被 5 步隐式改写
+        （追加断言核对 / 待确认-已确认分离 / 自问自答清洗 / 本阶段历史回填 / 跨阶段
+        已确认勾除），用户实时看到的是改写前的流，落库的是改写后的稿——差异无从得知。
+
+        这里把每步变成链上一个有名字的变换，执行顺序、异常兜底文案与旧代码逐字一致
+        （不改变落库语义），并返回一份结构化报告：每步是否真的改动了正文、原文长度、
+        最终长度。run_stage 据此发一条 `draft_transforms` 事件供前端提示「已自动处理
+        N 处」并保留原文快照供对比。
+
+        返回 ``(new_full, report)``；report 为 dict：
+          steps: [{"name": str, "changed": bool}]  # 按顺序
+          original_length / final_length: int
+          raw_text: 改写前原文（仅事件携带，不落库，避免 schema 变更）
+        """
+        raw = full
+        steps: List[Dict[str, Any]] = []
+
+        def _record(name: str, before: str, after: str) -> str:
+            steps.append({"name": name, "changed": after != before})
+            return after
+
+        # 1) research/声明了 assertion_loop 的阶段：R2 断言级自查表追加到末尾（不覆盖结论）
+        if stage.get("assertion_loop") is True:
+            check = await self._run_assertion_self_check(
+                stage, requirement_id, full,
+                provider=stage_provider, model=stage_model,
+                codebase_id=codebase_id)
+            if check:
+                full = _record(
+                    "断言核对", full,
+                    full.rstrip() + "\n\n## 断言核对（自动自查，仅核对不改写）\n\n"
+                    + check.strip() + "\n")
+
+        # 1b) 测试阶段客观验证（objective_verify）：不改正文，但在落库前跑真实测试并
+        #     写 ctx.run.test_check（随后随草稿持久化）。为让「落库前处理」在一处可见，
+        #     纳入本链；它不改变 full，故不计入正文改写数。
+        if stage.get("objective_verify") is True:
+            try:
+                valid = await self._list_valid_codebases(
+                    requirement_id, codebase_id=codebase_id)
+                self.ctx.run.test_check[codebase_id or ""] = await asyncio.to_thread(
+                    self._run_test_verification_sync, valid)
+            except Exception as e:
+                logger.warning(f"测试验证执行失败（非致命）: {e}")
+                self.ctx.run.test_check[codebase_id or ""] = {"checked": False, "per_repo": []}
+            steps.append({"name": "测试客观验证", "changed": False})
+
+        # 2) 待确认/已确认分离（幂等）：把误写在「待确认事项」下的 - [x] 迁到「已确认事项」
+        try:
+            full = _record("待确认/已确认分离", full, self.separate_confirmed(full))
+        except Exception as e:
+            logger.warning(f"待确认/已确认分离失败（按原文继续）: {e}")
+
+        # 3) research 声明开关：剔除「正文已给答案」的自问自答型待确认项
+        if stage.get("pending_self_answer_cleanup") is True:
+            try:
+                full = _record("自问自答清洗", full,
+                               StagePendingMixin.cleanup_self_answered_pending(full))
+            except Exception as e:
+                logger.warning(f"自问自答待确认项清洗失败（按原文继续）: {e}")
+
+        # 4) 本阶段历史已确认项回填（state 此刻仍是上一次产出，正好取「前序已确认项」）
+        try:
+            if full:
+                full = _record("本阶段已确认回填", full,
+                               await self.reconcile_prior_confirmed(
+                                   full, requirement_id, stage_id, codebase_id))
+        except Exception as e:
+            logger.warning(f"重跑已确认项对齐失败（按原文继续）: {e}")
+
+        # 5) 跨阶段：下游产出把上游已确认决策重新列为 - [ ] 时，就地勾除并归并
+        try:
+            if full:
+                full = _record("跨阶段已确认勾除", full,
+                               await self.reconcile_upstream_confirmed(
+                                   full, requirement_id, stage_id, codebase_id))
+        except Exception as e:
+            logger.warning(f"跨阶段已确认项对齐失败（按原文继续）: {e}")
+
+        report = {
+            "steps": steps,
+            "original_length": len(raw),
+            "final_length": len(full),
+            "raw_text": raw,
+        }
+        return full, report
+
     # ============ 确认门驳回反馈闭环 ============
     def _build_gate_feedback_block(self, fb: Dict[str, Any], prev_draft: str,
                                    max_prev: int = 8000,
@@ -462,6 +589,150 @@ class StageOrchestrator(
             logger.warning(f"代理探活失败: {e}")
             return False
 
+    async def _finalize_stage_draft(self, c: FinalizeContext) -> AsyncIterator[dict]:
+        """收尾段：草稿落库 → 落库后处理 → 反思自动修复。
+
+        审查清单第 3 条：原为 `run_stage` 的 `finally` 中 135 行的 `if full:` 块。
+        所有事件经调用方 `async for` 原样透传，顺序、文案、异常兜底与递归重跑逐字不变；
+        任何写库异常都在此就地兜住，不冒泡污染 run_stage 的 finally。
+        """
+        if not c.full:
+            # 已有具体失败原因播报时不重复：前端收尾只留最后一条 banner，追加这条
+            # 通用文案会把「预算超限 / 缺 CLI / 落库失败」等可操作原因整段挤掉。
+            if not c.failure_notice_sent:
+                yield {"type": "banner", "text": "⚠️ 阶段未产生有效产出（或执行失败），未保存可确认草稿。"}
+            return
+        full = c.full
+        # 迭代版本号：首次运行（之前无任何产出）→ V1.0（minor=0）；
+        # 重跑（已有 draft/confirmed 产出）→ minor 递增（V1.1、V1.2…），
+        # 供下载文件名区分同一阶段的多次迭代。
+        # 按 (需求, 阶段, 系统) 读取本系统既有产出，决定版本号是否递增
+        st = await self.state.get_state(c.requirement_id, c.stage_id, c.codebase_id) or {}
+        had_output = bool(st.get("draft_content") or st.get("confirmed_content"))
+        new_minor = (st.get("minor_version", 0) + 1) if had_output else 0
+        # 反思闭环：迭代计数。修复性重跑（fix_mode=reflection_fix / gate_fix）+1；全新重跑归零。
+        prev_iter = st.get(ITERATION_KEY, 0) or 0
+        new_iteration = (prev_iter + 1) if c.fix_mode in ("reflection_fix", "gate_fix") else 0
+        # build 阶段（执行器直接改码）把检测到的变更文件随草稿一并持久化，
+        # 供前端以「变更文件清单」替代全量构建文档展示。
+        _run_state = self.ctx.run
+        changed_files = _run_state.build_changes.get(c.codebase_id or "")
+        # build 阶段（执行器直接改码）把「本地构建/编译验证」的客观结果随草稿一并持久化，
+        # 供前端展示客观验证证据、并喂给运行后反思作为硬事实。
+        build_check = _run_state.build_check.get(c.codebase_id or "")
+        # test 阶段把「自动化测试验证」的客观结果随草稿一并持久化（与 build_check 同构）。
+        test_check = _run_state.test_check.get(c.codebase_id or "")
+        # 本次运行是否真的把 `{code_facts}` 塞进了提示词（空 = 没注入）。确认门的
+        # 代码引用判定只认有水位线的产出：人工编辑回写不传此参，旧水位线保留。
+        facts_stamp = _run_state.facts_stamp.get(c.codebase_id or "") or {}
+        # ---- 缺章自愈环（第三批）：本次为 section_fill 时，把 LLM 补写产出按锚点
+        # 合并回既有正文（仅抽取缺失章节、绝不改动其余内容），再复检；通过则入库，
+        # 仍缺则停止自愈（SECTION_FILL_KEY 置位，最多 1 次）转人工。 ----
+        section_fill_applied = False
+        if c.fix_mode == "section_fill" and c.section_fill_original is not None:
+            merged = self._merge_fill(c.section_fill_original, full, c.section_fill_missing)
+            reval = validate_required_sections(c.stage, merged)
+            still = [r for r in reval if not r["ok"]]
+            if still:
+                yield {
+                    "type": "notice",
+                    "text": (f"\n⚠️ 自动补章后仍有 {len(still)} 项章节未达标"
+                             f"（{', '.join(r['id'] for r in still)}），已停止自愈（每阶段最多 1 次），请人工补写。\n"),
+                }
+            else:
+                yield {
+                    "type": "notice",
+                    "text": "\n✅ 自动补章完成，缺失章节已合并入产出并通过结构校验。\n",
+                }
+            full = merged
+            section_fill_applied = True
+        try:
+            await self.state.save_draft(
+                c.requirement_id, c.stage_id, full,
+                minor_version=new_minor, changed_files=changed_files,
+                build_check=build_check, test_check=test_check, reflection=c.reflection,
+                facts_stamp=facts_stamp,
+                # 反思闭环：迭代计数与产出来源标记（run_stage 计算后透传）
+                iteration=new_iteration, fix_mode=(c.fix_mode or "run"),
+                # 缺章自愈标记：已执行过一次自动补章（最多 1 次），禁止二次自愈
+                section_fill_applied=section_fill_applied,
+                # 记录本次产出所基于的代码库（系统），供前端按系统维度展示进度
+                codebase_id=c.codebase_id)
+            logger.debug("[diag] save_draft 成功 落库长度=%d", len(full))
+        except Exception as _save_err:
+            # D1: 兜底捕获落库异常——此前 save_draft 在 finally 中直接 await，
+            # 一旦抛错会冒泡出 finally 而不留痕，导致「有产出却查不到草稿」难定位。
+            logger.debug("[diag] save_draft 异常: %r", _save_err)
+            yield {"type": "banner", "text": f"❌ 草稿落库失败：{_save_err}"}
+        else:
+            # 确认门驳回反馈闭环（清环）：新草稿已落库，上一轮的驳回意见已消费完毕；
+            # 不清的话之后每次普通重跑都会注入同一份过期意见。若新稿仍不过确认门，
+            # confirm 的 409 会带着新意见重新落一份，闭环继续。
+            try:
+                await self.state.set_gate_feedback(
+                    c.requirement_id, c.stage_id, None, codebase_id=c.codebase_id)
+            except Exception as _fb_err:
+                logger.debug("[diag] 清除确认门驳回反馈失败（不影响产出）: %r", _fb_err)
+        # 本次运行改了码 → 证据索引缓存（进程级「仓库里有哪些文件」）必须失效。
+        # 不失效的话，之后重跑 research 或做台账准入核验时，构建新建的真实文件
+        # 会被判成「臆造路径」（缓存来自构建前的 walk），且要等到重启后端才恢复。
+        # 单独兜底：清缓存失败绝不能影响「草稿已保存」这一既成事实。
+        if isinstance(changed_files, dict) and (
+                changed_files.get("added") or changed_files.get("modified")
+                or changed_files.get("deleted")):
+            try:
+                from .ledger.evidence import invalidate_bindings
+                try:
+                    binds = await self.forge_db.list_codebase_bindings(c.requirement_id)
+                except Exception:  # 读不到绑定就全清（宁可多 walk 一次）
+                    binds = None
+                invalidate_bindings(binds)
+            except Exception as _idx_err:
+                logger.debug("[diag] 证据索引失效失败（不影响产出）: %r", _idx_err)
+        # 注意：重跑到「草稿」阶段不再向下游传播 stale——下游输入取自上游的
+        # 「已确认」内容，上游仅草稿变更不影响下游输入；待上游「确认（定稿）」时
+        # 再由 confirm_stage 标记下游，避免每次草稿重跑误打扰。
+        # P0-1 / M1-1：致命失败但保留了正文时，落库 banner 不能说「请确认解锁」——
+        # 前端只显示最后一条 banner，会把前面的失败原因挤掉（误导用户确认一份不可信产出）。
+        if c.fatal_error:
+            yield {"type": "banner", "text":
+                   f"⚠️ 阶段 `{c.stage_id}` 本次运行报告失败（{c.fatal_error}），正文已作为草稿保留但"
+                   "**不可直接确认**：请先核对内容完整性，必要时重新运行。"}
+        elif c.degraded_reason:
+            yield {"type": "banner", "text":
+                   f"⚠️ 阶段 `{c.stage_id}` 产出已保存为草稿（{c.degraded_reason}：内容可能不完整），"
+                   "请在右侧审阅确认后再解锁下一阶段。"}
+        else:
+            yield {"type": "banner", "text":
+                   f"✅ 阶段 `{c.stage_id}` 产出已保存为草稿（draft），请在右侧审阅后点击「确认」解锁下一阶段。"}
+
+        # ---- F7 分级自动修复（G1）：本轮反思存在「格式类」未达标项且策略允许时，
+        # 自动发起一次修复性重跑（受 max_auto_fix 上限约束；已停滞则停下交人工）。
+        # 递归复用 run_stage(fix_mode="reflection_fix")，所有事件经本生成器一并吐出，
+        # 与前端既有 SSE 通道一致（不新开会话、不破坏 running 状态机）。----
+        saved_state = await self.state.get_state(c.requirement_id, c.stage_id, c.codebase_id) or {}
+        stalled = bool(saved_state.get(REFLECTION_STALLED_KEY))
+        # 缺章自愈（section_fill）本身不级联触发反思自动修复，避免两轮自动运行叠加、违背「最多 1 次」预期
+        should, why = self._auto_fix_decision(
+            c.stage_id, c.reflection, stalled, c.auto_fix_depth) if c.fix_mode != "section_fill" else (False, "section_fill 不级联反思自动修复")
+        if should:
+            max_auto = self.reflection_policy(c.stage_id).get("max_auto_fix")
+            n_unmet = len([i for i in (c.reflection.get("items") or []) if not i.get("met")])
+            yield {
+                "type": "notice",
+                "text": (
+                    f"\n🔁 检测到 {n_unmet} 条格式类验收缺陷，自动修复重跑"
+                    f"（第 {c.auto_fix_depth + 1}/{max_auto} 次）…\n"
+                ),
+            }
+            async for ev in self.run_stage(
+                c.stage_id, c.requirement_id,
+                provider=c.provider, model=c.model, mode=c.mode, shell_cli=c.shell_cli,
+                codebase_id=c.codebase_id,
+                fix_mode="reflection_fix", auto_fix_depth=c.auto_fix_depth + 1,
+            ):
+                yield ev
+
     async def run_stage(self, stage_id: str, requirement_id: str,
                         provider: str = None, model: str = None,
                         mode: str = None, shell_cli: str = None,
@@ -479,45 +750,21 @@ class StageOrchestrator(
         """
         # 有效管道：一次解析同时完成「自定义阶段缓存预热」「停用阶段拦截」「门禁口径复用」。
         eff = await self.effective_pipeline(requirement_id)
-        if stage_id not in eff["stages"]:
-            yield {"type": "banner", "text":
-                   f"⛔ 阶段 `{stage_id}` 不在当前需求的有效管道中（已停用或不存在）。"
-                   "请到「流程定制」中启用该阶段。"}
-            return
-        # 代码可信门禁：绑定分支 ≠ 本地检出分支 → 拒绝运行。
-        # 台账接口核验 / 代码扫描读的都是**工作区文件**，分支不对时「这个接口在不在」
-        # 全是拿另一条分支的代码判出来的——结论看起来跟真的一样，却没有任何痕迹。
-        # 判据与 verdict 的 note 同源，区别是这里从「提示」升级为「拦截」。
-        # 放在确认门之前：环境不可信时，上游是否确认都不构成可推进的理由。
-        untrusted = await self._untrusted_bindings(requirement_id, codebase_id)
-        if untrusted:
-            detail = "、".join(
-                f"{u.get('name') or u.get('id')}（检出 {u.get('local_branch') or '游离 HEAD'}"
-                f" ≠ 绑定 {u.get('bound_branch') or '未指定'}）"
-                for u in untrusted)
-            yield {
-                "type": "binding_untrusted",
-                "stage": stage_id,
-                "bindings": untrusted,
-                "message": (
-                    f"⛔ 代码可信门禁：{detail}。"
-                    "本次要读的是绑定分支的代码，但工作区检出的不是它——"
-                    "此状态下产出的调研 / 设计 / 契约结论不可信。"
-                    "请先切换到绑定分支（或修正需求里绑定的分支名）后重试。"
-                ),
-            }
-            return
-        # 门禁按系统判定：只看同一系统上游是否已确认（多系统互不阻塞）
-        gate = await self.check_gate(requirement_id, stage_id, codebase_id=codebase_id,
-                                     pipeline=eff)
-        if not gate["ok"]:
-            yield {"type": "banner", "text":
-                   f"⛔ 确认门拦截：阶段 `{stage_id}` 依赖的未完成 / 未确认上游：{gate['missing']}。请先确认上游阶段。"}
+        # 前置门禁链：七道门禁改为有序列表 + 独立对象（stage_gates.GATE_CHAIN），
+        # 按三个检查点分段执行，事件顺序与提前 return 语义与拆分前逐字一致。
+        # pipeline 检查点：阶段有效 / 代码可信（绑定分支）/ 确认门。
+        gate_ctx = GateContext(
+            orc=self, requirement_id=requirement_id, stage_id=stage_id,
+            codebase_id=codebase_id, eff=eff)
+        _block = await run_checkpoint(gate_ctx, CHECKPOINT_PIPELINE)
+        if _block is not None:
+            yield _block
             return
 
         # 用有效定义：依赖（input_doc_types）已由 effective_pipeline 按编排顺序推导，
         # 下游 runner 的上下文注入 / 待确认扫描 / 门禁都据此走同一口径。
         stage = eff["stages"][stage_id]
+        gate_ctx.stage = stage
         # F1 闭环：修复性重跑（fix_mode=reflection_fix）时，读取上一轮产出与反思，构造反馈块注入提示词。
         # 上一轮产出以 <PREVIOUS_OUTPUT> 包裹注入，让模型在既有稿上修订而非空白重写（见 _build_fix_feedback_block）。
         # 缺章自愈环（fix_mode=section_fill）时，把缺失的必备章节清单 + 上一轮产出注入，让模型**仅补写缺章**；
@@ -570,7 +817,7 @@ class StageOrchestrator(
                 try:
                     fb_binds = await self.forge_db.list_codebase_bindings(requirement_id) or []
                 except Exception as _bind_err:
-                    logger.warning(f"[gate-feedback] 取绑定库失败，跳过行号定位: {_bind_err!r}")
+                    logger.debug("[diag] 取绑定库失败，跳过行号定位: %r", _bind_err)
                     fb_binds = []
                 fix_feedback = self._build_gate_feedback_block(
                     fb, fb_prev_draft, bindings=fb_binds)
@@ -583,83 +830,13 @@ class StageOrchestrator(
                     yield {"type": "banner", "text": (
                         f"🔁 确认门驳回反馈闭环：上一轮产出被确认门拦下，已把 {n_fb} 项驳回意见"
                         "（含系统定位的真实行号）全部注入本次提示词，正在基于上一轮产出定向修订…")}
-        # 待确认事项门禁：扫描**同系统**上游已确认产出，若存在未勾选的「待确认事项」，
-        # 拒绝执行本阶段，并把待确认项透传给前端弹窗（结构化事件）。
-        pending = await self._pending_from_inputs(requirement_id, stage, codebase_id)
-        if pending:
-            yield {
-                "type": "blocked_pending",
-                "stage": stage_id,
-                "count": len(pending),
-                "message": (
-                    f"⛔ 待确认事项门禁：检测到上游存在 {len(pending)} 项未确认事项，"
-                    "须先在对应阶段产出中确认 / 勾除（将 `- [ ]` 改为 `- [x]` 或删除该条目）后，"
-                    "再运行本阶段。"
-                ),
-                "items": pending,
-            }
-            return
-
-        # 自身待确认事项门禁（所有阶段通用）：阶段产出里尚有未勾选的决策项时，禁止
-        # 「运行 / 重新运行」（首次运行无产出 → 自然放行；有 draft 的重新运行会被拦，
-        # 须先逐项确认）。与确认门禁（confirm_stage → get_own_pending）共用同一判定，
-        # 保证「运行 / 重新运行 / 确认 / 重新确认」四种操作只受「本阶段待确认事项
-        # 是否全部确认」这一个条件约束。
-        own_pending = await self.get_own_pending(requirement_id, stage_id, codebase_id)
-        if own_pending:
-            foreign = sum(1 for it in own_pending if it.get("codebase_id"))
-            foreign_note = (
-                f"（其中 {foreign} 项来自其它代码库绑定——该阶段待确认决策按需求级归属，"
-                "换绑定运行无法绕过，须回到来源绑定或在此直接确认）"
-                if foreign else ""
-            )
-            yield {
-                "type": "own_pending_blocked",
-                "stage": stage_id,
-                "count": len(own_pending),
-                "message": (
-                    f"⛔ 待确认事项门禁：{stage.get('name', stage_id)} 产出尚有 {len(own_pending)} 项"
-                    "未经人工确认的决策（含模型预勾选或自述已确认的条目，须人工复核），"
-                    f"请在卡片逐项确认后再运行或重新运行本阶段。{foreign_note}"
-                ),
-                "items": own_pending,
-            }
+        # prerun 检查点：上游待确认 / 自身待确认 / 跨系统交互契约台账。
+        _block = await run_checkpoint(gate_ctx, CHECKPOINT_PRERUN)
+        if _block is not None:
+            yield _block
             return
 
         kind = stage.get("kind", "doc")
-        # 跨系统交互契约台账门禁：消费阶段（默认 plan / design）在本系统存在未闭环
-        # （待确认 / 争议）的契约条目时拒绝运行——否则下游会把还没拍板的跨系统接口
-        # 当作既成事实设计进去。开关见 sdlc.yaml → sdlc.policies.interaction_ledger.gate。
-        ledger_gate = await self.check_ledger_gate(requirement_id, stage_id, codebase_id)
-        if not ledger_gate["ok"]:
-            cleared = bool(ledger_gate.get("cleared"))
-            provisional = bool(ledger_gate.get("provisional"))
-            pend = ledger_gate.get("pending_systems") or []
-            # 未定稿与「条目未闭环」是两件事，文案与动作都不同：前者要先把那几家的 research
-            # 跑完（契约还不成立），后者才去台账逐条确认（契约成立但没拍板）。
-            if provisional:
-                names = "、".join((s.get("name") or s.get("id") or "") for s in pend)
-                message = (f"⛔ 跨系统交互契约尚未定稿：{names} 还没完成"
-                           f"{ledger_gate.get('source_stage') or 'research'}调研。"
-                           "此刻台账只有单侧依据，下游按它设计等于认可一份对端从未看过的契约——"
-                           "请先跑完这些系统的调研并确认，台账会自动定稿。")
-            elif cleared:
-                message = f"⛔ 跨系统交互契约门禁：{ledger_gate['reason']}"
-            else:
-                message = (f"⛔ 跨系统交互契约门禁：台账中尚有 "
-                           f"{len(ledger_gate['items'])} 条未闭环条目"
-                           "（待确认 / 争议），须先在「跨系统交互契约」中逐条确认后再运行本阶段。")
-            yield {
-                "type": "interaction_ledger_blocked",
-                "stage": stage_id,
-                "count": len(ledger_gate["items"]),
-                "cleared": cleared,
-                "provisional": provisional,
-                "pending_systems": pend,
-                "message": message,
-                "items": ledger_gate["items"],
-            }
-            return
         # 解析实际供应商：参数 > 需求覆盖 > 阶段配置 > 全局默认
         stage_provider, stage_model = await self._effective_llm(
             stage, requirement_id, param_provider=provider, param_model=model
@@ -668,92 +845,19 @@ class StageOrchestrator(
         stage_mode, stage_shell_cli = await self._effective_mode(
             stage, requirement_id, param_mode=mode, param_shell_cli=shell_cli
         )
+        # 登录态门禁（exec 检查点）要知道「是不是 shell 模式 + 哪个 CLI」才能只在
+        # native 执行器路径上探测，不能对自研 / 网关模式误拦。
+        gate_ctx.stage_mode = stage_mode
+        gate_ctx.shell_cli = stage_shell_cli or ""
 
-        # F8: 运行前代理探活（fail-fast）。代理挂掉时执行器要跑很久才在首次 API 调用失败，
-        # 故在真正拉起执行器 / LLM 之前先确认本地 LiteLLM 代理在线。
-        proxy_ok = await asyncio.to_thread(self._probe_proxy)
-        if not proxy_ok:
-            yield {"type": "banner", "text":
-                   "⛔ 本地 LLM 代理（LiteLLM，127.0.0.1:4000）未响应。\n"
-                   "   请先启动代理：`python run_litellm.py`（或 `bash start.sh`）。\n"
-                   "   若已启动仍报错，检查 4000 端口是否被占用、或代理日志是否异常"
-                   "（密钥未配置 / 上游不可达）。"}
+        # exec 检查点：运行前代理探活（fail-fast）+ 评审范围采集 / 确认。
+        # 放行时 review_scope 门禁把 code_changes / review_scope_note 写回 gate_ctx。
+        _block = await run_checkpoint(gate_ctx, CHECKPOINT_EXEC)
+        if _block is not None:
+            yield _block
             return
-
-        # ---- Review 阶段前置：从「需求绑定的代码库」读取分支，按「整条分支 + 需求名称关键词」
-        #      自动确定评审范围并采集 git 变更 ----
-        # 无可用代码库绑定 / 采集失败都发结构化事件（前端引导绑定代码库 / 提示错误），
-        # 不进入 LLM 调用、不保存草稿——评审必须有真实的被评审对象，杜绝「无代码空评审」。
-        code_changes = ""
-        review_scope_note = ""
-        if stage_id == REVIEW_STAGE_ID:
-            # 分支信息来自需求绑定的代码库（requirement_codebases），不再单独维护评审配置
-            pairs = await self.collect_review_scope(
-                requirement_id, with_diff=True, codebase_id=codebase_id)
-            if not pairs:
-                yield {
-                    "type": "review_config_required",
-                    "stage": stage_id,
-                    "missing": ["codebase"],
-                    "message": ("⛔ 评审需要先绑定代码库并填写本地路径：请在导航条「代码库」中绑定本需求的 "
-                                "git 仓库（含本地路径与分支），评审将自动按「整条分支 + 需求名称关键词」"
-                                "确定评审范围。"),
-                }
-                return
-            collecteds: list = []
-            for b, collected in pairs:
-                if not collected.get("ok"):
-                    yield {
-                        "type": "review_collect_failed",
-                        "stage": stage_id,
-                        "error": collected.get("error"),
-                        "message": f"⛔ 代码采集失败（{b.get('name') or b['local_path']}）：{collected.get('message')}",
-                    }
-                    return
-                collecteds.append(collected)
-            # ---- 评审范围确认门禁：上游确认后，4 个评审范围要素（代码分支 / 本地代码库地址 /
-            #      代码时间范围 / 提交记录匹配关键字）作为 review 阶段自身的待确认事项，
-            #      须逐项确认后方可运行评审；未确认则拦截并透传事项清单（含建议值 / 需输入项），
-            #      前端用与其它阶段一致的 PendingItemCard 渲染。绑定 / 需求变更导致签名
-            #      不一致 → 自动全部失效，需重新确认。 ----
-            scope_items, scope_state = await self.resolve_review_scope_items(
-                requirement_id, collecteds, codebase_id=codebase_id)
-            unconfirmed = [it for it in scope_items if not it.get("confirmed")]
-            if unconfirmed:
-                yield {
-                    "type": "review_scope_unconfirmed",
-                    "stage": stage_id,
-                    "message": ("⛔ 评审范围待确认：build 已结束，请先在评审卡片确认本次评审范围"
-                                "（代码分支 / 本地代码库地址 / 代码时间范围 / 提交记录匹配关键字）后，再运行评审。"),
-                    "items": unconfirmed,
-                    "all_items": scope_items,
-                }
-                return
-            # 用用户「确认事项」中填入的自定义值（关键字 / 时间范围）覆盖自动解析值，
-            # 确保实际评审使用的是用户确认的值，而非需求名称自动抽取的建议值。
-            collecteds = self._apply_confirmed_scope_overrides(collecteds, scope_state)
-            if len(collecteds) == 1:
-                collected = collecteds[0]
-                code_changes = format_code_changes(collected)
-                review_scope_note = (
-                    f"\n# 📦 评审范围：{collected['repo']} @ {collected['branch']}"
-                    f"（{collected.get('since') or '分支最早提交'} ~ {collected.get('until') or '当前'}）\n"
-                    f"# 匹配关键词：{', '.join(collected.get('keywords') or []) or '无（纳入全部提交）'}\n"
-                    f"# 时间窗内 {collected.get('total_commits')} 提交 → 匹配纳入 {collected.get('matched_commits')}"
-                    f"，排除 {collected.get('excluded_commits')}；"
-                    f"采集 {collected['commit_count']} 个提交、{collected['file_count']} 个文件变更"
-                    f"（+{collected['insertions']} / -{collected['deletions']} 行，跨提交累计）"
-                    + ("\n# ⚠️ diff 体积超限，已按「保留较新提交」截断，评审覆盖范围以实际注入内容为准"
-                       if collected.get("truncated") else "")
-                    + "\n\n"
-                )
-            else:
-                code_changes = format_code_changes_multi(collecteds)
-                tot_c = sum(c.get("commit_count", 0) for c in collecteds)
-                review_scope_note = (
-                    f"\n# 📦 评审范围：{len(collecteds)} 个代码库（整条分支 + 需求名称关键词）\n"
-                    f"# 共采集 {tot_c} 个提交（详见下方各代码库分区）\n\n"
-                )
+        code_changes = gate_ctx.code_changes
+        review_scope_note = gate_ctx.review_scope_note
 
         mode_label = (f"执行器(shell) · {stage_shell_cli}" if stage_mode == "shell"
                       else f"自研(self) · {stage_provider}{('/' + stage_model) if stage_model else ''}")
@@ -832,7 +936,8 @@ class StageOrchestrator(
                         buf.append(chunk)
                         yield chunk
                 full = self.strip_narration("".join(buf))
-                logger.warning(f"[diag] shell 分支 buf 项数={len(buf)} 拼接长度={len(''.join(buf))}")
+                logger.debug("[diag] shell 分支 buf 项数=%d 拼接长度=%d",
+                             len(buf), len(''.join(buf)))
             elif kind == "doc":
                 buf = []
                 async for ev in self._run_doc(stage, requirement_id, stage_provider, stage_model,
@@ -918,9 +1023,11 @@ class StageOrchestrator(
             # 此前这里会静默走下去：`if full:` 不成立 → 不落库、也不报错，会话照报 done，
             # 用户只看到「有思考过程、没有任何产出」而无从归因。现在判零产出失败，
             # 复用既有 fatal 通道（reason=zero_output），由 stage_runs 落一行可归因记录。
-            # 构建类阶段（kind=claude_code，与 runners_shell 的 `is_build` 同一判据）除外：
-            # 它的交付物是**改过的代码**，正文可以是空的，不能拿「没有文档」判失败。
-            _is_build = (stage.get("kind") or "doc") == "claude_code"
+            # 构建/写码类阶段除外：它的交付物是**改过的代码**，正文可以是空的，
+            # 不能拿「没有文档」判失败。判据走 stage_writes_code（用途判定唯一实现），
+            # 与 runners_shell 的 is_build、契约回归门禁同口径——显式 writes_code 优先，
+            # 自定义写码阶段（kind 未必是 claude_code）同样得到豁免。
+            _is_build = self.stage_writes_code(stage)
             if not full and not fatal_error and not _is_build:
                 run_error = (
                     "未产生阶段产出：正文清洗后为空（模型只返回了过程叙述或工具调用标记，"
@@ -956,72 +1063,21 @@ class StageOrchestrator(
                        "failure_reason": fail_reason,
                        "reason_detail": _detail if _detail and _detail != fail_reason else None,
                        "stage": stage_id}
-            # research 阶段：最小 loop 的 R2 断言级自查（替换原 prepend_verdict_banner 正则改写）。
-            # 原做法是「系统依据代码事实预判档位，模型偏离时用正则强制改写结论」——这是确定性
-            # 错误掩盖随机性错误：模型根本没读懂事实，事后硬掰结论反而更隐蔽。
-            # 现做法：删掉强制改写，改为「用代码事实断言表对草稿结论逐条核对（支持/推断/无依据）」，
-            # 核对表追加到草稿末尾（不覆盖 R1 结论），把「结论是否有据」暴露给人工与反思门禁。
-            # assertion_loop 灰度开关（sdlc.yaml research 段），默认关。
-            if (stage_id == RESEARCH_STAGE_ID
-                    and stage.get("assertion_loop") is True):
-                check = await self._run_assertion_self_check(
-                    stage, requirement_id, full,
-                    provider=stage_provider, model=stage_model,
-                    codebase_id=codebase_id)
-                if check:
-                    full = full.rstrip() + "\n\n## 断言核对（自动自查，仅核对不改写）\n\n" + check.strip() + "\n"
-            # ---- 测试阶段客观验证：阶段产出草稿后、保存前，在真实代码库目录自动执行
-            # 「自动化测试」命令，采集「测试是否通过」的客观证据（与 build 的编译验证同构）。
-            # 仅 test 阶段触发；无可用绑定代码库时 checked=False，前端回落不展示。
-            # 该证据会作为「已执行自动化测试」「通过率达标」等验收标准的硬事实喂给运行后反思。
-            if stage_id == TEST_STAGE_ID:
-                try:
-                    valid = await self._list_valid_codebases(
-                        requirement_id, codebase_id=codebase_id)
-                    self.ctx.run.test_check[codebase_id or ""] = await asyncio.to_thread(
-                        self._run_test_verification_sync, valid)
-                except Exception as e:
-                    logger.warning(f"测试验证执行失败（非致命）: {e}")
-                    self.ctx.run.test_check[codebase_id or ""] = {"checked": False, "per_repo": []}
-            # ---- 运行后验收反思：产出草稿后、保存前，依据本阶段验收标准逐条反思检查 ----
-            # 让用户在「运行结束之前」看到产出是否满足验收标准；结论随草稿持久化到
-            # 阶段状态 reflection 字段（看板常驻展示）。反思是检查而非门禁：不影响草稿
-            # 保存、不阻塞运行，失败只降级为 notice（_reflect_on_acceptance 内部已消化异常）。
-            # ---- 待确认/已确认分离兜底：模型可能在「待确认事项」标题下误写 `- [x]` 已确认项，
-            #      造成「标题叫待确认、内容却已确认」的歧义（反思/门禁/下游都会误读）。
-            #      落库前统一迁到独立的「已确认事项」章节，确保反思与保存都基于语义纯净、
-            #      两章分离的文档（待确认章节只剩 `- [ ]`，已确认内容只在已确认章节）。
-            #      放在反思之前：评审员读到的就是分离后的文档，范围排除判定更准确。
-            try:
-                full = self.separate_confirmed(full)
-            except Exception as e:
-                logger.warning(f"待确认/已确认分离失败（按原文继续）: {e}")
-            # ---- research 专用：剔除「自问自答」型待确认项 ----
-            # 模型偶尔在正文已把某代码标识符型事实陈述为既定结论（枚举值 / 配置项 / 常量），
-            # 却又在待确认事项里以「是否已…/是否正确…」的核实口吻重新提问，制造无意义的确认阻塞。
-            # 落库前把这类「正文已给答案」的待确认项自动移除（高精召，不影响真正需决策的待确认项）。
-            if stage_id == RESEARCH_STAGE_ID:
-                try:
-                    full = StagePendingMixin.cleanup_self_answered_pending(full)
-                except Exception as e:
-                    logger.warning(f"自问自答待确认项清洗失败（按原文继续）: {e}")
-            # ---- 重跑对齐（满足「已确认过的事项不需要再次确认」）：把前序多轮已确认事项
-            #      与本次新产出对齐——本次新产出若把某已确认项重新列为 `- [ ]` 就地勾除为 `[x]`；
-            #      前序已确认但本次模型未复述的条目回填进「## 已确认事项」，决策台账不丢；
-            #      章节内按文案去重避免重复。此时 state 仍是上一次产出，正好取「前序已确认项」。
-            try:
-                if full:
-                    full = await self.reconcile_prior_confirmed(full, requirement_id, stage_id, codebase_id)
-            except Exception as e:
-                logger.warning(f"重跑已确认项对齐失败（按原文继续）: {e}")
-            # ---- 跨阶段兜底（满足「已确认的事项不能在下一阶段或后面的阶段再次确认」）：
-            #      下游 / 后续阶段产出若把某上游已确认决策重新列为 `- [ ]`，就地自动勾除并归并到
-            #      「## 已确认事项」标注继承，用户无需再次确认。
-            try:
-                if full:
-                    full = await self.reconcile_upstream_confirmed(full, requirement_id, stage_id, codebase_id)
-            except Exception as e:
-                logger.warning(f"跨阶段已确认项对齐失败（按原文继续）: {e}")
+            # 落库前正文改写链（显式、有序、可审计）：原本散落在本段的 5 步隐式改写
+            # （断言核对 / 待确认分离 / 自问自答清洗 / 本阶段历史回填 / 跨阶段已确认勾除）
+            # 连同测试客观验证，统一收敛到 _apply_post_run_transforms。落库语义不变，
+            # 但产出一条结构化事件，让用户实时所见与最终落库的差异可解释、可对比。
+            full, transform_report = await self._apply_post_run_transforms(
+                full, stage, requirement_id, stage_id, codebase_id,
+                stage_provider, stage_model)
+            _changed_steps = [s["name"] for s in transform_report["steps"] if s["changed"]]
+            yield {"type": "draft_transforms",
+                   "steps": transform_report["steps"],
+                   "changed_count": len(_changed_steps),
+                   "original_length": transform_report["original_length"],
+                   "final_length": transform_report["final_length"],
+                   "raw_text": transform_report["raw_text"],
+                   "stage": stage_id}
             if full:
                 acceptance = await self._effective_acceptance(stage, requirement_id)
                 if acceptance:
@@ -1049,154 +1105,46 @@ class StageOrchestrator(
             # 不应保存为可确认草稿，避免误导人工确认一个失败的阶段。
             logger.error(f"阶段 {stage_id} 执行失败: {e}", exc_info=True)
             failure_notice_sent = True
-            yield {"type": "banner", "text": f"❌ 阶段执行失败（未保存草稿）：{e}"}
             full = ""
+            yield {"type": "banner", "text": f"❌ 阶段执行失败（未保存草稿）：{e}"}
+            # 兜底异常同样必须走结构化失败通道：只播 banner 不发 run_failed 时，
+            # 上层（run_manager._run / forge_agent.run_stage_task）收不到 failure，
+            # 会话标 done、stage_runs 记 outcome=success——「运行器或后处理中途抛异常」
+            # 会被统计成成功并进成功率分子（假成功）。reason 复用闭集里既有的
+            # upstream_error（与两处上层兜底的码一致，不新增第 11 个值）；异常类型 +
+            # 正文进 reason_detail，供 stage_runs 定位。
+            yield {"type": "run_failed", "reason": "upstream_error",
+                   "failure_reason": "upstream_error",
+                   "reason_detail": f"{type(e).__name__}: {e}"[:300],
+                   "stage": stage_id}
         finally:
-            logger.warning(f"[diag] finally full 类型={type(full).__name__} 长度={len(full) if isinstance(full, str) else 'n/a'} 落库={'Y' if full else 'N'}")
-            if full:
-                # 迭代版本号：首次运行（之前无任何产出）→ V1.0（minor=0）；
-                # 重跑（已有 draft/confirmed 产出）→ minor 递增（V1.1、V1.2…），
-                # 供下载文件名区分同一阶段的多次迭代。
-                # 按 (需求, 阶段, 系统) 读取本系统既有产出，决定版本号是否递增
-                st = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
-                had_output = bool(st.get("draft_content") or st.get("confirmed_content"))
-                new_minor = (st.get("minor_version", 0) + 1) if had_output else 0
-                # 反思闭环：迭代计数。修复性重跑（fix_mode=reflection_fix / gate_fix）+1；全新重跑归零。
-                prev_iter = st.get(ITERATION_KEY, 0) or 0
-                new_iteration = (prev_iter + 1) if fix_mode in ("reflection_fix", "gate_fix") else 0
-                # build 阶段（执行器直接改码）把检测到的变更文件随草稿一并持久化，
-                # 供前端以「变更文件清单」替代全量构建文档展示。
-                _run_state = self.ctx.run
-                changed_files = _run_state.build_changes.get(codebase_id or "")
-                # build 阶段（执行器直接改码）把「本地构建/编译验证」的客观结果随草稿一并持久化，
-                # 供前端展示客观验证证据、并喂给运行后反思作为硬事实。
-                build_check = _run_state.build_check.get(codebase_id or "")
-                # test 阶段把「自动化测试验证」的客观结果随草稿一并持久化（与 build_check 同构）。
-                test_check = _run_state.test_check.get(codebase_id or "")
-                # 本次运行是否真的把 `{code_facts}` 塞进了提示词（空 = 没注入）。确认门的
-                # 代码引用判定只认有水位线的产出：人工编辑回写不传此参，旧水位线保留。
-                facts_stamp = _run_state.facts_stamp.get(codebase_id or "") or {}
-                # ---- 缺章自愈环（第三批）：本次为 section_fill 时，把 LLM 补写产出按锚点
-                # 合并回既有正文（仅抽取缺失章节、绝不改动其余内容），再复检；通过则入库，
-                # 仍缺则停止自愈（SECTION_FILL_KEY 置位，最多 1 次）转人工。 ----
-                section_fill_applied = False
-                if fix_mode == "section_fill" and section_fill_original is not None:
-                    merged = self._merge_fill(section_fill_original, full, section_fill_missing)
-                    reval = validate_required_sections(stage, merged)
-                    still = [r for r in reval if not r["ok"]]
-                    if still:
-                        yield {
-                            "type": "notice",
-                            "text": (f"\n⚠️ 自动补章后仍有 {len(still)} 项章节未达标"
-                                     f"（{', '.join(r['id'] for r in still)}），已停止自愈（每阶段最多 1 次），请人工补写。\n"),
-                        }
-                    else:
-                        yield {
-                            "type": "notice",
-                            "text": "\n✅ 自动补章完成，缺失章节已合并入产出并通过结构校验。\n",
-                        }
-                    full = merged
-                    section_fill_applied = True
-                try:
-                    await self.state.save_draft(
-                        requirement_id, stage_id, full,
-                        minor_version=new_minor, changed_files=changed_files,
-                        build_check=build_check, test_check=test_check, reflection=reflection,
-                        facts_stamp=facts_stamp,
-                        # 反思闭环：迭代计数与产出来源标记（run_stage 计算后透传）
-                        iteration=new_iteration, fix_mode=(fix_mode or "run"),
-                        # 缺章自愈标记：已执行过一次自动补章（最多 1 次），禁止二次自愈
-                        section_fill_applied=section_fill_applied,
-                        # 记录本次产出所基于的代码库（系统），供前端按系统维度展示进度
-                        codebase_id=codebase_id)
-                    logger.warning("[diag] save_draft 成功 落库长度=%d", len(full))
-                except Exception as _save_err:
-                    # D1: 兜底捕获落库异常——此前 save_draft 在 finally 中直接 await，
-                    # 一旦抛错会冒泡出 finally 而不留痕，导致「有产出却查不到草稿」难定位。
-                    logger.warning("[diag] save_draft 异常: %r", _save_err)
-                    yield {"type": "banner", "text": f"❌ 草稿落库失败：{_save_err}"}
-                else:
-                    # 确认门驳回反馈闭环（清环）：新草稿已落库，上一轮的驳回意见已消费完毕；
-                    # 不清的话之后每次普通重跑都会注入同一份过期意见。若新稿仍不过确认门，
-                    # confirm 的 409 会带着新意见重新落一份，闭环继续。
-                    try:
-                        await self.state.set_gate_feedback(
-                            requirement_id, stage_id, None, codebase_id=codebase_id)
-                    except Exception as _fb_err:
-                        logger.warning("[diag] 清除确认门驳回反馈失败（不影响产出）: %r", _fb_err)
-                # 本次运行改了码 → 证据索引缓存（进程级「仓库里有哪些文件」）必须失效。
-                # 不失效的话，之后重跑 research 或做台账准入核验时，构建新建的真实文件
-                # 会被判成「臆造路径」（缓存来自构建前的 walk），且要等到重启后端才恢复。
-                # 单独兜底：清缓存失败绝不能影响「草稿已保存」这一既成事实。
-                if isinstance(changed_files, dict) and (
-                        changed_files.get("added") or changed_files.get("modified")
-                        or changed_files.get("deleted")):
-                    try:
-                        from .ledger.evidence import invalidate_bindings
-                        try:
-                            binds = await self.forge_db.list_codebase_bindings(requirement_id)
-                        except Exception:  # 读不到绑定就全清（宁可多 walk 一次）
-                            binds = None
-                        invalidate_bindings(binds)
-                    except Exception as _idx_err:
-                        logger.warning("[diag] 证据索引失效失败（不影响产出）: %r", _idx_err)
-                # 记录本次运行的 token 消耗（累加到该阶段的累计值，供看板展示）
-                # 单独兜底：统计写库失败绝不能污染「草稿已保存」这一既成事实——
-                # 此前它与 save_draft 同在 finally 且无保护，一旦抛错会冒泡出 finally，
-                # 草稿明明已入库、前端却只看得到断流，误判成「跑完没产出」。
-                try:
-                    await self._record_token_usage(requirement_id, stage_id, usage_acc,
-                                                   codebase_id=codebase_id)
-                except Exception as _usage_err:
-                    logger.warning("[diag] token 统计写入失败（不影响草稿）: %r", _usage_err)
-                # 注意：重跑到「草稿」阶段不再向下游传播 stale——下游输入取自上游的
-                # 「已确认」内容，上游仅草稿变更不影响下游输入；待上游「确认（定稿）」时
-                # 再由 confirm_stage 标记下游，避免每次草稿重跑误打扰。
-                # P0-1 / M1-1：致命失败但保留了正文时，落库 banner 不能说「请确认解锁」——
-                # 前端只显示最后一条 banner，会把前面的失败原因挤掉（误导用户确认一份不可信产出）。
-                if fatal_error:
-                    yield {"type": "banner", "text":
-                           f"⚠️ 阶段 `{stage_id}` 本次运行报告失败（{fatal_error}），正文已作为草稿保留但"
-                           "**不可直接确认**：请先核对内容完整性，必要时重新运行。"}
-                elif degraded_reason:
-                    yield {"type": "banner", "text":
-                           f"⚠️ 阶段 `{stage_id}` 产出已保存为草稿（{degraded_reason}：内容可能不完整），"
-                           "请在右侧审阅确认后再解锁下一阶段。"}
-                else:
-                    yield {"type": "banner", "text":
-                           f"✅ 阶段 `{stage_id}` 产出已保存为草稿（draft），请在右侧审阅后点击「确认」解锁下一阶段。"}
-
-                # ---- F7 分级自动修复（G1）：本轮反思存在「格式类」未达标项且策略允许时，
-                # 自动发起一次修复性重跑（受 max_auto_fix 上限约束；已停滞则停下交人工）。
-                # 递归复用 run_stage(fix_mode="reflection_fix")，所有事件经本生成器一并吐出，
-                # 与前端既有 SSE 通道一致（不新开会话、不破坏 running 状态机）。----
-                saved_state = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
-                stalled = bool(saved_state.get(REFLECTION_STALLED_KEY))
-                # 缺章自愈（section_fill）本身不级联触发反思自动修复，避免两轮自动运行叠加、违背「最多 1 次」预期
-                should, why = self._auto_fix_decision(
-                    stage_id, reflection, stalled, auto_fix_depth) if fix_mode != "section_fill" else (False, "section_fill 不级联反思自动修复")
-                if should:
-                    max_auto = self.reflection_policy(stage_id).get("max_auto_fix")
-                    n_unmet = len([i for i in (reflection.get("items") or []) if not i.get("met")])
-                    yield {
-                        "type": "notice",
-                        "text": (
-                            f"\n🔁 检测到 {n_unmet} 条格式类验收缺陷，自动修复重跑"
-                            f"（第 {auto_fix_depth + 1}/{max_auto} 次）…\n"
-                        ),
-                    }
-                    async for ev in self.run_stage(
-                        stage_id, requirement_id,
-                        provider=provider, model=model, mode=mode, shell_cli=shell_cli,
-                        codebase_id=codebase_id,
-                        fix_mode="reflection_fix", auto_fix_depth=auto_fix_depth + 1,
-                    ):
-                        yield ev
-            else:
-                # 已有具体失败原因播报时不重复：前端收尾只留最后一条 banner，追加这条
-                # 通用文案会把「预算超限 / 缺 CLI / 落库失败」等可操作原因整段挤掉。
-                if not failure_notice_sent:
-                    yield {"type": "banner", "text": "⚠️ 阶段未产生有效产出（或执行失败），未保存可确认草稿。"}
+            logger.debug("[diag] finally full 类型=%s 长度=%s 落库=%s",
+                         type(full).__name__,
+                         len(full) if isinstance(full, str) else "n/a",
+                         "Y" if full else "N")
+            # 记录本次运行的 token 消耗（累加到该阶段的累计值，供看板展示）。
+            # ⚠️ 必须在 `if full:` 之外：失败 / 零产出的运行同样烧了 token（甚至更多——
+            # 重试与长提示词都在失败前发生），记 0 会系统性低估成本。全零 delta 由
+            # record_token_usage 自行跳过（预检失败等未触达 LLM 的场景不写库）。
+            # 单独兜底：统计写库失败绝不能污染后续收尾——此前它与 save_draft 同在
+            # finally 且无保护，一旦抛错会冒泡出 finally。
+            try:
+                await self._record_token_usage(requirement_id, stage_id, usage_acc,
+                                               codebase_id=codebase_id)
+            except Exception as _usage_err:
+                logger.debug("[diag] token 统计写入失败（不影响运行收尾）: %r", _usage_err)
+            # 收尾段（草稿落库 + 落库后处理 + 反思自动修复）已抽出为独立方法，
+            # 事件经此原样透传，顺序与文案不变；token 统计与 ctx 解绑仍留在本 finally。
+            async for _ev in self._finalize_stage_draft(FinalizeContext(
+                full=full, requirement_id=requirement_id, stage_id=stage_id,
+                codebase_id=codebase_id, stage=stage, fix_mode=fix_mode,
+                reflection=reflection, section_fill_original=section_fill_original,
+                section_fill_missing=section_fill_missing,
+                fatal_error=fatal_error, degraded_reason=degraded_reason,
+                failure_notice_sent=failure_notice_sent, auto_fix_depth=auto_fix_depth,
+                provider=provider, model=model, mode=mode, shell_cli=shell_cli,
+            )):
+                yield _ev
             # 解除本次 run 的状态绑定。必须放在 finally 的最后：上面的落库 / 自动修复
             # 重跑都还要读本次 run 的验证结果。递归 run_stage（反思自动修复）各自持有
             # 独立 token，这里的 reset 只还原本层，不会清掉父层的作用域。

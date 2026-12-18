@@ -39,6 +39,28 @@ from ..pending_text import separate_confirmed
 
 logger = logging.getLogger(__name__)
 
+
+def _apply_reflection_stale(rec: Dict[str, Any]) -> None:
+    """对一条阶段状态记录就地置「反思过期」（纯函数：只改 dict，不落库）。
+
+    为什么收拢成一个入口：置 stale 有三条触发路径——验收标准定制 / 恢复默认
+    （``mark_reflection_stale``）、人工编辑草稿（api/stages 编辑接口）、采纳历史
+    版本（api/agent 采纳接口）。三者语义相同（产出或判定基准变了，旧反思结论
+    不再代表当前判定），行为也必须完全一致：除置标记外还要清掉
+    ``REFLECTION_STALLED_KEY``——「多轮未收敛」预警是「同一判定基准下连续两轮
+    unmet 不降」的产物，基准已换该预警不再成立（收敛轨迹本身保留，它是历史
+    事实）。此前两处 API 直接写字段、漏清停滞标记，会出现「手动改稿后自动修复
+    仍被停滞拦住」的矛盾状态。
+
+    模块级纯函数而非 self 方法：测试的内存替身按方法别名复用真实实现
+    （conftest ``mark_reflection_stale = StageStateStore.mark_reflection_stale``），
+    若在方法里再调 self 的其它方法，替身会静默 AttributeError——全部判定收进
+    本函数，任何宿主都能安全借用。
+    """
+    rec[REFLECTION_STALE_KEY] = True
+    rec.pop(REFLECTION_STALLED_KEY, None)
+    rec["updated_at"] = datetime.now().isoformat()
+
 class StageStateStore:
     """阶段状态存储：SurrealDB / 本地文件二选一，由注入的 StorageBackend 决定。
 
@@ -224,6 +246,15 @@ class StageStateStore:
         state["updated_at"] = datetime.now().isoformat()
         await self._persist(requirement_id, stage_id, state, codebase_id=codebase_id)
 
+    def apply_reflection_stale(self, state: Dict[str, Any]) -> None:
+        """对一条**已加载**的阶段状态记录就地置「反思过期」。
+
+        不落库：编辑 / 采纳接口本就要把该记录随其余字段一并持久化，这里只改
+        dict；落库行为由调用方完成。判定逻辑在模块级 ``_apply_reflection_stale``
+        （三处触发路径 + 测试替身共用，见其 docstring）。
+        """
+        _apply_reflection_stale(state)
+
     async def mark_reflection_stale(self, requirement_id: str, stage_id: str) -> int:
         """判定基准变更（验收标准被定制 / 恢复默认）后，标记该阶段各系统既有反思过期。
 
@@ -234,6 +265,7 @@ class StageStateStore:
         只标记**确有反思**的记录：没有反思就没有「过期」可言（尚未运行的阶段改标准，
         不该凭空多出一条黄条）。多代码库下各系统产出独立，逐条标记。
         返回被标记的记录数；读状态失败时返回 0（宁可不标记，也不阻断标准保存本身）。
+        记录级的置标行为统一走模块级 ``_apply_reflection_stale``（三处触发路径共用）。
         """
         marked = 0
         try:
@@ -241,18 +273,13 @@ class StageStateStore:
         except Exception as e:  # noqa: BLE001 —— 标记失败不能连累标准保存
             logger.warning(f"读取阶段状态失败，跳过反思过期标记（req={requirement_id}）: {e}")
             return 0
-        now = datetime.now().isoformat()
         for (sid, cb), rec in (states or {}).items():
             if sid != stage_id:
                 continue
             if not rec.get("reflection") or rec.get(REFLECTION_STALE_KEY):
                 continue
-            rec[REFLECTION_STALE_KEY] = True
-            # 「多轮未收敛」看的是连续两轮 unmet 是否下降——基准已换，该预警不再成立；
-            # 收敛轨迹本身保留（它是历史事实，不是判定）。
-            rec.pop(REFLECTION_STALLED_KEY, None)
-            rec["updated_at"] = now
             try:
+                _apply_reflection_stale(rec)
                 await self._persist(requirement_id, stage_id, rec, codebase_id=cb or None)
             except Exception as e:  # noqa: BLE001
                 logger.warning(

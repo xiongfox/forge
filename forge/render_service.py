@@ -24,6 +24,7 @@ from typing import Any, Dict, Optional
 
 from .prompts_service import SYSTEM_PLACEHOLDERS
 from .runners.common import PROJECT_ROOT
+from .skills_catalog import split_by_execution_need
 
 logger = logging.getLogger(__name__)
 
@@ -58,12 +59,22 @@ class RenderService:
         return text
 
     async def stage_skills_context(self, stage: dict, requirement_id: str = None,
-                                   budget_chars: int = None) -> str:
+                                   budget_chars: int = None, tool_less: bool = False) -> str:
         """加载本阶段引用的技能，拼成「方法指引」文本注入给 LLM。
 
         只内联各 SKILL.md 正文（方法论本体）。不列出 references/scripts/templates：
         纯 LLM 文档阶段模型无文件系统访问能力，「按需查阅」是无法兑现的空头指令；
         构建阶段（CLI）由原生技能目录自行发现配套资源。
+
+        **tool_less**：本次调用走的是自研无工具路径（`runners_doc._run_doc` /
+        `_run_multi_doc`，即 execution_mode 生效值为 self）。此时**不注入依赖本机执行的技能**
+        ——注入一本「怎么用 CLI / 怎么控制桌面」的手册给一个没有命令行的模型，等于把
+        「编造执行证据」合理化。判定口径见 `forge.skills_catalog`（技能自带 scripts/ 或
+        声明 allowed-tools）。被跳过的技能**显式声明**在提示词里，绝不静默丢弃。
+
+        为什么由调用方传而不是在这里查 effective_mode：走哪个 runner 方法就是本次的
+        生效模式（`stage_orchestrator` 已按三层覆盖算过），再查一遍会引入第二个判据源，
+        且容易漏掉「doc 阶段被切成 shell」这类反向情形。
 
         budget_chars：技能段落的**字符预算**（None = 不限制）。技能正文此前**无任何上限**，
         research 阶段两份技能就内联 12,980 字符；窗口越小占比越高，叠加执行器固有开销后
@@ -75,6 +86,15 @@ class RenderService:
             names = await self._skills(stage, requirement_id)
         if not names:
             return ""
+        skipped = []
+        if tool_less:
+            names, skipped = split_by_execution_need(names)
+            if skipped:
+                logger.info(
+                    "阶段 %s 走无工具路径（self）：跳过依赖本机执行的技能 %s", 
+                    stage.get("id"), skipped)
+            if not names:
+                return self._no_tool_skills_note(skipped)
         base = PROJECT_ROOT / "config" / "skills"
         budget = None if budget_chars is None else max(0, int(budget_chars))
         if budget == 0:
@@ -128,14 +148,40 @@ class RenderService:
             if not notes:
                 return ""
             return "\n\n# 参考技能（方法指引）\n" + notes
-        return (
-            "\n\n# 参考技能（方法指引）\n"
+        if skipped:
+            notes += (
+                f"\n（本阶段由自研 runner 单次调用完成，没有命令行 / 浏览器 / 桌面控制权限："
+                f"以下依赖本机可执行环境的技能未注入正文——{'、'.join(skipped)}。"
+                f"不要据此声称你执行过命令、运行过测试或看过屏幕；"
+                f"产出只能基于输入里已有的真实记录。）\n"
+            )
+        preamble = (
+            "下方技能提供了经过验证的方法论，请在完成本阶段任务时优先采用其思路与步骤；"
+            "本阶段没有本机执行能力，技能里提到的命令 / CLI / 脚本只能作为理解参考，"
+            "不要声称执行过。"
+            if tool_less else
             "下方技能提供了经过验证的方法论，请在完成本阶段任务时优先采用其思路与步骤；"
             "若技能提到外部工具 / CLI（如 ast-grep、agent-browser、claude 钩子等），"
-            "在你可用的范围内尽量遵循，不可用则以其思路替代。\n\n"
+            "在你可用的范围内尽量遵循，不可用则以其思路替代。"
+        )
+        return (
+            "\n\n# 参考技能（方法指引）\n"
+            + preamble
+            + "\n\n"
             + "\n\n---\n\n".join(parts)
             + "\n"
             + notes
+        )
+
+    @staticmethod
+    def _no_tool_skills_note(names) -> str:
+        """全部技能都因「本阶段无工具」被跳过时的唯一注入内容（绝不返回空串静默丢失）。"""
+        return (
+            "\n\n# 参考技能（本阶段无本机执行能力）\n"
+            "本阶段由自研 runner 单次调用完成，没有命令行、浏览器或桌面控制权限。\n"
+            f"以下技能依赖本机可执行环境，未注入正文：{'、'.join(names)}。\n"
+            "不要按这些技能的方法去运行任何操作，也不要声称你执行过命令、运行过测试或"
+            "看到过屏幕——本阶段的产出只能基于输入里已有的真实记录。\n"
         )
 
     def patch_missing_placeholders(self, stage: dict, key: str, tpl: str) -> str:

@@ -270,8 +270,11 @@ export const MarkdownView = memo(function MarkdownView({
           : undefined;
         return <Mermaid chart={chart} onSave={save} />;
       }
+      // 代码块默认软换行：AI 产出的长命令行 / 长路径常超过容器宽度，横向滚动条在 2x 屏上
+      // 细到几乎看不见，读者会以为内容被裁掉了。pre-wrap 保留缩进与换行，break-words 让
+      // 超长 token（URL / 路径）也能断开；代价是长代码视觉折行——比「看不到右边一半」可接受。
       return (
-        <pre className={cn("my-3 overflow-auto rounded-lg border border-border bg-slate-950 p-4 text-[13px] leading-5 text-slate-100 shadow-sm", c || "")}>
+        <pre className={cn("my-3 overflow-x-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-slate-950 p-4 text-[13px] leading-5 text-slate-100 shadow-sm", c || "")}>
           <code className="font-mono" {...props}>{children}</code>
         </pre>
       );
@@ -287,10 +290,10 @@ export const MarkdownView = memo(function MarkdownView({
       return <thead className="bg-muted text-[12px] uppercase tracking-wide text-muted-foreground">{children}</thead>;
     },
     th({ children }: any) {
-      return <th className="border-b border-border px-3 py-2 font-semibold">{children}</th>;
+      return <th className="min-w-[72px] border-b border-border px-3 py-2 font-semibold">{children}</th>;
     },
     td({ children }: any) {
-      return <td className="border-b border-border px-3 py-2 align-top">{children}</td>;
+      return <td className="min-w-[72px] border-b border-border px-3 py-2 align-top">{children}</td>;
     },
   }), [references, copiedId, mermaidMap]);
 
@@ -411,7 +414,9 @@ function PendingSectionView({
   };
 
   return (
-    <div className="my-3">
+    // data-pending-section：门禁拦截时「去逐项确认」的滚动锚点。只有待确认模式打标，
+    // 已确认章节不打——否则同一份正文里两个锚点，querySelector 可能命中错的那个。
+    <div className="my-3" data-pending-section={resolvedMode === "pending" ? "" : undefined}>
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
         {seg?.heading || `## ${title}`}
       </ReactMarkdown>
@@ -472,10 +477,10 @@ const mdComponentsPlain = {
     return <thead className="bg-muted text-[12px] uppercase tracking-wide text-muted-foreground">{children}</thead>;
   },
   th({ children }: any) {
-    return <th className="border-b border-border px-3 py-2 font-semibold">{children}</th>;
+    return <th className="min-w-[72px] border-b border-border px-3 py-2 font-semibold">{children}</th>;
   },
   td({ children }: any) {
-    return <td className="border-b border-border px-3 py-2 align-top">{children}</td>;
+    return <td className="min-w-[72px] border-b border-border px-3 py-2 align-top">{children}</td>;
   },
 };
 

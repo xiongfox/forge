@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from .state import orchestrator, state
+from .state import orchestrator
 from .deps import _require_requirement_access
 from ..facts import STATE_GONE, count_by_tier, live_facts
 from ..facts.common import TIER_LABELS, TIER_ORDER, binding_short_name

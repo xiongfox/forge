@@ -318,6 +318,28 @@ class AgentRepoMixin:
         return marked
 
     # ------------------------------------------------------------------
+    # 反向取消通道（心跳捎带下行 + 节点回执）
+    # ------------------------------------------------------------------
+    async def list_unacked_cancelled_tasks(self, node_id: str,
+                                           limit: int = 20) -> List[dict]:
+        """本节点被取消但尚未回执的任务清单（心跳响应下发，节点据此杀本地进程）。
+
+        控制面此前只能「宣布作废」：节点上的 LLM 进程会继续烧 token 跑完全程，
+        结果因 execution_id 占位走幂等分支被丢弃。这里把未回执的取消清单随心跳
+        带下去，节点终止后经 cancel-ack 回执，清单即不再重复下发。
+        """
+        rows = parse_records(await self._q(
+            "SELECT * FROM agent_tasks WHERE lease_owner = $node "
+            "AND status = 'cancelled' "
+            "AND (cancel_acked IS NONE OR cancel_acked = false) LIMIT $limit",
+            {"node": node_id, "limit": limit}))
+        return [_norm_task(r) for r in rows]
+
+    async def ack_task_cancel(self, task_id: str) -> None:
+        """节点回执「本地执行已终止」：置位后心跳清单不再携带该任务。"""
+        await self.update_agent_task(task_id, {"cancel_acked": True})
+
+    # ------------------------------------------------------------------
     # 运行事件（一批一行）
     # ------------------------------------------------------------------
     async def append_run_events(self, execution_id: str, batch_no: int,
@@ -468,7 +490,7 @@ class AgentRepoMixin:
     async def acquire_requirement_lock(
             self, requirement_id, task_id: str, *, node_id: str = None,
             user: str = None, stage: str = None, ttl_seconds: int = 1800,
-            scope_key: str = None) -> Dict[str, Any]:
+            scope_key: str = None, holder_boot_id: str = None) -> Dict[str, Any]:
         """抢需求锁。返回 `{"acquired": bool, "holder": {...}}`。
 
         为什么锁必须落库：并发控制原本靠 `StageRunManager._locks`（进程内
@@ -488,6 +510,9 @@ class AgentRepoMixin:
             "scope_key": scope_key or "",
             "holder_task_id": str(task_id),
             "holder_node": node_id,
+            # 控制面进程代：多控制面共享 DB 时，启动收敛只清已死 boot_id 的锁
+            # （不传 = 执行节点持有，走 holder_node 口径）
+            "holder_boot_id": holder_boot_id,
             "holder_user": user,
             "holder_stage": stage,
             "acquired_at": now.isoformat(),
@@ -496,8 +521,8 @@ class AgentRepoMixin:
             "status": "active",
         }
         patch = {k: holder[k] for k in (
-            "holder_task_id", "holder_node", "holder_user", "holder_stage",
-            "acquired_at", "heartbeat_at", "expires_at", "status")}
+            "holder_task_id", "holder_node", "holder_boot_id", "holder_user",
+            "holder_stage", "acquired_at", "heartbeat_at", "expires_at", "status")}
 
         # ① 无锁记录 → CREATE（同一 rid 第二次 CREATE 会失败，天然互斥）
         cur = await self.get_requirement_lock(mid, scope_key)
@@ -642,6 +667,170 @@ class AgentRepoMixin:
         else:
             rows = parse_records(await self._q("SELECT * FROM requirement_locks"))
         return [_norm_task(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # 控制面进程注册表（boot_id）：多控制面共享 DB 时的锁归属判据
+    # ------------------------------------------------------------------
+    async def register_control_plane(self, boot_id: str, label: str = None,
+                                     lease_seconds: int = 120) -> dict:
+        """控制面启动时注册自己；倒计时租约是唯一存活判据（不用绝对时间，抗时钟漂移）。"""
+        rid = safe_rid(f"control_planes:{boot_id}", expect="control_planes")
+        now = datetime.now()
+        data = {
+            "boot_id": boot_id,
+            "label": label or boot_id,
+            "status": "active",
+            "started_at": now.isoformat(),
+            "last_seen": now.isoformat(),
+            "lease_expires_at": (now + timedelta(seconds=lease_seconds)).isoformat(),
+        }
+        try:
+            await self._q("CREATE $rid CONTENT $data",
+                          {"rid": self._rid_obj(rid), "data": data})
+        except Exception:
+            # 同 boot_id 重注册（测试 / 复用）→ 原地续租，不抛错影响启动
+            await self._q("UPDATE $rid MERGE $patch",
+                          {"rid": self._rid_obj(rid), "patch": data})
+        return data
+
+    async def touch_control_plane(self, boot_id: str, lease_seconds: int = 120) -> bool:
+        """心跳续租：只有 active 的本人能续；返回是否续到（False = 已 stopped / 记录丢失）。"""
+        rid = safe_rid(f"control_planes:{boot_id}", expect="control_planes")
+        now = datetime.now()
+        updated = parse_records(await self._q(
+            "UPDATE $rid MERGE $patch WHERE status = 'active'",
+            {"rid": self._rid_obj(rid),
+             "patch": {"last_seen": now.isoformat(),
+                       "lease_expires_at": (now + timedelta(seconds=lease_seconds)).isoformat()}}))
+        return bool(updated)
+
+    async def mark_control_plane_stopped(self, boot_id: str) -> bool:
+        """优雅退出标记：下次启动可立即识别，无需等心跳租约过期。"""
+        rid = safe_rid(f"control_planes:{boot_id}", expect="control_planes")
+        updated = parse_records(await self._q(
+            "UPDATE $rid MERGE $patch",
+            {"rid": self._rid_obj(rid),
+             "patch": {"status": "stopped", "stopped_at": datetime.now().isoformat()}}))
+        return bool(updated)
+
+    async def list_control_planes(self) -> List[dict]:
+        rows = parse_records(await self._q(
+            "SELECT * FROM control_planes ORDER BY started_at ASC"))
+        return [_norm_task(r) for r in rows]
+
+    async def converge_stale_node_work(self, stale_after_seconds: float = 45) -> Dict[str, int]:
+        """启动时收敛「上一代进程」遗留的 agent 任务与需求锁。
+
+        为什么 `reconcile_orphans` 不够：它只收敛 stage_runs（控制面本地运行）。
+        执行节点任务（agent_tasks）与需求锁（requirement_locks）只靠租约超时收敛，
+        TTL 1800s——全栈重启后，重启前被认领的任务最长 30 分钟内一直显示「运行中」，
+        需求锁一直「被占用」，用户既看到假运行又无法立即重跑。
+
+        两套归属判据，**不合并**（节点与控制面是两种不同的进程身份）：
+        1. 执行节点：`agent_nodes.last_seen`。节点心跳运行期 20s/次、空闲 ~1.5s/次；
+           全栈重启停机（实测 ~55s）必然超过活节点的最大心跳间隙。阈值 45s 小于
+           典型停机（死节点一定被识别）、大于活节点在重启窗口的最坏间隙（不误杀；
+           即便误判，真实结果晚到仍走 late_upload 收敛，不丢数据）。已吊销 / 记录
+           缺失的节点同样视为 stale。
+        2. 控制面：`control_planes.lease_expires_at` 倒计时租约（心跳 20s 推 120s）
+           或 status=stopped（优雅退出）。活进程的 boot_id 不在 stale 集合 →
+           它的锁**必然不动**，这是相对旧 `local_` 前缀口径的本质修正（多控制面
+           共享 DB 时，旧口径会让 A 重启误清 B 活着的锁）。
+
+        收敛三件事：
+        1. stale 节点名下 claimed/running 的任务 → interrupted（与 `expire_agent_tasks`
+           同口径：不写 failure_reason，10 值闭集不污染）；
+        2. stale 节点持有的 active 锁 → expired；
+        3. stale 控制面 boot_id 持有的 active 锁 → expired；无 holder_boot_id 的
+           老锁回退 `local_` 前缀口径（升级过渡窗口，新锁一律带 boot_id）。
+
+        返回 {"tasks": x, "locks": y}。数据库不可用时抛错由调用方兜底（不影响启动）。
+        """
+        now = datetime.now()
+        threshold = now - timedelta(seconds=stale_after_seconds)
+        nodes = {str((n or {}).get("node_id") or ""): n
+                 for n in await self.list_agent_nodes()}
+
+        def _node_stale(node_id: str) -> bool:
+            if not node_id or node_id not in nodes:
+                return True  # 节点记录不存在 → 无人续租
+            node = nodes[node_id]
+            if str(node.get("status") or "") != "active":
+                return True  # 已吊销 = 管理员显式收回执行资格，遗留任务无人续租
+            seen = _as_dt(node.get("last_seen"))
+            return seen is None or seen <= threshold
+
+        stale_nodes = {nid for nid, n in nodes.items() if _node_stale(nid)}
+
+        # 控制面：倒计时租约过期 或 优雅退出标记 = 已死进程。
+        # 活进程的 boot_id 不在此集合 → 它持有的锁绝不动（多控制面安全的根本）。
+        stale_boot_ids = set()
+        for cp in await self.list_control_planes():
+            bid = str(cp.get("boot_id") or "")
+            if not bid:
+                continue
+            if str(cp.get("status") or "") != "active":
+                stale_boot_ids.add(bid)
+                continue
+            expires = _as_dt(cp.get("lease_expires_at"))
+            # 缺租约字段（历史数据）按「已死」处理：宁可让用户重跑，也不让需求被永久锁死
+            if expires is None or expires <= now:
+                stale_boot_ids.add(bid)
+
+        # ① stale 节点的运行中任务 → interrupted
+        marked_tasks = 0
+        rows = parse_records(await self._q(
+            "SELECT * FROM agent_tasks WHERE status IN ['claimed', 'running']"))
+        for row in rows:
+            owner = str(row.get("lease_owner") or "")
+            # 无主任务（历史数据 / 手工插入）不判：没有「谁在跑」的事实就不编结论
+            if owner and owner in stale_nodes:
+                rid = record_id_to_str(row.get("id"))
+                if not rid:
+                    continue
+                await self._q(
+                    "UPDATE $rid MERGE $patch",
+                    {"rid": self._rid_obj(rid),
+                     "patch": {"status": "interrupted", "outcome": "interrupted",
+                               "finished_at": now.isoformat(),
+                               "reason_detail": "服务重启：执行节点已随上次进程终止，"
+                                                "任务不可续跑，需重新发起"}})
+                marked_tasks += 1
+
+        # ② 需求锁归属收敛：stale 节点 / stale 控制面 / 老数据无 boot_id 的 local_ 锁
+        marked_locks = 0
+        locks = parse_records(await self._q(
+            "SELECT * FROM requirement_locks WHERE status = 'active'"))
+        for row in locks:
+            holder_node = str(row.get("holder_node") or "")
+            holder_boot = str(row.get("holder_boot_id") or "")
+            holder_task = str(row.get("holder_task_id") or "")
+            stale = bool(
+                (holder_node and holder_node in stale_nodes)
+                or (holder_boot and holder_boot in stale_boot_ids)
+                # 老锁没有 boot_id：回退旧口径（新锁一律带 boot_id，不走这条）
+                or (not holder_boot and holder_task.startswith("local_"))
+            )
+            if not stale:
+                continue
+            rid = record_id_to_str(row.get("id"))
+            if not rid:
+                continue
+            await self._q(
+                "UPDATE $target MERGE $patch WHERE id = $target",
+                {"target": self._rid_obj(rid),
+                 "patch": {"status": "expired",
+                           "released_at": now.isoformat(),
+                           "release_reason": "服务重启收敛：持锁进程已终止"}})
+            marked_locks += 1
+
+        if marked_tasks or marked_locks:
+            logger.warning(
+                "启动收敛：上代进程遗留任务 %d 条 → interrupted，需求锁 %d 条 → expired"
+                "（stale 节点：%s，stale 控制面：%s）", marked_tasks, marked_locks,
+                ", ".join(sorted(stale_nodes)) or "无",
+                ", ".join(sorted(stale_boot_ids)) or "无")
+        return {"tasks": marked_tasks, "locks": marked_locks}
 
 
 def _lock_takeable(lock: Dict[str, Any], now: datetime) -> bool:

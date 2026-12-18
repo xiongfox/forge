@@ -127,4 +127,14 @@ describe("MarkdownView 待确认事项交互", () => {
     expect(screen.queryByText("待确认事项")).toBeNull();
     expect(screen.getByText("已确认事项")).toBeInTheDocument();
   });
+
+  it("回落文档解析时过滤否定式占位项「无」（截图回归）", () => {
+    // 2026-12-12 截图：后端权威列表为空、文档写了 `- [ ] 无`，旧实现把它当决策项渲染成
+    // 「仍待确认（1 项）— 无」，用户无法确认出任何结论。前端回落解析必须与后端同口径。
+    const doc = "## 待确认事项\n\n- [ ] 无\n- [ ] 暂无待确认事项\n";
+    render(<MarkdownView content={doc} pendingItems={[]} confirmedItems={[]} />);
+    expect(screen.queryByText("仍待确认（2 项）")).toBeNull();
+    expect(screen.queryByText("无")).toBeNull();
+    expect(screen.queryByRole("button", { name: /确认此项/ })).toBeNull();
+  });
 });

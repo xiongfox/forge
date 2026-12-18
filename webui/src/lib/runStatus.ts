@@ -18,7 +18,7 @@ import { fmtDate } from "./utils";
 import type { RunSummary } from "./api";
 
 /** 后端 10 值 failure_reason 的中文标签（唯一映射处；后端给的是码，前端给的是话） */
-export const FAILURE_REASON_LABELS: Record<string, string> = {
+const FAILURE_REASON_LABELS: Record<string, string> = {
   timeout: "执行超时",
   cancelled: "运行被取消",
   nonzero_exit: "执行器非零退出",

@@ -8,7 +8,7 @@
 
 import pytest
 
-from forge.remote_db import RemoteForgeDB, RemoteRunStore, SnapshotMiss
+from forge.remote_db import RemoteForgeDB, SnapshotMiss
 from forge.stage_store import StageStateStore
 from forge.store.backend import stage_state_rid
 from forge.store.common import review_findings_rid, review_scope_rid
@@ -116,23 +116,20 @@ async def test_bindings_scoped_to_requirement(remote):
 # 写：全部进缓冲，collect 一次交出
 # ---------------------------------------------------------------------------
 async def test_writes_are_buffered_until_collect(remote):
-    assert remote.has_writes() is False
     rid = stage_state_rid(REQ, "product_design", "cb1")
     await remote.upsert_stage_state(rid, {"stage_id": "product_design",
                                          "codebase_id": "cb1",
                                          "requirement_id": REQ,
                                          "status": "draft",
                                          "draft_content": "新一轮草稿"})
-    assert remote.has_writes() is True
     writes = remote.collect()
     assert list(writes["stage_states"]) == [rid]
     assert writes["stage_states"][rid]["draft_content"] == "新一轮草稿"
 
 
 async def test_run_records_deduped_by_attempt(remote):
-    store = RemoteRunStore(remote)
-    await store.upsert_run({"attempt_no": "a1", "status": "running"})
-    await store.upsert_run({"attempt_no": "a1", "status": "done", "outcome": "success"})
+    remote.record_run({"attempt_no": "a1", "status": "running"})
+    remote.record_run({"attempt_no": "a1", "status": "done", "outcome": "success"})
     runs = remote.collect()["runs"]
     assert len(runs) == 1 and runs[0]["status"] == "done"
 

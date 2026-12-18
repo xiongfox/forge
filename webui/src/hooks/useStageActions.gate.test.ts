@@ -66,6 +66,7 @@ function harness(stage: StageInfo = makePlanStage()) {
     refreshMeta: vi.fn().mockResolvedValue({}),
     refreshLedger: vi.fn().mockResolvedValue(undefined),
     gateGuide: vi.fn(),
+    openLedger: vi.fn(),
   };
   return deps;
 }
@@ -91,6 +92,8 @@ describe("useStageActions · 确认 409 的分流", () => {
 
     expect(deps.gateGuide).not.toHaveBeenCalled();
     expect(deps.refreshLedger).toHaveBeenCalledWith("r1", "cb1");
+    // 拦截提示与处理现场在一起：toast 之外必须直接打开台账面板（不只给一句报错）
+    expect(deps.openLedger).toHaveBeenCalled();
     expect(deps.push).toHaveBeenCalledWith(
       expect.stringContaining("跨系统交互契约台账尚有 1 条未闭环"), "err"
     );

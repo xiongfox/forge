@@ -363,7 +363,6 @@ def write_runtime_config(out_path: Path, providers_path: Path = None,
 
 
 if __name__ == "__main__":
-    import sys
     out = Path(__file__).parent.parent / ".tmp" / "litellm_config.generated.yaml"
     res = write_runtime_config(out)
     for w in res.get("_warnings", []):

@@ -27,12 +27,14 @@ export function DocMetaBar({
         "flex items-center justify-between gap-2 rounded-md border border-dashed border-border px-3 py-1.5 text-[11px] text-muted-foreground",
         className,
       )}>
-        <span>尚无版本记录（单机直跑或历史数据）</span>
+        {/* 窄屏：左侧长句可截断，右侧「版本」按钮必须保持单行——否则按钮被 flex 压到
+            一个字的宽度，两个汉字就竖排成「版 / 本」。 */}
+        <span className="min-w-0 truncate">尚无版本记录（单机直跑或历史数据）</span>
         {onOpenHistory && (
           <button
             type="button"
             onClick={onOpenHistory}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
             <History className="h-3 w-3" />版本
           </button>
@@ -82,7 +84,7 @@ export function DocMetaBar({
         <button
           type="button"
           onClick={onOpenHistory}
-          className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          className="ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-1.5 py-0.5 hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
           <History className="h-3 w-3" />历史版本
         </button>

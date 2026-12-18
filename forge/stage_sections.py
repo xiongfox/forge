@@ -126,6 +126,52 @@ def extract_section_block(content: str, match: str) -> Optional[str]:
     return None
 
 
+def extract_section_blocks(content: str, match: str) -> str:
+    """按 `match` 正则抽取**全部**命中标题的章节区块（含子标题），按出现顺序拼接。
+
+    与 `extract_section_block` 的差别只有两点：① 取全部命中而非首个；② 返回空串而非
+    None（调用方据此判断「整段不注入」）。
+
+    三个必须由本函数承担的口径（都是踩过的坑）：
+      - **标题命中用正则**，与 `required_sections.match` 同一语义（`re.search` 在标题
+        文本上做关键词级匹配）。抽取方与门禁方共用一份 `match`，不允许各写一套关键词
+        ——否则会出现「门禁认『对照』，抽取只认『能力缺口』」这种自相矛盾；
+      - **子标题归属父块**（`_extract_section_block` 已按「同级或更高级才截断」实现）。
+        影响模块 / 高风险改动点这类内容往往写在 `###` 子节里，按行切分会整段丢；
+      - **已被父块吃掉的子标题不再重复输出**（游标直接跳到块尾），否则同一段正文
+        会以「父块 + 子块」出现两遍，白占注入预算。
+    """
+    if not content or not match:
+        return ""
+    try:
+        mre = re.compile(match, re.IGNORECASE)
+    except re.error:
+        logger.warning(f"章节抽取 match 正则非法（跳过）: {match!r}")
+        return ""
+    lines = content.splitlines()
+    out: List[str] = []
+    i = 0
+    while i < len(lines):
+        hm = _PENDING_SECTION_RE.match(lines[i])
+        if not hm or not mre.search(hm.group(2)):
+            i += 1
+            continue
+        level = len(hm.group(1))
+        # 块尾用**行索引**算，不能用 `_extract_section_block` 的返回值 splitlines() 反推：
+        # 后者在「正文末尾无空行、下一个标题紧挨着」时会多算一行，把下一个匹配的兄弟
+        # 章节整个吞掉（实测 `## 对照一/二/三` 只抽到一、三）。有空行时恰好抵消，
+        # 所以老测试没发现——这正是必须按索引推进的理由。
+        end = i + 1
+        while end < len(lines):
+            nh = _PENDING_SECTION_RE.match(lines[end])
+            if nh and len(nh.group(1)) <= level:
+                break
+            end += 1
+        out.append("\n".join(lines[i:end]))
+        i = end
+    return "\n\n".join(out)
+
+
 def validate_required_sections(stage: Dict[str, Any], content: str) -> List[Dict[str, Any]]:
     """对阶段产出做确定性章节结构校验。
 

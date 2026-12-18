@@ -156,9 +156,9 @@ const PARALLEL_STATUS_ALIAS: Record<string, ParallelRunStatus> = {
  * - 只有 >=2 个绑定系统才谈得上并行（单系统与普通「运行」等价，多一排状态只是噪音）；
  * - 仅在存在并行活动（任一系统非 idle）时返回条目——否则单系统日常运行会平白多出一排灰点。
  *
- * 状态取值来自后端 `/status/all`：Agent 任务态优先，旧本地会话态兜底。两套词表都经
- * `PARALLEL_STATUS_ALIAS` 归一；真·未知取值一律按 idle 处理（后端新增状态不应让前端崩
- * 或误显示为「完成」）。
+ * 状态取值来自后端 `/status/all` 的 Agent 任务表；经 `PARALLEL_STATUS_ALIAS` 把任务态
+ * （pending / claimed / failed / interrupted / cancelled 等）与历史会话态词表统一归一到
+ * 展示态；真·未知取值一律按 idle 处理（后端新增状态不应让前端崩或误显示为「完成」）。
  */
 export function parallelSystemChips(
   codebases: CodebaseBinding[] | undefined,

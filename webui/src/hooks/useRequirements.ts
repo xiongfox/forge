@@ -55,7 +55,7 @@ export function useRequirements() {
         if (cancelled) return;
         setRequirements((prev) =>
           prev.map((r) => (r.id === selectedId
-            ? { ...r, content: full.content, clarification: full.clarification }
+            ? { ...r, content: full.content }
             : r))
         );
       } catch { /* ignore */ }

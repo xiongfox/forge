@@ -1,6 +1,5 @@
 """待确认章节解析所用的正则常量。"""
 
-import logging
 import re
 
 __all__ = [

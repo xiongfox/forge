@@ -11,7 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Query, Request
 
-from .state import db, orchestrator, run_manager, state
+from .state import db, orchestrator, run_store, state
 from .deps import _require_admin
 from .. import effect_metrics
 from ..store.runs_store import FAILURE_REASONS, INTERCEPT_REASONS, PENDING_FIELDS
@@ -32,7 +32,7 @@ async def get_run_metrics(
     需要管理员权限：指标属于诊断数据，含 provider/model 配置与失败原因分布。
     """
     _require_admin(request)
-    store = run_manager.run_store
+    store = run_store
     if store is None:
         return {
             "available": False,
@@ -71,7 +71,7 @@ async def set_effect_metrics_baseline(
     重复调用 = 重新计时（覆盖旧基线）。
     """
     _require_admin(request)
-    store = run_manager.run_store
+    store = run_store
     stats = await store.stats(requirement_id) if store else {}
     payload = {
         "captured_at": datetime.now().isoformat(),
@@ -132,7 +132,7 @@ async def get_effect_metrics(
     `max_requirements` 封顶，并在 `scope.requirements_covered` 里如实说明覆盖了多少条。
     """
     _require_admin(request)
-    store = run_manager.run_store
+    store = run_store
     run_stats = await store.stats(requirement_id) if store else {}
 
     # 需求列表：指定需求就只算它；否则按创建顺序取前 N 个（覆盖数如实回报）
@@ -148,6 +148,10 @@ async def get_effect_metrics(
 
     states = []
     reports = []
+    # 台账准确性指标的数据源：条目（假阳 / 假分歧）+ 漏写清单的人工决定（假阴）。
+    # 只读已有记录，不重扫仓库、不重跑核验——度量端点不能变成第二个「扫描器」。
+    ledger_entries: list = []
+    ledger_decisions: dict = {}
     for rid in rids:
         try:
             per = await state.list_states(rid)
@@ -162,16 +166,25 @@ async def get_effect_metrics(
                     reports.append(rep)
         except Exception as e:
             logger.warning(f"需求 {rid} 契约核验失败（跳过）: {e}")
+        try:
+            if orchestrator.ledger_enabled():
+                ledger_entries.extend(await orchestrator.get_ledger_entries(rid) or [])
+                lst = await orchestrator.get_ledger_state(rid) or {}
+                ledger_decisions.update(lst.get("discover_decisions") or {})
+        except Exception as e:
+            logger.warning(f"需求 {rid} 台账条目读取失败（跳过）: {e}")
 
     report = effect_metrics.assemble(
         states=states,
         run_stats=run_stats,
         regression_reports=reports,
+        ledger={"entries": ledger_entries, "decisions": ledger_decisions},
         scope={
             "requirement_id": requirement_id,
             "requirements_covered": len(rids),
             "requirements_with_contract_check": len(reports),
             "state_records": len(states),
+            "ledger_entries": len(ledger_entries),
             "max_requirements": max_requirements,
         },
     )

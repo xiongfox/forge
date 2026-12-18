@@ -17,10 +17,12 @@
 #   use_gateway  是否让该 CLI 走 forge 的 LiteLLM 代理（true / false）
 #
 # use_gateway 说明（「兼容 forge LLM 配置」的总开关）：
-#   默认 true  = 走本地 LiteLLM 代理（统一出口、模型取 providers.yaml 那套局域网/云端模型）。
-#                **不写这个字段就是走网关**，不必逐台机器重复声明。
-#   false     = 仅当该 CLI 已登录、且明确要用它自己的账号与模型时才设（逃生口）；
-#               此时模型下拉展示 CLI 内建模型清单。
+#   未写 = 取执行器默认：trae / dsh 默认 true，codebuddy 默认 **false**（native）——
+#          codebuddy 的免费模型 hy4flash-free 只在 CLI 自身账号/端点下可用，不在网关的
+#          providers.yaml 模型清单里。
+#   true  = 走本地 LiteLLM 代理（统一出口、模型取 providers.yaml 那套局域网/云端模型）。
+#   false = 仅当该 CLI 已登录、且明确要用它自己的账号与模型时才设（逃生口）；
+#           此时模型下拉展示 CLI 内建候选 + 默认模型（账号实际可用以运行时提示为准）。
 #   三个 CLI 的注入通道不同（进程级隔离，均不改各自全局配置）：
 #     codebuddy  环境变量 CODEBUDDY_BASE_URL / MODEL / API_KEY（CLI 官方支持）
 #     trae       -c model_providers.forge={base_url=...,env_key=...} + -c model=<别名>
@@ -38,7 +40,10 @@ overrides:
   # 裸名 `codebuddy` 探测不到 → 显式给绝对路径。shebang 用 env node，实测 v2.184.0 在 v22 下可运行。
   codebuddy:
     bin: /Users/me/.nvm/versions/node/v14.21.3/bin/codebuddy
-    # 默认已走网关（模型取 providers.yaml），无需再写 use_gateway: true。
+    # 2026-12-17：选择 codebuddy CLI 时使用其免费模型 hy4flash-free（不走 LiteLLM 网关）。
+    # hy4flash-free 只在 CodeBuddy 自身账号/端点下可用；需先完成 `codebuddy` 登录。
+    use_gateway: false
+    model: hy4flash-free
   trae:
     # Codex 系走 -c 注入，默认已走网关，无需显式声明。
   dsh:

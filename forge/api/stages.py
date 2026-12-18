@@ -1,45 +1,27 @@
 """forge · stages API 路由（从 server.py 拆分，端点契约不变）"""
-import os
-import json
-import re
-import yaml
-import asyncio
-import uuid
-import time
-import hashlib
 import logging
-from pathlib import Path
 from typing import Optional, List, Dict, Any
-from datetime import datetime
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Request, Response,
-    Header, Depends, BackgroundTasks,
+    APIRouter, HTTPException, Query, Request,
 )
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import orchestrator, state, db, run_store
 from .deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
-    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+    _require_requirement_access,
 )
-from .. import auth as auth_mod
 from ..cli_executors import DEFAULT_SHELL_CLI
 from ..stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
-    RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
+    LEDGER_STAGE_ID, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
     HUMAN_CONFIRMED_ITEMS_KEY, REVIEWER_OVERRIDE_KEYS,
 )
 from ..code_review import REVIEW_STAGE_ID
 from ..review.scope import review_scope_visible
-from ..ledger import ledger_auto_ingest_allowed
 from ..pending_text import separate_confirmed
-from ..stage_orchestrator import UpstreamPendingError
-from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
+from ..stage_store import _sys_suffix
 from ..store.runs_store import summarize_run
-from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +97,7 @@ async def _recent_runs_by_stage(requirement_id: str,
     - 读不到存储（无 run_store / DB 不可达）时返回空 dict——**不猜、不编**，
       前端没有该字段就当没有运行历史。
     """
-    store = run_manager.run_store
+    store = run_store
     if store is None or not requirement_id:
         return {}
     try:
@@ -363,6 +345,10 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             # 该阶段是否允许「未运行直接确认」（sdlc.yaml: confirm_without_run，如 build）：
             # 供前端在 pending 态也放开「确认」入口（二次确认后标记为外部完成并解锁下游）
             "confirm_without_run": orchestrator.allows_confirm_without_run(st),
+            # 是否为写码阶段（sdlc.yaml: writes_code，与后端 stage_writes_code 同一判据）：
+            # 前端的变更清单 / 客观验证面板、上游门禁提示与确认按钮禁用逻辑一律以它为准，
+            # 不再硬编码 stage_id === "build"——自定义写码阶段同样具备这些能力（红线 3）。
+            "writes_code": orchestrator.stage_writes_code(st),
             # 待确认事项 = 产出文档中的 - [ ] 项 +（review）评审范围 4 要素中未确认的
             "pending_items": content_items + [it for it in scope_items if not it.get("confirmed")],
             # 已确认事项 = 产出文档中的 - [x] 项 +（review）已确认的评审范围 4 要素。
@@ -509,7 +495,8 @@ async def update_draft(stage: str, requirement_id: str = Query(...), body: Draft
         st_state.pop(k, None)
     # F5 保鲜：产出被人工编辑 → 既有反思结论已不代表当前产出，标记 reflection_stale=true。
     # 确认门会据此拦截并引导先「重新反思」；re-reflect API 刷新后清除（见 update_reflection）。
-    st_state["reflection_stale"] = True
+    # 置标行为统一走 state_store 入口（顺带清停滞预警，与 mark_reflection_stale 同口径）。
+    state.apply_reflection_stale(st_state)
     # 人工编辑也进版本链：否则「谁在什么时候改了什么」只有自动运行留痕，
     # 而人工改动恰恰是最需要追责的那一类（它是唯一绕过 AI 的写入路径）。
     # 先追加版本、再把署名并进同一条状态记录，避免两次落库（第二次会把

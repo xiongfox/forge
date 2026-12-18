@@ -1,10 +1,10 @@
-"""需求锁的对外契约：两类 409 必须可区分，且锁文案只有一处实现。
+"""需求锁对外契约 + 旧本地执行通道退场后的边界。
 
-为什么值得专门测：这两类冲突在后端都是「409」，但**前端处置完全相反**——
-  * 本机同阶段已在跑（stage_running）→ 改走 GET /stream 续看；
-  * 需求被别人占着（requirement_locked）→ 必须停手并显示占用条，去订阅只会 404 静默。
-旧实现两者都是字符串 detail，前端只能「一律当已在跑」，跨节点占用时表现为
-「点了运行什么也没发生」——用户无从解释，也无从自救。
+锁的两类冲突必须可区分，且文案只有一处实现：
+  * 需求被别人占着（`requirement_locked`）→ 409 带结构体 detail，前端停手并显示占用条；
+  * 同一阶段重复点击 → 建任务去重返回既有任务（不起第二条）。
+「本机已在跑」这一类已随旧本地执行通道下线消失；第三个测试守住三条旧端点
+只返回 410 迁移指引、不再启动任何进程。锁的细粒度口径见 test_stage_lock_scope.py。
 """
 
 import asyncio
@@ -15,7 +15,8 @@ from starlette.requests import Request
 
 import forge.api.agent as agent_api
 import forge.api.stage_run as sr
-from forge.stage_run_manager import RequirementLocked, lock_message
+from forge.requirement_lock import RequirementLocked, lock_message
+from test_agent_api import ADMIN, REQ, _req, wired  # noqa: F401 - wired 是 fixture
 
 
 HOLDER = {
@@ -37,50 +38,44 @@ def admin_request() -> Request:
     })
 
 
-class _LockedManager:
-    """把 start 换成「锁冲突」：模拟别的节点已占着该需求。"""
-
-    async def start(self, *_a, **_k):
-        raise RequirementLocked(HOLDER)
-
-
-class _ExistingManager:
-    """本机同阶段已在跑：返回 (session, existing=True)。"""
-
-    async def start(self, *_a, **_k):
-        return object(), True
-
-
-def test_lock_conflict_carries_structured_detail(monkeypatch):
-    monkeypatch.setattr(sr, "run_manager", _LockedManager())
-    monkeypatch.setattr(sr, "_require_requirement_access", lambda *a, **k: asyncio.sleep(0))
-
+def test_lock_conflict_carries_structured_detail(wired):  # noqa: F811
+    """需求被别人占着：建任务返回 409，detail 是结构体且文案来自 lock_message。"""
+    key = (REQ, "plan|")
+    wired.locks[key] = {
+        **HOLDER, "requirement_id": REQ, "holder_task_id": "other-task",
+        "holder_node": "MacBook-B", "scope_key": "plan|",
+    }
+    body = {"type": "stage_run", "requirement_id": REQ, "stage": "plan",
+            "codebase_id": "", "params": {}}
     with pytest.raises(HTTPException) as ei:
-        asyncio.run(sr.api_stage_run("plan", requirement_id="r1", request=admin_request()))
-
+        asyncio.run(agent_api.api_create_task(_req(ADMIN), body))
     ex = ei.value
     assert ex.status_code == 409
     assert ex.detail["code"] == "requirement_locked"
-    assert ex.detail["holder"]["holder_user"] == "users:zhang"
-    assert ex.detail["requirement_id"] == "r1"
-    assert "张" in ex.detail["message"] or "zhang" in ex.detail["message"]
+    assert ex.detail["holder"]["holder_node"] == "MacBook-B"
+    assert ex.detail["message"] == lock_message(wired.locks[key])
+    assert "zhang" in ex.detail["message"]
 
 
-def test_local_running_409_is_distinguishable(monkeypatch):
-    """本机同阶段在跑仍是 409，但 code 必须是 stage_running（前端据此去续看）。"""
-    monkeypatch.setattr(sr, "run_manager", _ExistingManager())
-    monkeypatch.setattr(sr, "_require_requirement_access", lambda *a, **k: asyncio.sleep(0))
-
-    with pytest.raises(HTTPException) as ei:
-        asyncio.run(sr.api_stage_run("plan", requirement_id="r1", request=admin_request()))
-
-    assert ei.value.status_code == 409
-    assert ei.value.detail["code"] == "stage_running"
-    assert "holder" not in ei.value.detail
+def test_legacy_single_stage_endpoints_return_410(monkeypatch):
+    """旧本地执行通道的三个端点保留路由但返回 410 + 迁移指引，不再起本机进程。"""
+    monkeypatch.setattr(sr, "_require_requirement_access",
+                        lambda *a, **k: asyncio.sleep(0))
+    calls = [
+        lambda: sr.api_stage_run("plan", requirement_id="r1", request=admin_request()),
+        lambda: sr.api_stage_run_stream("plan", requirement_id="r1", request=admin_request()),
+        lambda: sr.api_stage_run_cancel("plan", requirement_id="r1", request=admin_request()),
+    ]
+    for fn in calls:
+        with pytest.raises(HTTPException) as ei:
+            asyncio.run(fn())
+        assert ei.value.status_code == 410
+        assert ei.value.detail["code"] == "legacy_channel_removed"
+        assert "POST /api/agent/tasks" in ei.value.detail["message"]
 
 
 def test_lock_message_single_implementation():
-    """单机通道与 Agent 通道说的是同一句话（历史上一个说「本机」一个说「尚未被节点认领」）。"""
+    """锁文案只有一份实现（建任务、扇出/并行组、前端占用条共用）。"""
     assert RequirementLocked(HOLDER).message() == lock_message(HOLDER)
     assert agent_api._lock_message(HOLDER) == lock_message(HOLDER)
     # 没有节点时给出中性占位，而不是「本机」（跨节点场景下「本机」是错的）

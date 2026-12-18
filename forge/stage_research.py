@@ -25,15 +25,25 @@ class StageResearchMixin:
     def _research_service(self) -> ResearchService:
         """按当前实例装配服务。
 
-        两个依赖都从 self 上取，缺哪个就回落默认：
+        依赖都从 self 上取，缺哪个就回落默认：
         - `state.forge_db`：绑定读写（没有 state 时传 None，服务侧按「无绑定」处理）；
-        - `_walk_feature`：仓库扫描（`StageRepoMixin` 的 staticmethod；测试可替换）。
+        - `_walk_feature`：仓库扫描（`StageRepoMixin` 的 staticmethod；测试可替换）；
+        - `policies.realized_detection`：业务角色 / 意图信号覆盖（sdlc.yaml，
+          P1-9 外置——通用层不再硬编码某业务域的角色名）。
 
         每次调用都现取而非缓存：`_walk_feature` 常被测试替换，缓存会让替换失效。
         """
+        overrides = {}
+        try:
+            overrides = dict(getattr(self._config_service(), "realized_detection_config", None) or {})
+        except Exception:  # noqa: BLE001 - 配置缺失回落内置默认
+            overrides = {}
         return ResearchService(
             db=getattr(getattr(self, "state", None), "forge_db", None),
             walk_feature=getattr(self, "_walk_feature", None),
+            core_roles=overrides.get("core_roles") or None,
+            outbound_intent_markers=overrides.get("outbound_intent_markers") or None,
+            inbound_role_markers=overrides.get("inbound_role_markers") or None,
         )
 
     async def _realized_detection(self, requirement_id: str, codebase_id: str = None):

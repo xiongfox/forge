@@ -204,6 +204,14 @@ class ForgeDBCore:
             await db.query(
                 "DEFINE INDEX IF NOT EXISTS idx_lock_req ON requirement_locks "
                 "FIELDS requirement_id;")
+            # 控制面进程注册表：每个控制面进程一个 boot_id，注册 → 心跳 → 退出标记。
+            # 启动收敛据此区分「死进程遗留锁」与「别的活进程持有的锁」，
+            # 替代多控制面下会互踩的 local_ 前缀口径（见 db_agent.converge_stale_node_work）。
+            # lease_expires_at 是倒计时租约（唯一存活判据），status=stopped 表示优雅退出。
+            await db.query("DEFINE TABLE IF NOT EXISTS control_planes SCHEMALESS;")
+            await db.query(
+                "DEFINE INDEX IF NOT EXISTS idx_cp_lease ON control_planes "
+                "FIELDS status, lease_expires_at;")
             # M4 配置服务端化：角色注册表从 config/agents.yaml 搬进库（那里降级为
             # 「首启种子 + 导出产物」）。理由见 store/db_roles.py 模块头。
             await db.query("DEFINE TABLE IF NOT EXISTS roles SCHEMALESS;")
@@ -216,10 +224,12 @@ class ForgeDBCore:
             await db.query("DEFINE TABLE IF NOT EXISTS provider_settings SCHEMALESS;")
             # 效果度量基线：按 scope 存一份累计快照 + 打基线时间，供「基线以来」增量对比
             await db.query("DEFINE TABLE IF NOT EXISTS metric_baselines SCHEMALESS;")
-            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks / roles / config_snapshots / providers / provider_settings / metric_baselines 表就绪")
+            logger.info("✅ forge requirements / stage_states / requirement_codebases / stage_templates / requirement_stage_overrides / review_configs / users / sessions / agent_nodes / agent_tasks / run_events / gate_results / stage_doc_revisions / requirement_locks / control_planes / roles / config_snapshots / providers / provider_settings / metric_baselines 表就绪")
             self._schema_ready = True
         except Exception as e:
-            logger.warning(f"⚠️ SurrealDB 初始化失败（将走文件兜底）: {e}")
+            # 注意：已显式配置 SurrealDB 时初始化失败是**致命**的（下方直接 raise），
+            # 不会回落文件兜底——旧文案「将走文件兜底」会误导运维以为服务可用。
+            logger.error("SurrealDB 初始化失败（已配置 DB，不做文件兜底，服务启动中止）: %s", e)
             raise
 
     @staticmethod

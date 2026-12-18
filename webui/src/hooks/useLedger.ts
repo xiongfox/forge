@@ -357,6 +357,25 @@ export function useLedger(deps: LedgerDeps) {
     }
   };
 
+  // 漏写清单的人工决定（采纳 / 忽略 / 撤销）：留痕后立刻重扫一次，让面板与
+  // discover_adopt_rate 的分母同源。决定落库在台账状态的 discover_decisions（按 stable key）。
+  const handleDecideUnregistered = async (
+    item: { kind?: string; caller_id?: string; callee_id?: string; iface: string },
+    decision: "adopted" | "ignored" | "clear",
+  ): Promise<LedgerUnregistered | null> => {
+    if (!selectedId) return null;
+    try {
+      await api.setUnregisteredDecision(selectedId, { ...item, decision });
+      push(decision === "adopted" ? "已采纳：请让产出侧 research 补写这条交互"
+        : decision === "ignored" ? "已忽略：该提示不再出现（可撤销）"
+        : "已撤销决定", "ok");
+      return await api.getUnregisteredInteractions(selectedId, false);
+    } catch (e) {
+      push("记录漏写决定失败：" + (e as Error).message, "err");
+      return null;
+    }
+  };
+
   // 构建依赖覆盖（pom / SDK）：面板展开时才调用。要走仓库，首次约数秒（后端按仓库缓存
   // 10 分钟），所以不并进 refreshLedger——否则每次打开台账都等它。
 
@@ -379,5 +398,6 @@ export function useLedger(deps: LedgerDeps) {
     handleDismissCandidate,
     handleSetScope,
     handleScanUnregistered,
+    handleDecideUnregistered,
   };
 }

@@ -322,7 +322,6 @@ def compute_run_stats(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
              budget 类换配置 30min 内成功；pending 类不限配置 24h 内成功；
              env 类不限配置 30min 内成功。同 (需求, 阶段, 系统)。
     """
-    from datetime import datetime, timedelta
 
     terminal = [r for r in runs if r.get("outcome") in TERMINAL_OUTCOMES
                 or r.get("status") in ("done", "error", "blocked")]

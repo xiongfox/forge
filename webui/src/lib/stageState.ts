@@ -78,7 +78,11 @@ export interface StageState {
 
 const STATE_META: Record<StageStateKey, { label: string; shortLabel: string; tone: StageTone }> = {
   disabled:         { label: "已停用",     shortLabel: "停用",   tone: "neutral" },
-  stale:            { label: "需重跑",     shortLabel: "需重跑", tone: "amber" },
+  // stale=红：与 stageView.ts 五档状态色（mermaid classDef / 图例 / 色点）逐值对齐——
+  // 「同一状态=同一颜色」是 index.css 声明的全站纪律；此前徽标 amber 与流程图 red
+  // 是同一状态两种色（2026-12-06 多维度评审 P1）。红留给 stale 与 rejected 两个
+  // 「不能直接确认」的否定态；warn 黄只用于「可确认但有条件」的提示语义。
+  stale:            { label: "需重跑",     shortLabel: "需重跑", tone: "red" },
   rejected:         { label: "已驳回",     shortLabel: "驳回",   tone: "red" },
   running:          { label: "运行中",     shortLabel: "运行中", tone: "blue" },
   pending_confirm:  { label: "草稿待确认", shortLabel: "待确认", tone: "amber" },

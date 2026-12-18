@@ -1,7 +1,7 @@
 import { CheckCircle2, Loader2, Wrench, XCircle } from "lucide-react";
 import { cn } from "../lib/utils";
 import { Button } from "./ui";
-import { api, type ReviewFinding } from "../lib/api";
+import { type ReviewFinding } from "../lib/api";
 
 function severityMeta(sev: string): { label: string; cls: string } {
   switch (sev) {

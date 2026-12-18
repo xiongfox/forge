@@ -153,17 +153,16 @@ async def test_seed_exec_fields_writes_override(seeded_env):
     stage = orch.stages["research"]
     cat_roles = list(stage.get("roles") or [])
     new_roles = ["general_doc_writer"] if cat_roles != ["general_doc_writer"] else ["product_designer"]
+    # 模型刻意取一个与阶段默认不同的值（默认随 sdlc.yaml 变化，不能写死 chat）
+    other_model = next(m for m in ("other-model", "chat") if m != (stage.get("model") or ""))
     db.templates["research"] = {
         "stage_id": "research",
         "roles": new_roles,
         "provider": "vllm",
-        "model": "chat",
+        "model": other_model,
     }
-    # vllm/chat 与 research 默认一致时不会播种该字段——先确认默认，构造必然差异
-    if (stage.get("provider") or "") == "vllm" and (stage.get("model") or "") == "chat":
-        db.templates["research"]["model"] = "other-model"
     await reqmod._seed_stage_templates("requirements:new")
     ov = db.overrides.get(("requirements:new", "research"))
     assert ov is not None
     assert ov["roles"] == new_roles
-    assert ov["model"] == "other-model"
+    assert ov["model"] == other_model

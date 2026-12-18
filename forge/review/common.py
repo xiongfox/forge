@@ -15,7 +15,6 @@ forge · 评审（Review）阶段代码变更采集 · 公共常量与 git 只�
 
 import re
 import subprocess
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, Optional
 

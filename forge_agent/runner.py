@@ -21,30 +21,18 @@ from typing import Any, Dict, Optional
 from forge.remote_db import RemoteForgeDB
 from forge.stage_orchestrator import StageOrchestrator
 from forge.store.runs_store import PENDING_FIELDS
+from forge.gate_events import (GATE_BLOCK_EVENT_TYPES as BLOCK_EVENT_TYPES,
+                               GATE_PENDING_PASSTHROUGH as _GATE_BLOCKER_PASSTHROUGH)
 
 from .client import AgentClient
 from .config import NodeConfig
 
 logger = logging.getLogger(__name__)
 
-# 门禁拦截类事件（与 stage_run_manager 同集合）：收到即「未真正执行」，
-# 不能当失败处理，否则被拦下的运行会进失败率分母，指标立刻失真。
-BLOCK_EVENT_TYPES = frozenset({
-    "blocked_pending", "interaction_ledger_blocked", "own_pending_blocked",
-    "review_config_required", "review_collect_failed", "review_scope_unconfirmed",
-    "binding_untrusted",
-})
-
-# 门禁 pending 里除 items/entries 之外、服务端还原时要用的字段。上行时必须原样带上，
-# 否则「节点算出的完整结论」到服务端就残缺了：`issues`（research 交互格式的逐条意见）、
-# `sections`（章节契约结构化条目）、结论值门的 codes/conclusion/pass_rate 都属于这一类。
-# 判据只有一处（pending 的键），这里只做字段透传，不新增语义。
-_GATE_BLOCKER_PASSTHROUGH = (
-    "issues", "sections", "codes", "conclusion", "pass_rate", "min_pass_rate",
-    "systems", "cleared",
-    # 引用完整性门禁明细（与 api/confirm._GATE_PENDING_PASSTHROUGH 同集合，有测试断言）
-    "refs", "counts", "coverage", "truncated",
-)
+# 门禁拦截事件闭集与 pending 透传清单的唯一权威定义在 forge/gate_events.py，
+# 这里 import 同一份（历史变量名以 alias 保留）：
+# - 拦截类事件收到即「未真正执行」，不能当失败处理，否则被拦下的运行会进失败率分母；
+# - 透传字段上行时必须原样带上，否则「节点算出的完整结论」到服务端就残缺了。
 
 # 门禁拦截时给服务端的事件类型（前端据此区分「跑失败」与「被拦下」）
 _FLUSH_MAX_EVENTS = 50

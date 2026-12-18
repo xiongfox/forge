@@ -21,7 +21,6 @@ from forge.cli_executors import (
     is_known_cli,
     native_shell_model,
     normalize_cli_id,
-    reload_overrides,
 )
 from forge.runners.cli_parsers import (
     extract_final_text,
@@ -480,7 +479,7 @@ def test_missing_cli_fails_fast_with_install_hint(monkeypatch):
     """未安装时要在启动前给出安装/配置指引，而不是裸 FileNotFoundError。"""
     monkeypatch.delenv("FORGE_CLI_TRAE_BIN", raising=False)
     monkeypatch.setenv("PATH", "/nonexistent")
-    reload_overrides()
+    monkeypatch.setattr("forge.cli_executors._overrides_cache", None)
 
     orch = RunnersShellMixin()
     with pytest.raises(RuntimeError) as ei:
@@ -496,31 +495,38 @@ def test_native_shell_model_never_falls_back_to_litellm_alias():
     """forge 的模型名是 LiteLLM 别名（chat 等），传给自带账号体系的 CLI 必被拒绝。
 
     这条锁定「native 执行器只在自己的模型命名空间里取模型」：阶段上残留的 `chat`
-    不能被顶到 --model 上，宁可留空让 CLI 用默认模型。
+    不能被顶到 --model 上。codebuddy 的默认模型是免费模型 hy4flash-free。
     """
     ex = get_executor("codebuddy")
-    # 只有别名、没有 CLI 模型 → 什么都不传（不是把 chat 发过去）
-    assert native_shell_model({"model": "chat"}, ex) == ""
+    assert ex.native_default_model == "hy4flash-free"
+    # 只有别名、没有 CLI 模型 → 用描述符默认（hy4flash-free），不是把 chat 发过去
+    assert native_shell_model({"model": "chat"}, ex) == "hy4flash-free"
     # 有 CLI 模型时以它为准，别名忽略
     assert native_shell_model(
         {"model": "chat", "shell_model": "deepseek-v4-pro"}, ex) == "deepseek-v4-pro"
-    # 两者都没有 → 空（CLI 自身默认）
-    assert native_shell_model({}, ex) == ""
+    # 两者都没有 → 描述符默认（codebuddy 为 hy4flash-free）
+    assert native_shell_model({}, ex) == "hy4flash-free"
 
 
 def test_native_shell_model_falls_back_to_executors_yaml(monkeypatch):
-    """页面上没选时，用 executors.yaml 的机器级配置兜底。"""
+    """页面上没选时，用 executors.yaml 的机器级配置兜底（优先于描述符默认）。"""
     monkeypatch.setattr("forge.cli_executors._load_overrides",
                         lambda: {"codebuddy": {"model": "hy3"}})
     ex = get_executor("codebuddy")
     assert ex.default_model == "hy3"
     assert native_shell_model({}, ex) == "hy3"
     assert native_shell_model({"shell_model": "hy4std"}, ex) == "hy4std"
+    # 显式写空串 = 清除默认（回到 CLI 自身默认模型），而不是回落到 hy4flash-free
+    monkeypatch.setattr("forge.cli_executors._load_overrides",
+                        lambda: {"codebuddy": {"model": ""}})
+    assert get_executor("codebuddy").default_model == ""
+    assert native_shell_model({}, get_executor("codebuddy")) == ""
 
 
-def test_native_executor_default_model_is_empty_without_config():
-    # 没配 executors.yaml 的 model 时留空（用 CLI 默认模型），绝不能拿 forge 的别名顶上
-    for cid in ("codebuddy", "trae", "dsh"):
+def test_native_executor_default_model_without_config():
+    # codebuddy 默认免费模型 hy4flash-free；trae/dsh 留空（用 CLI 默认模型）
+    assert get_executor("codebuddy").default_model == "hy4flash-free"
+    for cid in ("trae", "dsh"):
         assert get_executor(cid).default_model == ""
 
 

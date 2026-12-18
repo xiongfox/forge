@@ -1,47 +1,29 @@
 """forge · requirements API 路由（从 server.py 拆分，端点契约不变）"""
-import os
 import json
 import re
-import yaml
 import asyncio
 import uuid
-import time
-import hashlib
 import logging
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Form, Request, Response,
-    Header, Depends, BackgroundTasks,
+    APIRouter, HTTPException, Query, UploadFile, File, Form, Request,
 )
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import orchestrator, state, db
 from .deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
-    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+    _require_requirement_access, _require_admin, _norm_collaborators,
 )
-from .. import auth as auth_mod
 from ..stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
-    RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
-    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
     HUMAN_CONFIRMED_ITEMS_KEY,
 )
-from ..code_review import REVIEW_STAGE_ID
 from ..repo_state import cached_local_state
-from ..ledger import ledger_auto_ingest_allowed
 from ..ledger.evidence import invalidate_bindings as _invalidate_evidence_index
-from ..stage_orchestrator import UpstreamPendingError
 from ..stage_store import (
-    StageStateStore, ForgeDB, record_id_to_str, norm_mid, _sys_suffix,
-)
-from ..llm_client import LLMClient, DEFAULT_PROXY_URL
-from ..clarification import (
-    CLARIFY_FIELD, clarification_block, init_clarification,
+    norm_mid,
 )
 
 logger = logging.getLogger(__name__)
@@ -485,7 +467,9 @@ async def requirements_summary(request: Request):
                     # 与门禁同一判据：只认人工确认痕（模型自勾选同样计入待我处理）
                     stage_pending = max(stage_pending, len(orchestrator.derive_pending_items(
                         content, r.get(HUMAN_CONFIRMED_ITEMS_KEY))))
-                except Exception:
+                except Exception as _pending_err:
+                    # 抽取失败会让待确认计数偏低（门禁口径失真），不能无声跳过。
+                    logger.debug("[diag] 统计待确认项时抽取失败（记为 0）: %r", _pending_err)
                     continue
             if stage_pending:
                 pending_count += stage_pending
@@ -758,7 +742,6 @@ async def _create_requirement_core(
         collabs.append(uid)
     requirement = await db.create_requirement(
         mid, title, content, collaborators=collabs,
-        clarification=init_clarification(title, content),
         owner=owner, priority=priority, due=due,
     )
     doc_name: Optional[str] = None
@@ -890,53 +873,6 @@ async def update_requirement(requirement_id: str, req: UpdateRequirementReq, req
     except Exception as e:
         logger.warning(f"URL 快照预取调度失败（{requirement_id}）：{e}")
     return {"success": True, "requirement": requirement}
-
-
-class UpdateClarificationReq(BaseModel):
-    """澄清提交：answers 为 {key: 文本}；skip=True 表示「跳过澄清」。"""
-    answers: Optional[Dict[str, str]] = None
-    skip: bool = False
-
-
-@router.put("/api/requirements/{requirement_id}/clarification")
-async def update_clarification(requirement_id: str, req: UpdateClarificationReq, request: Request):
-    """提交 / 跳过 intake 澄清。
-
-    - answers：按澄清题 key 作答，后端校验 key 是否在既有 questions 中（防凭空塞 key），
-      只合并、不覆盖未传的已答项；status 由「是否还有未答题」推导，不信任前端。
-    - skip=True：显式跳过，status=skipped（用户确认「就这样，不用澄清」）。
-    澄清结果只落 clarification 字段，绝不写回 content（不污染哈希 / 版本链）。
-    """
-    await _require_requirement_access(request, requirement_id)
-    rec = await db.get_requirement(requirement_id)
-    if rec is None:
-        raise HTTPException(status_code=404, detail="需求不存在")
-    clar = rec.get(CLARIFY_FIELD)
-    if not isinstance(clar, dict):
-        raise HTTPException(status_code=400, detail="该需求未触发澄清，无需提交")
-    questions = clar.get("questions") or []
-    valid_keys = {q.get("key") for q in questions if q.get("key")}
-    answers = dict(clar.get("answers") or {})
-    if req.skip:
-        next_clar = dict(clar)
-        next_clar["status"] = "skipped"
-        next_clar["answers"] = answers
-    else:
-        incoming = req.answers or {}
-        for k, v in incoming.items():
-            if k not in valid_keys:
-                raise HTTPException(status_code=400, detail=f"未知澄清题：{k}")
-            answers[k] = v
-        # status 由「是否还有未答题」推导（单一来源，不信任前端传值）
-        pending = [q.get("key") for q in questions
-                   if q.get("key") and not str(answers.get(q.get("key"), "")).strip()]
-        next_clar = dict(clar)
-        next_clar["answers"] = answers
-        next_clar["status"] = "answered" if not pending else "pending"
-    requirement = await db.update_requirement(
-        requirement_id, clarification=next_clar)
-    return {"success": True, "requirement": requirement}
-
 
 
 _snapshot_prefetch_inflight: set = set()

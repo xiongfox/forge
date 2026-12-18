@@ -44,9 +44,21 @@ def gateway_unset(monkeypatch):
 # ===========================================================================
 
 def test_gateway_is_default_when_unset(gateway_unset):
-    """不写 use_gateway 就是走网关——新机器开箱即用，不必逐台声明。"""
-    for cli in ("codebuddy", "trae", "dsh"):
+    """不写 use_gateway 时取执行器默认：trae / dsh 走网关，codebuddy 走 native。
+
+    codebuddy 的免费模型 hy4flash-free 只在 CLI 自身账号/端点下可用（网关的
+    providers.yaml 模型清单没有它），所以它默认不进网关。
+    """
+    assert uses_gateway(get_executor("codebuddy")) is False
+    for cli in ("trae", "dsh"):
         assert uses_gateway(get_executor(cli)) is True, f"{cli} 默认应走网关"
+
+
+def test_codebuddy_defaults_to_free_model_native(gateway_unset):
+    """选择 codebuddy 执行器：默认 native + 免费模型 hy4flash-free。"""
+    ex = get_executor("codebuddy")
+    assert ex.gateway_enabled() is False
+    assert ex.default_model == "hy4flash-free"
 
 
 def test_gateway_false_string_and_booleans_close(gateway_unset, monkeypatch):
@@ -173,7 +185,8 @@ def test_model_list_uses_cli_probe_when_gateway_off(gateway_off, monkeypatch, tm
     invalidate_cache()
     r = asyncio.run(list_executor_models("codebuddy"))
     assert r["source"] == "help"
-    assert [m["id"] for m in r["models"]] == ["fast-model", "hy3"]
+    # 默认模型不在 help 候选里也必须可见（真实账号里 hy4-preview 被拒、hy4flash-free 可用）
+    assert [m["id"] for m in r["models"]] == ["hy4flash-free", "fast-model", "hy3"]
 
 
 # ===========================================================================

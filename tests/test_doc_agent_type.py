@@ -124,6 +124,10 @@ def test_run_doc_with_empty_roles_uses_fallback(monkeypatch):
         async def _confirmed_inputs(self, requirement_id, stage, codebase_id=None):
             return {}
 
+        async def _research_views(self, requirement_id, codebase_id=None):
+            # 需求级投影（rq_view / research_test_view / build_change）：本用例不关心
+            return {}
+
         async def _prompt_tpl(self, stage, key, requirement_id=None):
             return "提示词模板 {requirement_content}", "default"
 
@@ -155,7 +159,8 @@ def test_run_doc_with_empty_roles_uses_fallback(monkeypatch):
         def _render(self, template, **ctx):
             return template.format(**ctx)
 
-        async def _stage_skills_context(self, stage, requirement_id=None, budget_chars=None):
+        async def _stage_skills_context(self, stage, requirement_id=None,
+                                        budget_chars=None, tool_less=False):
             return ""
 
         def _skills_budget(self, prompt_text, provider=None, cli=False):

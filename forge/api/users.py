@@ -1,40 +1,18 @@
 """forge · users API 路由（从 server.py 拆分，端点契约不变）"""
-import os
-import json
-import re
-import yaml
-import asyncio
-import uuid
 import time
-import hashlib
 import logging
-from pathlib import Path
-from typing import Optional, List, Dict, Any
-from datetime import datetime
+from typing import Optional, Dict
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Request, Response,
-    Header, Depends, BackgroundTasks,
+    APIRouter, HTTPException, Request,
 )
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import db
 from .deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
-    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+    _require_admin, _public_user, _session_cache_invalidate,
 )
 from .. import auth as auth_mod
-from ..stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
-    RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
-    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
-)
-from ..code_review import REVIEW_STAGE_ID
-from ..ledger import ledger_auto_ingest_allowed
-from ..stage_orchestrator import UpstreamPendingError
-from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
-from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
 logger = logging.getLogger(__name__)
 

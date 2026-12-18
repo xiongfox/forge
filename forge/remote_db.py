@@ -335,9 +335,6 @@ class RemoteForgeDB:
             "task_results": dict(self._writes["task_results"]),
         }
 
-    def has_writes(self) -> bool:
-        return any(bool(v) for v in self._writes.values())
-
     # ------------------------------------------------------------------
     # 管理面方法：Agent 侧不可达
     # ------------------------------------------------------------------
@@ -357,27 +354,3 @@ class RemoteForgeDB:
                 f"管理面操作必须走控制面接口")
 
         return _denied
-
-
-class RemoteRunStore:
-    """`StageRunStore` 的远端替身：只做「进缓冲」，由结果提交统一上行。
-
-    与 `StageRunStore` 的差异是刻意的——执行期不查库、不统计，只记录本次运行的
-    三次覆盖写（start / 拦截 / 终态）。统计口径仍在服务端，避免两处算同一件事。
-    """
-
-    def __init__(self, remote: RemoteForgeDB):
-        self._remote = remote
-
-    async def upsert_run(self, run: Dict[str, Any]) -> None:
-        self._remote.record_run(run)
-
-    async def get_run(self, attempt_no: str) -> Optional[Dict[str, Any]]:
-        for rec in self._remote.snapshot.get("runs") or []:
-            if rec.get("attempt_no") == attempt_no:
-                return dict(rec)
-        return None
-
-    async def list_runs(self, requirement_id: str = None, stage: str = None,
-                        limit: int = 0) -> List[Dict[str, Any]]:
-        return await self._remote.list_runs(requirement_id, stage, limit)

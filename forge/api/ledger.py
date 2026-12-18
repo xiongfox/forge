@@ -1,36 +1,20 @@
 """forge · ledger API 路由（从 server.py 拆分，端点契约不变）"""
-import os
-import json
-import re
-import yaml
-import asyncio
-import uuid
-import time
-import hashlib
 import logging
-from pathlib import Path
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Request, Response,
-    Header, Depends, BackgroundTasks,
+    APIRouter, HTTPException, Query, Request,
 )
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import orchestrator
 from .deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
-    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+    _require_requirement_access,
 )
-from .. import auth as auth_mod
 from ..stage_config import (
-    LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
-    RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
-    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
+    LEDGER_STAGE_ID,
 )
-from ..code_review import REVIEW_STAGE_ID
 from ..ledger import (
     PHASE_PROVISIONAL,
     _ADMISSION_LABEL,
@@ -39,11 +23,10 @@ from ..ledger import (
     decorate_entry, suspect_duplicates, system_pair_coverage, summarize_verdicts,
     unregistered_interactions,
 )
+from ..ledger.lint import lint as ledger_lint
+from ..ledger.discover import item_key as discover_item_key
 from ..repo_state import unreliable_bindings
 from ..ledger.chain import summarize_chains
-from ..stage_orchestrator import UpstreamPendingError
-from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
-from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +132,10 @@ async def get_interaction_ledger(requirement_id: str,
         "coverage": system_pair_coverage(entries, bindings),
         # 疑似重复：同一交互被两侧用不同叫法记成两条——提示人工「合并接口」
         "suspects": suspect_duplicates(entries),
+        # 台账自检（lint）：同一端点记重 / 挂在未绑定系统 / 方向自相矛盾 / 无证据 /
+        # 未裁决争议。只提示不拦门禁——拿它拦会把用户逼去删条目。`duplicate_rate`
+        # 与效果度量同一分母来源（`ledger.lint.duplicate_rate`）。
+        "lint": ledger_lint(entries, bound),
         # 卡片数据直接以结构化条目为事实源（一条条目一张卡），不再反解 markdown，
         # 避免一条实体条目被拆成多张已确认卡片。
         "pending_items": ledger_pending_cards(entries),
@@ -210,7 +197,67 @@ async def get_unregistered_interactions(requirement_id: str,
     st = await orchestrator.get_ledger_state(requirement_id) or {}
     entries = orchestrator.entries_with_status(st)
     bindings = await orchestrator.ledger_bindings(requirement_id)
-    return unregistered_interactions(bindings, entries, force=force)
+    return unregistered_interactions(bindings, entries, force=force,
+                                     decisions=st.get("discover_decisions") or {})
+
+
+class DiscoverDecisionReq(BaseModel):
+    """漏写清单的人工决定：`adopted`（要补录）/ `ignored`（不是漏写）/ `clear`（撤销）。"""
+    kind: str = ""
+    caller_id: str = ""
+    callee_id: str = ""
+    iface: str = ""
+    decision: str = "ignored"
+    operator: Optional[str] = None
+
+
+@router.post("/api/requirements/{requirement_id}/interaction-ledger/unregistered/decisions")
+async def set_unregistered_decision(requirement_id: str,
+                                    body: DiscoverDecisionReq,
+                                    request: Request = None):
+    """记录「漏写清单」条目的采纳 / 忽略（唯一写入点）。
+
+    为什么必须留痕：没有这两个动作，`discover_adopt_rate` 永远没有分母，
+    「反查准不准」也就永远无法回答——只能靠体感说「提示太多了」。
+    决定按稳定键（kind + 双端系统 + 接口）存进台账状态的 `discover_decisions`，
+    文件改名 / 重扫都不会让人的判断失效。
+    """
+    await _require_requirement_access(request, requirement_id)
+    if not orchestrator.ledger_enabled():
+        raise HTTPException(status_code=400,
+                            detail="未启用跨系统交互契约台账"
+                                   "（config/sdlc.yaml → sdlc.policies.interaction_ledger.enabled）")
+    decision = (body.decision or "").strip()
+    if decision not in ("adopted", "ignored", "clear"):
+        raise HTTPException(status_code=400, detail="decision 只能是 adopted / ignored / clear")
+    key = discover_item_key(body.kind, body.caller_id, body.callee_id, body.iface)
+    if not key.strip("|"):
+        raise HTTPException(status_code=400, detail="条目键为空：kind / caller_id / callee_id / iface 至少给一项")
+    async with orchestrator._ledger_lock(requirement_id):
+        st = await orchestrator.get_ledger_state(requirement_id) or {}
+        decisions = dict(st.get("discover_decisions") or {})
+        if decision == "clear":
+            decisions.pop(key, None)
+        else:
+            decisions[key] = {
+                "decision": decision,
+                "at": datetime.now().isoformat(),
+                "by": (body.operator or "human"),
+                "iface": body.iface,
+                "caller_id": body.caller_id,
+                "callee_id": body.callee_id,
+            }
+        # 只留最近 200 条：这是提示的留痕，不是审计日志；无限增长会让台账状态越来越重
+        if len(decisions) > 200:
+            ordered = sorted(decisions.items(), key=lambda kv: (kv[1] or {}).get("at") or "")
+            decisions = dict(ordered[-200:])
+        st["discover_decisions"] = decisions
+        st["updated_at"] = datetime.now().isoformat()
+        await orchestrator._save_ledger_state(requirement_id, st)
+    adopted = sum(1 for v in decisions.values() if (v or {}).get("decision") == "adopted")
+    ignored = sum(1 for v in decisions.values() if (v or {}).get("decision") == "ignored")
+    return {"success": True, "key": key, "decision": decision,
+            "adopted": adopted, "ignored": ignored, "total": len(decisions)}
 
 
 @router.post("/api/requirements/{requirement_id}/interaction-ledger/ingest")

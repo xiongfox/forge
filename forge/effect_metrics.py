@@ -28,6 +28,10 @@
 - `contract_verify`：台账条目里「接口能在代码中核到」的占比，分母只算**可核形态**
   （路径 / topic / 类.方法），识别不出形态的条目不计入，避免把「无从核实」算成失败。
 - `contract_regression`：确认过的契约中当前「承诺失效」的条数与占比（构建后回归核验）。
+- `ledger_duplicate_rate`：台账重复率（冗余副本 / 条目总数），度量**假阳（记重）**。
+- `iface_deny_false_rate`：判否误杀率的下界（人工把「查不到」改成「核到」/ 有留痕的判否）。
+- `discover_adopt_rate`：漏写清单采纳率（采纳 / 采纳+忽略），度量**反查的假阴**。
+- `finding_unclassified_rate`：规则表盲区率（unclassified / 全部 findings）——诚实的刻度。
 - `fact_coverage`：被判定的代码引用中「直接抄自代码事实清单」的占比（分母 = 判定条数）。
 - `fact_miss_rate`：同分母下「仓库当场核到、清单里没有」的占比——是清单缺口，不是造假。
 - `ref_integrity`：同分母下「命中清单 + 当场核到」的占比 = 1 − 臆造率；带责放行计入分母。
@@ -178,8 +182,17 @@ def baseline_comparison(baseline: Optional[Dict[str, Any]],
     }
 
 
-def contract_metrics(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """契约维度：接口可核实率 + 承诺失效率。入参为各需求的回归核验报告。"""
+def contract_metrics(reports: List[Dict[str, Any]],
+                     ledger: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """契约维度：可核实率 / 承诺失效率 / 四类台账误差。
+
+    `ledger`（可选）= `{entries: [...], decisions: {key: {...}}}`：给了才算「台账准不准」
+    的三个指标（重复 / 判否误杀 / 漏写采纳），不给就只有回归报告那两项。
+
+    为什么单独给：`reports` 是**回归核验报告**（分母 = 当次核过的条数），回答「承诺有没有
+    失效」；`entries` 是**台账本身**（分母 = 条目数），回答「这本账写错 / 写重 / 漏写的比例」。
+    两者混在一个分母里会让「重复率」被回归覆盖数稀释。
+    """
     reports = [r for r in (reports or []) if r]
     checked = sum(int(r.get("checked") or 0) for r in reports)
     regressed = sum(int((r.get("counts") or {}).get("regressed") or 0) for r in reports)
@@ -187,7 +200,7 @@ def contract_metrics(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
     intact = sum(int((r.get("counts") or {}).get("intact") or 0) for r in reports)
     unverifiable = sum(int((r.get("counts") or {}).get("unverifiable") or 0) for r in reports)
     verified = intact + regressed  # 「核到了 / 承诺失效」两类都建立在「当时核到」之上
-    return {
+    out = {
         "contract_verify": _metric(
             "contract_verify", "契约代码核实率",
             "台账已确认条目中「接口能在代码中核到」的占比。分母只算可核形态"
@@ -201,6 +214,63 @@ def contract_metrics(reports: List[Dict[str, Any]]) -> Dict[str, Any]:
             regressed, checked,
             {"implemented": implemented, "unverifiable": unverifiable}),
     }
+    if ledger is not None:
+        out.update(_ledger_accuracy_metrics(ledger))
+    return out
+
+
+def _ledger_accuracy_metrics(ledger: Dict[str, Any]) -> Dict[str, Any]:
+    """台账准确性四格里的三格（假阳 / 假阴 / 假分歧），加上规则表盲区刻度。
+
+    数据全部是**已有记录**：条目正文、`verdict_history`（人工编辑时留痕）、
+    `discover_decisions`（漏写清单的采纳 / 忽略）。没有新表、不重扫仓库。
+    """
+    from .ledger.lint import duplicate_rate, finding_counts
+
+    entries = [e for e in (ledger.get("entries") or []) if isinstance(e, dict)]
+    dr = duplicate_rate(entries)
+    out = {
+        # 假阳（记重）：冗余副本 / 条目总数。不重扫、不查库，只按 canonical key 分组
+        "ledger_duplicate_rate": _metric(
+            "ledger_duplicate_rate", "台账重复率",
+            "同一 canonical key（含 HTTP 动词三态）+ 同向系统对下，**冗余副本数** / 条目总数。"
+            "用冗余副本而不是条目对数做分子：三条重复按对数是 3 对/3 条 = 100%，会看起来"
+            "像全表重复。高 = 归并漏了或调研重复报，先看 lint 的 duplicate_key 明细。",
+            dr["numerator"], dr["denominator"],
+            {"duplicate_groups": dr["groups"]}),
+    }
+    # 假阳（判否误杀）：人工把「代码里查不到」改成「核到」的次数 / 留下痕迹的判否次数。
+    # 分母只算**业已留痕**的判否（编辑时写入 verdict_history），所以它是「已知判否」的下界，
+    # 不是全部判否——如实写进 definition，不拿它冒充全量误杀率。
+    hist = [h for e in entries for h in (e.get("verdict_history") or [])
+            if isinstance(h, dict) and h.get("from") == "false"]
+    fixed = [h for h in hist if h.get("to") == "true"]
+    out["iface_deny_false_rate"] = _metric(
+        "iface_deny_false_rate", "判否误杀率（有留痕的下界）",
+        "人工编辑把「接口在代码中查不到」改成「核到」的次数 / 留下痕迹的判否次数。"
+        "分母只覆盖被人工改过的判否（verdict_history），未改过的判否不在此列——"
+        "所以它是**下界**，不是全量误杀率；分母为 0 返回 null。",
+        len(fixed), len(hist), {"not_edited_denials": "未计入（无人工编辑痕迹）"})
+    # 假阴（漏写）：漏写清单的采纳率 = 采纳 /（采纳 + 忽略）。没有决定就没有分母。
+    decisions = ledger.get("decisions") or {}
+    adopted = sum(1 for v in decisions.values() if (v or {}).get("decision") == "adopted")
+    ignored = sum(1 for v in decisions.values() if (v or {}).get("decision") == "ignored")
+    out["discover_adopt_rate"] = _metric(
+        "discover_adopt_rate", "漏写清单采纳率",
+        "代码反查出的「台账未记」交互里，被人**采纳去补录**的占比（采纳 / 采纳+忽略）。"
+        "低 = 反查误报多（Feign 服务名落不到绑定系统、topic 占位符等），高 = 真漏写多。"
+        "没有做出过任何决定时返回 null——没决定不等于没漏写。",
+        adopted, adopted + ignored,
+        {"decision_total": len(decisions), "unresolved_peer": "见 unregistered.unresolved_detail"})
+    fc = finding_counts(entries)
+    out["finding_unclassified_rate"] = _metric(
+        "finding_unclassified_rate", "规则表盲区率",
+        "两侧说法不同、但没有具体规则命中的占比（unclassified / 全部 findings）。"
+        "这个指标高说明规则表还没覆盖真实写法（同义表该补、规则该加），"
+        "**比「看起来很准」有用**；它高时不要先加严门禁。",
+        fc["counts"]["unclassified"], fc["total"],
+        {"by_severity": fc["counts"]})
+    return out
 
 
 def _count_by(rows: List[Dict[str, Any]], field: str) -> Dict[str, int]:
@@ -270,12 +340,17 @@ def facts_metrics(states: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 def assemble(states: List[Dict[str, Any]], run_stats: Dict[str, Any],
              regression_reports: List[Dict[str, Any]],
-             scope: Dict[str, Any] = None) -> Dict[str, Any]:
-    """把四组指标拼成一份报告，并带上统一的「怎么读」说明。"""
+             scope: Dict[str, Any] = None,
+             ledger: Dict[str, Any] = None) -> Dict[str, Any]:
+    """把四组指标拼成一份报告，并带上统一的「怎么读」说明。
+
+    `ledger` 传入时追加台账准确性三项（重复 / 判否误杀 / 漏写采纳）与规则表盲区率；
+    不传时报告与改动前完全一致（离线单测 / 纯运行度量不受影响）。
+    """
     metrics: Dict[str, Any] = {}
     metrics.update(run_metrics(run_stats))
     metrics.update(stage_metrics(states))
-    metrics.update(contract_metrics(regression_reports))
+    metrics.update(contract_metrics(regression_reports, ledger=ledger))
     metrics.update(facts_metrics(states))
     low = [m["label"] for m in metrics.values() if m.get("low_sample")]
     return {
@@ -286,6 +361,11 @@ def assemble(states: List[Dict[str, Any]], run_stats: Dict[str, Any],
             "所有指标只用已有数据算，分母为 0 时返回 null（不是 0）。",
             "样本 < 5 的指标会标 low_sample——三条运行的 66% 不是结论。",
             "指标用于归因与调参，**不进考核**：拦截率靠调严阈值就能刷高。",
+            "台账三项（重复 / 判否误杀 / 漏写采纳）的分母分别是条目数、有留痕的判否次数、"
+            "（采纳+忽略）；没有留痕或没有决定时返回 null——它们量的是**已有留痕**，"
+            "不是全量，别把下界当全量。",
+            "finding_unclassified_rate 高说明规则表还没覆盖真实写法：先补同义表 / 规则，"
+            "不要先加严门禁。",
             "清单三项指标（fact_coverage / fact_miss_rate / ref_integrity）的分母是"
             "「被判定过的引用条数」，只覆盖启用引用判定的阶段产出；没跑过判定的需求"
             "不会把比例拉成 0，而是根本不进分母。",

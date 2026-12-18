@@ -7,7 +7,7 @@ from typing import (
     AsyncIterator,
 )
 
-from ..doc_roles import (
+from ..doc_roles import (  # noqa: F401  兼容既有测试的历史路径再导出，勿删
     DEFAULT_DOC_ROLE,
     resolve_doc_role as _doc_agent_type,
     resolve_persona,
@@ -62,6 +62,11 @@ class RunnersDocMixin:
                               requirement_content=requirement_content,
                               codebase=codebase, inputs=inputs,
                               code_changes=code_changes,
+                              # 需求级事实投影（rq_view / research_test_view / build_change）：
+                              # 与台账同口径，按需求直接取定稿产出，不看 input_doc_types——
+                              # 否则依赖没连的需求永远拿不到，模板占位符会原样漏进提示词。
+                              **(await self._research_views(
+                                  requirement_id, codebase_id=codebase_id)),
                               realized=await self._realized_implementation(
                                   requirement_id, codebase_id=codebase_id),
                               # 跨系统交互契约台账投影（Plan 等消费阶段用它对齐跨系统接口；
@@ -81,7 +86,10 @@ class RunnersDocMixin:
         # 而报错只提「提示词超限」，很难定位到是技能段落造成的。
         skills_ctx = await self._stage_skills_context(
             stage, requirement_id,
-            budget_chars=self._skills_budget(prompt, provider, cli=False))
+            budget_chars=self._skills_budget(prompt, provider, cli=False),
+            # 走到 _run_doc 就是本次的生效模式为 self（shell 走 _run_shell_stage）：
+            # 没有命令行 / 浏览器 / 桌面控制能力，注入「怎么用 CLI」的手册只会诱导编造执行证据。
+            tool_less=True)
         if skills_ctx:
             prompt += "\n\n" + skills_ctx
         # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，
@@ -114,7 +122,7 @@ class RunnersDocMixin:
             prompt += "\n\n" + fix_feedback
         # 可观测性：提示词体量分段（与执行器路径同口径）。超窗预检只报总数，
         # 看不出是哪一块撑爆的；这里把模板 / 需求 / 代码库 / 技能逐项记进日志。
-        logger.info(
+        logger.debug(
             "[diag] %s 提示词分段: 总 %d 字符 ≈ %d tokens ｜ 模板 %d / 需求 %d / "
             "代码库 %d / 事实清单 %d / 技能 %d / 输出规范 %d / 上游输入 %d",
             stage["id"], len(prompt), estimate_tokens(prompt),
@@ -211,13 +219,18 @@ class RunnersDocMixin:
                 interaction_ledger=ledger_proj,
                 # 代码事实清单（Design / Plan 写「证据：path:line(符号)」时的唯一可抄来源）
                 code_facts=code_facts,
+                # 需求级事实投影（test 子阶段要「需求锚点 + 实际变更 + 调研缺口」）
+                **(await self._research_views(
+                    requirement_id, codebase_id=codebase_id)),
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
             )
             # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按本子阶段已渲染提示词
             # （含紧随其后的验收块）实测反算，小窗口下自动收敛，绝不静默超窗。
             skills_ctx = await self._stage_skills_context(
                 stage, requirement_id,
-                budget_chars=self._skills_budget(prompt + accept_block, provider, cli=False))
+                budget_chars=self._skills_budget(prompt + accept_block, provider, cli=False),
+                # 同 _run_doc：本方法即自研无工具路径，不注入依赖本机执行的技能。
+                tool_less=True)
             if skills_ctx:
                 prompt += "\n\n" + skills_ctx
             # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，

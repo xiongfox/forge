@@ -88,6 +88,8 @@ export interface StageActionsDeps {
   refreshLedger: (id: string, cb?: string | null) => Promise<void>;
   /** 门禁引导：把上游未确认事项按阶段汇总并跳到首个未确认阶段 */
   gateGuide: (groups: { id: string; name: string; count: number }[]) => void;
+  /** 打开台账面板：台账 / 契约回归 409 拦截时直接带用户去处理现场（不只给一句 toast） */
+  openLedger: () => void;
 }
 
 export function useStageActions(deps: StageActionsDeps) {
@@ -95,7 +97,7 @@ export function useStageActions(deps: StageActionsDeps) {
     selectedId, currentCodebaseId, stages, setStages, setCodebaseStatuses, content, setContent,
     editingStateRef, setEditingStage, setEditingDirty, setViewingStage,
     setSectionFill, setGateFix, exemption, setExemption,
-    push, refreshStages, refreshMeta, refreshLedger, gateGuide,
+    push, refreshStages, refreshMeta, refreshLedger, gateGuide, openLedger,
   } = deps;
 
   /**
@@ -315,9 +317,11 @@ export function useStageActions(deps: StageActionsDeps) {
         const brief = entries.slice(0, 3)
           .map((e) => `${e.id || "?"} ${(e.iface || "").slice(0, 24)}`).join("、");
         await refreshLedger(selectedId, currentCodebaseId);
+        // 直接打开台账面板：拦截提示与处理现场在一起（toast 会消失，面板不会）
+        openLedger();
         push(entries.length
-          ? `跨系统交互契约台账尚有 ${entries.length} 条未闭环（${brief}${entries.length > 3 ? " 等" : ""}），请在「跨系统交互契约台账」面板逐条确认后再确认本阶段`
-          : (err.detail?.reason || "跨系统交互契约台账未闭环，请先在台账面板确认后再确认本阶段"), "err");
+          ? `跨系统交互契约台账尚有 ${entries.length} 条未闭环（${brief}${entries.length > 3 ? " 等" : ""}），已在下方台账面板打开，逐条确认后再确认本阶段`
+          : (err.detail?.reason || "跨系统交互契约台账未闭环，已打开台账面板，请逐条确认后再确认本阶段"), "err");
         return;
       }
       // 构建变更一致性门禁：执行器声称完成、但 git 工作区零变更。这是确定性事实（不可豁免），
@@ -338,9 +342,11 @@ export function useStageActions(deps: StageActionsDeps) {
         const brief = entries.slice(0, 3)
           .map((e) => `${e.id || "?"} ${(e.iface || "").slice(0, 28)}`).join("、");
         await refreshLedger(selectedId, currentCodebaseId);
+        // 「在台账里把契约修订成代码里真实的接口」是一条正经出路：直接打开台账面板
+        openLedger();
         push((err.detail?.reason
           || `构建后有 ${entries.length} 条已确认契约在代码中核不到（${brief}${entries.length > 3 ? " 等" : ""}）`)
-          + "。请把实现补回去，或在「跨系统交互契约台账」里修订成代码里真实存在的接口后再确认",
+          + "。请把实现补回去，或直接在下方台账面板里把契约修订成代码里真实存在的接口后再确认",
           "err");
         return;
       }
@@ -367,27 +373,48 @@ export function useStageActions(deps: StageActionsDeps) {
       if (err.status === 409 && blockedBy === "code_fact_alignment") {
         const refs: { token?: string; path?: string; reason?: string }[] =
           err.detail?.refs || [];
+        // 形态不全（缺路径 / 缺行号 / 代码块无出处或贴错位置）：与「引用是假的」分开列，
+        // 因为要做的动作不同——假引用要换内容，形态问题只要补到 `路径:行号`。
+        // 文案由服务端 `CITE_KINDS` 下发（单一来源），前端不再自己写一套措辞。
+        const cites: { token?: string; path?: string; kind?: string; reason?: string;
+                       suggest?: string; detail?: string }[] = err.detail?.cites || [];
         const counts = err.detail?.counts || {};
+        const citeCounts = err.detail?.cite_counts || {};
         const coverage = err.detail?.coverage;
         setExemption({
           stageId,
           blockedBy: "code_fact_alignment",
           kind: "refs",
-          items: refs.length
-            ? refs.map((r) => ({
-                text: r.token || r.path || "（未记引用原文）",
-                comment: r.reason,
-              }))
-            : (err.detail?.items || []).map((i: { text?: string }) => ({ text: i.text })),
+          items: [
+            ...refs.map((r) => ({
+              text: r.token || r.path || "（未记引用原文）",
+              comment: r.reason,
+            })),
+            ...cites.map((c) => ({
+              text: c.token || c.path || "（未记引用原文）",
+              comment: [c.reason, c.suggest ? `应为 ${c.suggest}` : "", c.detail || ""]
+                .filter(Boolean).join("；"),
+            })),
+          ],
           suggestions: [
-            "优先「带反馈重跑」：本次驳回意见已落库，重跑时会自动带上「真实行号定位表」，"
-              + "引用直接从代码事实清单里抄，比自己编行号可靠。",
+            refs.length
+              ? "优先「带反馈重跑」：本次驳回意见已落库，重跑时会自动带上「真实行号定位表」，"
+                + "引用直接从代码事实清单里抄，比自己编行号可靠。"
+              : "",
+            cites.length
+              ? "形态问题照上一行补：仓库内相对路径 + 行号（`order-core/src/.../Foo.java:42`）；"
+                + "贴代码块则在围栏上一行写 `出处：<相对路径>:<行号>`，行号取片段第一行。"
+              : "",
             typeof coverage === "number"
               ? `本次判定覆盖率 ${Math.round(coverage * 100)}%`
                 + `（清单内可抄 ${counts.listed ?? 0} 条、核到 ${counts.fresh_true ?? 0} 条`
                 + `、杜撰 ${counts.fabricated ?? 0} 条）`
               : "",
-            err.detail?.truncated ? "仅列出前若干条（已按 max_flag 截断），实际数量见上方计数。" : "",
+            citeCounts.no_line || citeCounts.no_path
+              ? `形态不全：缺行号 ${citeCounts.no_line ?? 0} 条、缺路径 ${citeCounts.no_path ?? 0} 条`
+              : "",
+            err.detail?.truncated || err.detail?.cite_truncated
+              ? "仅列出前若干条（已按 max_flag 截断），实际数量见上方计数。" : "",
           ].filter(Boolean),
           reason: "",
         });

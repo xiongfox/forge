@@ -14,6 +14,8 @@ services:
   surrealdb:
     image: surrealdb/surrealdb:2
     command: ["start", "--log", "info", "--user", "${SURREAL_USER:-root}", "--pass", "${SURREAL_PASS:-root}", "rocksdb:/data/forge.db"]
+    # 交付场景请重启自愈（.env 覆盖 SURREAL_USER / SURREAL_PASS，别用默认 root/root）
+    restart: unless-stopped
     ports:
       - "8001:8000"
     volumes:
@@ -27,6 +29,14 @@ services:
 
   forge:
     build: .
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request as u; u.urlopen('http://127.0.0.1:8011/health', timeout=5)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     environment:
       SURREALDB_URL: ws://surrealdb:8000/rpc
       FORGE_PORT: "8011"
@@ -48,6 +58,7 @@ services:
 
   webui:
     build: ./webui
+    restart: unless-stopped
     ports:
       - "5173:80"
     depends_on:

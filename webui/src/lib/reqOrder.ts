@@ -36,10 +36,6 @@ export function clearOrder(): void {
   }
 }
 
-export function hasCustomOrder(order: string[]): boolean {
-  return order.length > 0;
-}
-
 /**
  * 把已知顺序应用到列表：
  * order 中命中的 id 优先按 order 排；未命中的（如新需求）按 created_at 倒序补在末尾。

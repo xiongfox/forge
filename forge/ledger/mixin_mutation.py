@@ -276,6 +276,9 @@ class LedgerMutationMixin:
             prior_status = target.get("status") or STATUS_DRAFT
             prior_detail = target.get("detail") or ""
             prior_iface = target.get("iface") or ""
+            # 「上次判否没判否」的留痕起点：接口存在性判否（False）后被修成核到（True），
+            # 就是一次**判否误杀**。没有这一步，`iface_deny_false_rate` 永远没有分子分母。
+            prior_iface_flag = iface_flag(target.get("iface_verified"))
             prior_systems = list(target.get("systems") or [])
             prior_version = int(target.get("version") or 1)
             was_confirmed = prior_status == STATUS_CONFIRMED
@@ -392,6 +395,13 @@ class LedgerMutationMixin:
             _flag = iface_flag(_bila.get("verdict"))
             if _flag is not None:
                 target["iface_verified"] = _flag
+            # 判否 → 核到：记一次「原判否其实是对的」的反证（误杀）。只留最近 20 条，
+            # 它是度量痕迹不是审计日志；不新增数据表（红线：不开新表）。
+            if prior_iface_flag is False and _flag is True and iface_changed:
+                hist = list(target.get("verdict_history") or [])
+                hist.append({"from": "false", "to": "true", "at": now,
+                             "iface_before": prior_iface, "iface_after": target.get("iface") or ""})
+                target["verdict_history"] = hist[-20:]
             if _unv:
                 target["unverified"] = _unv
             else:

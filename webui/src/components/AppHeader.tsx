@@ -1,6 +1,6 @@
 import { useState } from "react";
 import {
-  ChevronDown, Settings2, Sun, Moon, Users, LogOut, Search, MessageSquareCode, UserCog,
+  ChevronDown, Settings2, Sun, Moon, Users, LogOut, Search, MessageSquareCode, UserCog, PanelLeft,
 } from "lucide-react";
 import { Button } from "./ui";
 import { avatarColor } from "../lib/avatar";
@@ -52,6 +52,7 @@ export function AppHeader({
   inProgressCount,
   pendingCount,
   onBackToOverview,
+  onToggleSidebar,
 }: {
   onOpenProviderConfig: () => void;
   dark: boolean;
@@ -75,6 +76,9 @@ export function AppHeader({
   pendingCount?: number;
   // 选中需求时传入：点击左上角 F 回到工作台概览（首页看板）
   onBackToOverview?: () => void;
+  // 窄屏需求列表入口：抽屉模式下侧栏收起后整条让出（见 Sidebar 的 overlay 分支），
+  // 展开入口必须由顶栏承担，否则窄屏用户再也打不开需求列表。
+  onToggleSidebar?: () => void;
 }) {
   // 控制面实例不提供本机 LLM 配置（providers.yaml 与密钥都在执行节点）。
   const { executionAvailable } = usePlane();
@@ -97,8 +101,20 @@ export function AppHeader({
       ) : (
         <div className="w-8 h-8 rounded-lg bg-brand text-brand-foreground flex items-center justify-center font-medium shrink-0">F</div>
       )}
-      <div className="min-w-0 flex items-center gap-2">
-        <div className="min-w-0">
+      {/* 窄屏需求列表入口：抽屉收起后侧栏不占位，展开只能从这里进（桌面常驻侧栏，故隐藏） */}
+      {onToggleSidebar && (
+        <button
+          type="button"
+          onClick={onToggleSidebar}
+          title="需求列表"
+          aria-label="打开需求列表"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40 md:hidden"
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+      )}
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="min-w-0 flex-1">
           <h1 className="text-[15px] font-medium leading-tight truncate">forge · 产研一体智能工作台</h1>
           <p className="text-[11px] text-muted-foreground leading-tight truncate">
             AI Native SDLC · {pipelineLabel ?? summaryLine(reqCount, inProgressCount, pendingCount)}
@@ -128,45 +144,52 @@ export function AppHeader({
           </button>
         )}
         {/* 一级入口：阶段模板决定所有新需求的默认提示词 / 验收 / 技能，不能藏在下拉里。
-            仅管理员可见；窄屏收为图标，aria-label 保证读屏与键盘都能识别。 */}
+            仅管理员可见；窄屏收为图标，aria-label 保证读屏与键盘都能识别。
+            窄屏（<768）整体隐藏：顶栏放不下，⌘K 与用户菜单里都有同一入口。 */}
         {authUser.role === "admin" && onOpenStageTemplates && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={onOpenStageTemplates}
-            aria-label="阶段模板管理"
-            title="阶段模板管理 · 定义新需求的默认阶段提示词 / 验收标准 / 关联技能（仅管理员，不影响已有需求）"
-          >
-            <MessageSquareCode className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">阶段模板</span>
-          </Button>
+          <div className="hidden shrink-0 md:block">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onOpenStageTemplates}
+              aria-label="阶段模板管理"
+              title="阶段模板管理 · 定义新需求的默认阶段提示词 / 验收标准 / 关联技能（仅管理员，不影响已有需求）"
+            >
+              <MessageSquareCode className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">阶段模板</span>
+            </Button>
+          </div>
         )}
         {/* 角色人格管理：仅管理员可见，维护各阶段执行角色的人格 */}
         {authUser.role === "admin" && onOpenRoleAdmin && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={onOpenRoleAdmin}
-            aria-label="角色人格管理"
-            title="角色人格管理 · 维护内置角色的 system_prompt（仅管理员）"
-          >
-            <UserCog className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">角色管理</span>
-          </Button>
+          <div className="hidden shrink-0 md:block">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onOpenRoleAdmin}
+              aria-label="角色人格管理"
+              title="角色人格管理 · 维护内置角色的 system_prompt（仅管理员）"
+            >
+              <UserCog className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">角色管理</span>
+            </Button>
+          </div>
         )}
         {/* LLM 配置直达：ico-only ghost 按钮，不依赖供应商数据，也不占用任何下拉层级。
             控制面实例里本机 providers.yaml / 密钥不在这一侧，入口直接不渲染。 */}
         {executionAvailable && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onOpenProviderConfig}
-            aria-label="LLM 配置"
-            title="LLM 配置 · 服务地址与密钥 / 供应商清单"
-            className="px-2"
-          >
-            <Settings2 className="h-4 w-4" />
-          </Button>
+          <div className="hidden shrink-0 md:block">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={onOpenProviderConfig}
+              aria-label="LLM 配置"
+              title="LLM 配置 · 服务地址与密钥 / 供应商清单"
+              className="px-2"
+            >
+              <Settings2 className="h-4 w-4" />
+            </Button>
+          </div>
         )}
         <Button size="sm" variant="ghost" onClick={onToggleDark} title="主题">
           {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
@@ -185,15 +208,17 @@ export function AppHeader({
             >
               {(authUser.display_name || authUser.username || "?").trim().charAt(0).toUpperCase()}
             </span>
-            <span className="flex flex-col items-start leading-tight min-w-0">
+            {/* 窄屏只留头像：姓名 + 角色两行在 390px 会让按钮被压到换行、右缘被切。
+                用户名与角色仍在 title 与展开菜单里可见。 */}
+            <span className="hidden min-w-0 flex-col items-start leading-tight sm:flex">
               <span className="text-[12px] font-medium text-foreground truncate max-w-[96px]">
                 {authUser.display_name}
               </span>
-              <span className="text-[11px] text-muted-foreground">
+              <span className="text-[11px] text-muted-foreground whitespace-nowrap">
                 {authUser.role === "admin" ? "管理员" : "成员"}
               </span>
             </span>
-            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+            <ChevronDown className="hidden h-3.5 w-3.5 text-muted-foreground sm:block" />
           </button>
 
           {userMenuOpen && (

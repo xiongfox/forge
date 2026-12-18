@@ -317,10 +317,13 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     async def _ci(rid, stage, codebase_id=None):
         return ""
 
+    async def _rv(rid, codebase_id=None):
+        return {}
+
     async def _ea(stage, rid):
         return []
 
-    async def _sk(stage, rid, budget_chars=None):
+    async def _sk(stage, rid, budget_chars=None, tool_less=False):
         return ""
 
     async def _realized(rid, codebase_id=None):
@@ -352,6 +355,8 @@ def test_run_multi_doc_wires_phases_into_ordered_draft():
     # 技能预算同源（StageContentMixin._skills_budget）：None = 不限制，避免本用例受窗口影响
     s._skills_budget = lambda prompt_text, provider=None, cli=False: None
     s._confirmed_inputs = _ci
+    # 需求级事实投影（rq_view / research_test_view / build_change）：本用例只关心调度顺序
+    s._research_views = _rv
     s._effective_acceptance = _ea
     s._stage_skills_context = _sk
     s._realized_implementation = _realized

@@ -11,6 +11,8 @@ A2 回归门禁：采纳修复链路（StageReviewMixin.run_finding_fix + review
 注入内存桩（与 conftest 的编排器桩同思路）。
 """
 
+import asyncio
+import time
 import types
 from pathlib import Path
 
@@ -116,3 +118,53 @@ async def test_success_path_emits_done_and_no_error():
     assert "done" in types, f"成功路径应产出 done 事件，实际：{types}"
     assert "error" not in types, f"成功路径不得出现 error 事件，实际：{events}"
     assert shell_calls, "成功路径必须真正调用 _run_shell_stream 执行修复"
+
+
+# ---------- 4. 回归：diff 捕获不得阻塞事件循环（硬约束：异步禁直调同步子进程） ----------
+
+async def test_capture_runs_in_thread_not_event_loop():
+    """capture_scope_diff 内部串行跑多条 git 子进程（单条 timeout 可达 120s）。
+
+    历史缺陷（2026-12-05 审查）：run_finding_fix 直调同步 capture，事件循环被
+    阻塞期间同进程所有 SSE 流 / HTTP 请求停摆。本测试用「并发看门狗」锁行为：
+    capture 模拟阻塞 0.3s，看门狗 0.05s 后必须能被事件循环调度——若 capture
+    被直调阻塞了循环，watchdog_ticked 会排在 capture_done 之后（回归即失败）。
+    """
+    order: list = []
+
+    def slow_capture(*a, **k):
+        time.sleep(0.3)
+        order.append("capture_done")
+        return {"diff": "", "changed_files": [], "extra_files": [], "scope_ok": True}
+
+    async def fake_shell_stream(*args, **kwargs):
+        yield "progress"
+
+    async def watchdog():
+        await asyncio.sleep(0.05)
+        order.append("watchdog_ticked")
+
+    overrides = {
+        "_build_unified_workspace": lambda *a, **k: (_existing_dir(), {}),
+        "_inject_build_skills": lambda *a, **k: None,
+        "_finding_fix_prompt": lambda *a, **k: "fix prompt",
+        "_run_shell_stream": fake_shell_stream,
+        "_capture_scope_diff": slow_capture,
+        "_cleanup_workspace": lambda *a, **k: None,
+    }
+    m = _make_mixin(
+        bindings=[{"local_path": _existing_dir()}],
+        provider={"type": "claude_cli", "default_model": "x"},
+        overrides=overrides,
+    )
+
+    async def run_fix():
+        async for _ev in m.run_finding_fix("r1", {"id": "f1", "file": "/tmp/x.py"}):
+            pass
+
+    await asyncio.gather(run_fix(), watchdog())
+    assert "watchdog_ticked" in order and "capture_done" in order, order
+    assert order.index("watchdog_ticked") < order.index("capture_done"), (
+        f"capture 阻塞了事件循环（实际顺序：{order}）——"
+        "run_finding_fix 必须用 asyncio.to_thread 调 capture"
+    )

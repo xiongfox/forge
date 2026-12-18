@@ -111,14 +111,15 @@ def decorate_entry(entry: Dict[str, Any], bound_ids: Optional[Set[str]] = None,
       - `provisional`：台账未定稿标记。它只影响**投影措辞的保守程度**，不影响条目结论——
         上一版拿它把已确认条目压成「单侧待确认」，徽标与事实相反，是本次重构要消除的。
     """
-    out = attach(entry, bindings or [], bound_ids)
+    contract = entry_contract(entry)
+    out = attach(entry, bindings or [], bound_ids, contract=contract)
     out["provisional"] = bool(provisional)
     out["confidence"] = contract_confidence(out, provisional=provisional)
     out["missing"] = contract_missing(out)
     # 契约要点结构化（只读派生）：把自由文本里的「字段 / 时机 / 幂等 / 补偿」拆出来，
     # 并标出**两侧说法不一致的维度**——整体相似度只回答「像不像同一件事」，
     # 不回答「异步还是同步」，后者才是施工会踩的坑。不落库：正文被人工编辑后自动跟随。
-    out["contract"] = entry_contract(out)
+    out["contract"] = contract
     out["both_sides_code"] = out["confidence"] == "both_sides_code"
     # 旧口径自动确认（无人工背书、也非双侧代码）：保留标记供「校准」接口与审计查看，
     # 主表不再渲染成徽标——三态结论已经把「可信到什么程度」讲清楚了。

@@ -532,3 +532,41 @@ def test_gate_service_accepts_refs_callback():
     """没接上判定回调（裸 Mixin / 老装配）时门禁必须静默不判，而不是 TypeError。"""
     svc = GateService(state=None, pipeline=None, config=None)
     assert asyncio.run(svc._refs_gate(REQ, "design", {"id": "design"}, None)) is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-13 审查复盘修复：build observe 配置 + accept_refs 留痕完整性
+# ---------------------------------------------------------------------------
+
+def test_build_stage_cite_mode_is_observe():
+    """sdlc.yaml 把 build 配成 observe：引用门禁跑在确认前，沙箱副本的新文件此刻
+    必然不在真实仓库，enforce 会把「如实报告新建了什么」判成造假（实测 4 场景复现）。"""
+    orch = make_orchestrator()
+    assert orch.config.code_cite_mode("build") == "observe"
+    assert orch.config.code_cite_mode("design") == "enforce"
+
+
+async def test_accept_refs_ack_includes_cites(gate_orch):
+    """enforce 下形态不全（cites）同样拦确认；带责放行的留痕必须把 cites 一并记下，
+    否则审计显示 0 条——事后无法回答「谁在知道有 N 条缺行号的前提下确认了」。"""
+    orch = gate_orch
+    # 形态不全：真实文件、句子形态（非清单行）、无行号 → no_line
+    doc = DESIGN_DOC + f"\n本次沿用 `{ORDER}` 的下单入口实现扣款。\n"
+    rec = {"status": "draft", "facts_stamp": dict(_STAMP)}
+    orch.state.put("design", "", doc, **rec)
+
+    stage = orch.get_stage("design")
+    block = await orch._gate_service()._refs_gate(REQ, "design", stage, None)
+    assert block and block["cites"], "形态不全必须进 cites（enforce）"
+    assert block["cites"][0]["kind"] == "no_line"
+
+    with pytest.raises(UpstreamPendingError):
+        await orch.confirm_stage(REQ, "design", by="human")
+
+    res = await orch.confirm_stage(REQ, "design", by="bob", accept_refs=True,
+                                   accept_refs_reason="示例留痕")
+    assert res["status"] == "confirmed"
+    st = await orch.state.get_state(REQ, "design", None)
+    ack = st[DOC_REFERENCE_ACK_KEY]
+    assert ack["cites"] and ack["cites"][0]["kind"] == "no_line"
+    assert ack["cite_counts"]["no_line"] >= 1

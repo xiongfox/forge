@@ -117,7 +117,19 @@ _CODE_FACTS_POLICY_DEFAULT = {
     "budget_chars": 6000,       # 模型窗口未声明 context_limit 时的投影预算（字符）
     "budget_ratio": 0.35,       # 有窗口上限时占「代码库现状」预算的比例（与其余注入项分摊）
     "inject_new": True,         # 是否投影 ④ 层「声明为新增」的目标路径
+    # ---- 引用完整性（`facts/cites.py`）：与上面的「真伪判定」正交 ----
+    # `cite_mode` 管「引用形态不合格时拦不拦」，与 `stage_modes`（注入 / 判假）分开：
+    # 注入错了只是提示词长一点，拦错了会让整条需求确认不了，两者代价不同量级。
+    "cite_mode": "enforce",     # enforce=拦 | observe=只记入度量 | off=完全不做
+    "cite_stage_modes": {},     # {stage_id: enforce|observe|off} 阶段级覆盖
+    "require_path": True,       # 引用须给仓库内相对路径（只写文件名 / 类名不合格）
+    "require_line": True,       # 引用须带行号
+    "cite_fences": True,        # 代码围栏须标出处且首行与文件该行对得上
+    "fence_slack": 20,          # 行号漂移容差（±N 行内找到同一段代码 → 报「偏移」并给出真行号）
 }
+
+# 引用完整性拦截强度（唯一取值集合，配置里的非法值一律按未声明处理）
+CODE_CITE_MODES = ("enforce", "observe", "off")
 
 # 跨系统契约台账的**阶段级参与模式**（流程编排里可改，需求级覆盖 > 阶段定义 > 默认）。
 #   off     不参与：不向提示词注入投影、不做台账门禁、不被契约修订标脏；
@@ -293,7 +305,9 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
     raw_cfg = policies.get("code_facts") or {}
     if isinstance(raw_cfg, dict):
         for k in ("enabled", "granularity", "min_facts", "max_flag", "max_facts",
-                  "budget_chars", "budget_ratio", "inject_new", "gate"):
+                  "budget_chars", "budget_ratio", "inject_new", "gate",
+                  "cite_mode", "require_path", "require_line", "cite_fences",
+                  "fence_slack"):
             if k in raw_cfg:
                 facts_cfg[k] = raw_cfg[k]
         modes = {}
@@ -302,10 +316,18 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
             if v in FACTS_MODES:
                 modes[str(sid)] = v
         facts_cfg["stage_modes"] = modes
+        cite_modes = {}
+        for sid, mode in (raw_cfg.get("cite_stage_modes") or {}).items():
+            v = str(mode or "").strip().lower()
+            if v in CODE_CITE_MODES:
+                cite_modes[str(sid)] = v
+        facts_cfg["cite_stage_modes"] = cite_modes
     facts_cfg["enabled"] = bool(facts_cfg.get("enabled", True))
     facts_cfg["gate"] = bool(facts_cfg.get("gate", False))
     if str(facts_cfg.get("granularity") or "").strip().lower() not in ("symbol", "concept"):
         facts_cfg["granularity"] = "symbol"
+    if str(facts_cfg.get("cite_mode") or "").strip().lower() not in CODE_CITE_MODES:
+        facts_cfg["cite_mode"] = "enforce"
     if order_ids and not (facts_cfg.get("source_stages") or []):
         facts_cfg["source_stages"] = [order_ids[0]]
 
@@ -315,6 +337,7 @@ def resolve_sdlc_config(path) -> Dict[str, Any]:
         "stage_order": [stages[sid] for sid in order_ids],
         "ledger_config": ledger_cfg,
         "facts_config": facts_cfg,
+        "realized_detection_config": dict(policies.get("realized_detection") or {}),
         "reflection_reviewer_config": {
             **_REFLECTION_REVIEWER_DEFAULT,
             **(policies.get("reflection_reviewer") or {}),
@@ -480,6 +503,9 @@ class StageConfigMixin(StageContextMixin):
 
     def facts_granularity(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
         return self._config_service().facts_granularity(stage_id, stage)
+
+    def code_cite_mode(self, stage_id: str, stage: Dict[str, Any] = None) -> str:
+        return self._config_service().code_cite_mode(stage_id, stage)
 
     # ---- 验收反思闭环 ----
     def reflection_policy(self, stage_id: str, stage: Dict[str, Any] = None) -> Dict[str, Any]:

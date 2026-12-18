@@ -20,9 +20,14 @@ from forge.plane import (
     PLANE_CONTROL,
     PLANE_STANDALONE,
     EXECUTION_ONLY_RULES,
+    CONTROL_SAFE_RULES,
+    ACCESS_ALLOWED,
+    ACCESS_BLOCKED_EXEC,
+    ACCESS_BLOCKED_UNDECLARED,
     blocked_payload,
     execution_block_reason,
     is_execution_blocked,
+    plane_access_decision,
     resolve_role,
 )
 
@@ -247,3 +252,75 @@ def test_standalone_role_does_not_block(monkeypatch):
     r = c.post("/api/stage/run/product_design", headers={"Authorization": f"Bearer {TOKEN}"})
     assert r.status_code != 501
     deps._session_cache.clear()
+
+
+# ---------------------------------------------------------------------------
+# fail-closed：未归属的 /api/ 路由默认拒绝（清单第 5 条）
+# ---------------------------------------------------------------------------
+def _hit(rules, method, path):
+    return any(r.matches(method, path) for r in rules)
+
+
+def test_every_api_route_is_classified_exactly_once():
+    """每条真实 `/api/` 路由必须恰好归入 EXECUTION_ONLY 或 CONTROL_SAFE 之一。
+
+    这是 fail-closed 的对账保证：新增端点若两张表都没登记，中间件会在 control
+    角色下拒绝它；本测试提前把它暴露在测试阶段（带可操作的修复指引），而不是
+    等运行时静默失效。两张表都命中也不允许——归属必须唯一，避免误判拦/放。
+    """
+    problems = []
+    for r in _real_routes():
+        path = str(r.path)
+        for m in sorted(x for x in (r.methods or []) if x not in ("HEAD", "OPTIONS")):
+            in_exec = _hit(EXECUTION_ONLY_RULES, m, path)
+            in_safe = _hit(CONTROL_SAFE_RULES, m, path)
+            if in_exec and in_safe:
+                problems.append(f"重复归属: {m} {path}（同时在 EXECUTION_ONLY 与 CONTROL_SAFE）")
+            elif not in_exec and not in_safe:
+                problems.append(f"未归属: {m} {path}（control 角色下会被默认拒绝，请登记）")
+    assert not problems, "\n".join(problems)
+
+
+def test_every_control_safe_rule_matches_a_real_route():
+    """CONTROL_SAFE 规则匹配不到真实路由 = 端点被改名/删除，规则成了僵尸。"""
+    for rule in CONTROL_SAFE_RULES:
+        hits = []
+        for r in _real_routes():
+            if not rule.pattern.search(str(r.path)):
+                continue
+            if rule.methods is not None and not (
+                {m.upper() for m in (r.methods or [])} & set(rule.methods)
+            ):
+                continue
+            hits.append(r.path)
+        assert hits, f"控制面安全规则 {rule.pattern.pattern} 匹配不到任何真实路由"
+
+
+@pytest.mark.parametrize("method,path,decision", [
+    ("GET", "/api/stage/run/x/status", ACCESS_BLOCKED_EXEC),
+    ("GET", "/api/roles", ACCESS_ALLOWED),
+    ("GET", "/api/health", ACCESS_ALLOWED),
+    ("POST", "/api/auth/login", ACCESS_ALLOWED),
+    # 未登记的虚构端点 → 默认拒绝
+    ("GET", "/api/brand-new-endpoint", ACCESS_BLOCKED_UNDECLARED),
+    ("POST", "/api/requirements/r1/doing-something-local", ACCESS_BLOCKED_UNDECLARED),
+])
+def test_plane_access_decision(method, path, decision):
+    got, _ = plane_access_decision(method, path, PLANE_CONTROL)
+    assert got == decision
+
+
+def test_standalone_decision_never_blocks_even_undeclared():
+    got, _ = plane_access_decision("GET", "/api/brand-new-endpoint", PLANE_STANDALONE)
+    assert got == ACCESS_ALLOWED
+
+
+def test_undeclared_endpoint_gets_501_with_actionable_code(client):
+    """匿名登录访问未归属端点：先 401（鉴权在前）；登录后 501 + 可操作 code。"""
+    assert client.get("/api/brand-new-endpoint").status_code == 401
+    r = client.get("/api/brand-new-endpoint", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert r.status_code == 501
+    body = r.json()
+    assert body["code"] == "undeclared_plane_capability"
+    assert "EXECUTION_ONLY_RULES" in body["detail"]
+    assert isinstance(body["detail"], str)

@@ -17,32 +17,53 @@ from .gate_service import (  # noqa: F401  （兼容既有导入路径）
 
 logger = logging.getLogger(__name__)
 
+# 门禁装配清单（fail-loud 判据源）：(GateService 回调参数名, 编排器属性名)。
+# ⚠️ 这是「生产路径上哪些门禁必须接上」的唯一声明。GateService.__init__ 里新增
+# 可选回调参数时，必须同步登记到这里——否则 test_architecture 红灯，且运行期
+# _gate_service() 会 error 级告警，杜绝「getattr 缺省 None = 门禁静默消失」。
+GATE_SERVICE_CALLBACK_MANIFEST: tuple = (
+    ("extract_pending_items", "extract_pending_items"),
+    ("derive_pending_items", "derive_pending_items"),
+    ("get_own_pending", "get_own_pending"),
+    ("filter_stale_ledger_items", "_filter_stale_ledger_items"),
+    ("check_ledger_gate", "check_ledger_gate"),
+    ("check_research_interaction_format", "check_research_interaction_format"),
+    ("get_ledger_entries", "get_ledger_entries"),
+    ("ledger_bindings", "ledger_bindings"),
+    ("sync_ledger_from_research", "sync_ledger_from_research"),
+    ("finalize_ledger_if_frozen", "finalize_ledger_if_frozen"),
+    ("derive_code_facts", "derive_code_facts"),
+    ("absorb_facts_build", "absorb_build_changes"),
+    ("check_doc_references", "check_doc_references"),
+)
+
 
 class StageGateMixin:
     """确认门校验、人工确认、下游 / stale 标记（转发到 GateService）。"""
 
     def _gate_service(self) -> GateService:
-        """按当前实例装配服务（现取不缓存：测试会替换 state / 台账回调）。"""
+        """按当前实例装配服务（现取不缓存：测试会替换 state / 台账回调）。
+
+        fail-loud：按 GATE_SERVICE_CALLBACK_MANIFEST 逐项取回调，缺失的不再
+        静默按 None 装配（=对应门禁无声失效），而是 error 级点名告警。裸实例
+        化的测试仍放行（传 None 不变），但生产编排器少接任何一个都会被看见。
+        """
+        missing = [param for param, attr in GATE_SERVICE_CALLBACK_MANIFEST
+                   if getattr(self, attr, None) is None]
+        if missing:
+            logger.error(
+                "门禁装配不完整：GateService 缺少回调 %s——对应门禁将按"
+                "「无该门禁」降级。这是 fail-open 隐患，请在编排器 Mixin 上"
+                "补齐这些方法（清单见 stage_gate.GATE_SERVICE_CALLBACK_MANIFEST）。",
+                missing)
         return GateService(
             state=getattr(self, "state", None),
             pipeline=getattr(self, "_pipeline_service", None)
             and self._pipeline_service(),
             config=getattr(self, "_config_service", None)
             and self._config_service(),
-            extract_pending_items=getattr(self, "extract_pending_items", None),
-            derive_pending_items=getattr(self, "derive_pending_items", None),
-            get_own_pending=getattr(self, "get_own_pending", None),
-            filter_stale_ledger_items=getattr(self, "_filter_stale_ledger_items", None),
-            check_ledger_gate=getattr(self, "check_ledger_gate", None),
-            check_research_interaction_format=getattr(
-                self, "check_research_interaction_format", None),
-            get_ledger_entries=getattr(self, "get_ledger_entries", None),
-            ledger_bindings=getattr(self, "ledger_bindings", None),
-            sync_ledger_from_research=getattr(self, "sync_ledger_from_research", None),
-            finalize_ledger_if_frozen=getattr(self, "finalize_ledger_if_frozen", None),
-            derive_code_facts=getattr(self, "derive_code_facts", None),
-            absorb_facts_build=getattr(self, "absorb_build_changes", None),
-            check_doc_references=getattr(self, "check_doc_references", None),
+            **{param: getattr(self, attr, None)
+               for param, attr in GATE_SERVICE_CALLBACK_MANIFEST},
         )
 
     # ============ 确认门校验 ============

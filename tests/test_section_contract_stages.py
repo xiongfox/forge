@@ -319,11 +319,19 @@ def test_confirm_design_passes_when_sections_complete():
     assert res.get("status") == "confirmed"
 
 
-def test_ungated_stages_remain_noop():
-    """build 仍未声明 required_sections → 校验器零输出，不影响既有流程。
-    （plan 现已声明 required_sections，故不再纳入此 noop 断言，改由下方 plan 专属用例覆盖。）"""
-    for sid in ("build",):
-        assert validate_required_sections(_stage(sid), DESIGN_OK) == []
+def test_build_sections_now_gated():
+    """build 已声明 required_sections（2026-12-13 P2-D：构建变更说明 / 验证结果）——
+    六个内置阶段中最后一个补上的。缺章必须给出带 guidance 的校验结果；
+    此前「build 无契约 → noop」的断言随声明生效而失效。"""
+    res = validate_required_sections(_stage("build"), DESIGN_OK)
+    missing = {r["id"] for r in res if not r["ok"]}
+    assert {"change_summary", "verify_result"} <= missing
+    assert all(r.get("guidance") for r in res if not r["ok"])
+
+    # 补齐两章后放行
+    ok_doc = DESIGN_OK + "\n\n## 构建变更说明\n\n见变更清单。\n\n## 验证结果\n\n通过。\n"
+    res_ok = validate_required_sections(_stage("build"), ok_doc)
+    assert res_ok and all(r["ok"] for r in res_ok)
 
 
 # ------------------------------------------------- plan 专属（L9：Mermaid 图门禁）

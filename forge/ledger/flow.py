@@ -161,7 +161,9 @@ def _extract_iface(text: str) -> str:
     #    便于 `POST /pos/pay` 与 `/pos/pay` 两种写法自动归并为同一接口。
     m = _IFACE_REST_VERB_PATH_RE.search(t)
     if m:
-        return re.sub(r"\s+", " ", m.group(1) or "").strip("` ")
+        # 第 2 组是路径（第 1 组是动词）：接口短码只由路径派生，
+        # 动词差异不改变「接口码」——它只影响身份判定，不影响分组展示。
+        return re.sub(r"\s+", " ", m.group(2) or "").strip("` ")
     # 2) REST：裸路径（无动词，但形如 /xxx/yyy）
     m = _IFACE_REST_PATH_RE.search(t)
     if m:
@@ -250,10 +252,15 @@ def same_iface(a: str, b: str) -> bool:
     方向相反会带来完全不同的误报代价：前者放过一条提示只是少看一眼，后者误判「已覆盖」
     会让真正漏写的交互永远不被发现。因此这里宁可漏报（返回 False → 多报一条待补），
     也不在键为空 / 类型不同 / 路径都不完整时猜「同一条」。
+
+    HTTP 动词按**三态**参与判定（见 `iface_key`）：两侧都写了且不同 → 确证不同端点；
+    任一侧没写 → 通配（散文经常只写路径，这是有意保留的宽容）。
     """
-    ka, va = iface_identity(a)
-    kb, vb = iface_identity(b)
+    ka, va, verb_a = iface_key(a)
+    kb, vb, verb_b = iface_key(b)
     if not ka or not kb or ka != kb or not va or not vb:
+        return False
+    if _verb_conflict(verb_a, verb_b):
         return False
     if ka == "rest":
         return _paths_compatible(tuple(x for x in va.split("/") if x),
@@ -267,40 +274,95 @@ def same_iface(a: str, b: str) -> bool:
     return not (ma and mb and ma != mb)
 
 
+def _verb_conflict(verb_a: str, verb_b: str) -> bool:
+    """两侧**都写了**动词且不同 → 不同端点；任一侧没写就是通配（不冲突）。
+
+    为什么不做成「动词必须相等」：research 写契约要点时常只写路径（`/pos/pay`），
+    代码里是 `@PostMapping("/pos/pay")`；硬要求相等会把这类合规契约全判成「不存在」。
+    反过来，两侧都明确写了不同动词（`GET` vs `POST`）时是确证不同端点——运行时必是 405，
+    合并或判「核到」都会让下游照错的方向施工。
+    """
+    return bool(verb_a and verb_b and verb_a != verb_b)
+
+
+def _mq_key(topic: str) -> str:
+    """MQ 身份键：**只做大小写归一，不抹分隔符**。
+
+    `order.paid` / `order_paid` / `orderpaid` 是三个不同的 topic；原先把非字母数字全抹掉，
+    于是三者同键——代码里消费 `order_paid` 会被台账的 `order.paid`「覆盖」，漏写清单静默少一条。
+    分隔符归一只允许用于**候选生成**（`blocking_key`）。
+    """
+    return re.sub(r"\s+", "", (topic or "").strip("` ")).lower()
+
+
+def iface_key(text: str) -> Tuple[str, str, str]:
+    """接口身份 `(kind, key, verb)`——`iface_identity` 的并列版，多带一个 HTTP 动词。
+
+    为什么并列而不是改 `iface_identity` 的返回值：多处按 2 元组解包（`kind, key = ...`），
+    加第三元会静默解包失败或错位；而动词只在「判定同一性」的几处需要。
+
+    `verb` 语义严格三态：
+      - `""`：正文**没写**动词（不是「未知为 GET」）——判定时通配；
+      - `"GET" / "POST" / …`：正文写了，判定时必须与另一侧一致。
+
+    `key` 归一化口径：
+      - REST：路径小写、参数段记 `*`、剥网关/版本前缀（`_path_key`）；
+      - MQ：topic 仅大小写归一（**保留分隔符**）；
+      - RPC：`类.方法` 小写（点号保留）。
+    """
+    t = text or ""
+    m = _IFACE_REST_VERB_PATH_RE.search(t)
+    if m:
+        verb = (m.group(1) or "").upper()
+        path = re.sub(r"\s+", " ", m.group(2) or "").strip("` ")
+        key = "/".join(_path_key(path))
+        if key:
+            return "rest", key, verb
+    mp = _IFACE_REST_PATH_RE.search(t)
+    if mp:
+        key = "/".join(_path_key(mp.group(0)))
+        if key:
+            return "rest", key, ""
+    m = _IFACE_TOPIC_RE.search(t)
+    if m:
+        return "mq", _mq_key(m.group(1) or ""), ""
+    m = _IFACE_RPC_METHOD_RE.search(t)
+    if m:
+        cls, _, meth = (m.group(1) or "").partition(".")
+        # `XxxRequest.pay()` / `XxxHandler.java` 都不是「哪个端点」（见 `iface_identity` 注释）
+        if _NON_HOST_CLS_RE.search(cls) or meth.lower() in _FILE_EXT_METH:
+            return "", "", ""
+        return "rpc", (m.group(1) or "").lower(), ""
+    m = _IFACE_RPC_CLASS_RE.search(t)
+    if m:
+        return "rpc", re.sub(r"[^a-z0-9]", "", (m.group(1) or "").lower()), ""
+    return "", "", ""
+
+
+def blocking_key(text: str) -> str:
+    """候选生成用的**宽松**键：抹掉一切非字母数字（`order.paid` == `order_paid`）。
+
+    只允许用于「先把可能相关的条目筛出来」这一步（blocking）。判定、覆盖、索引一律用
+    `iface_key`——把宽松键拿去判同一性，就是 `order.paid` 吃掉 `order_paid` 的由来。
+    """
+    kind, key, _ = iface_key(text)
+    if not kind or not key:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
 def iface_identity(text: str) -> Tuple[str, str]:
     """接口身份 `(kind, key)`，kind ∈ `rest` / `mq` / `rpc` / 空串（识别不出）。
 
     与 `_extract_iface` 共用同一组正则与优先级（REST → MQ → RPC），保证「归并」与
     「疑似重复」两处对同一段文字的口径一致；区别是这里额外给出**可比对的归一化键**：
-    REST 走路径、MQ 走 topic 名、RPC 走 `类.方法`（全小写、抹平分隔符）。
+    REST 走路径、MQ 走 topic 名、RPC 走 `类.方法`。
 
-    存在意义：`suspect_duplicates` 原先只看特征词重叠，于是「同一系统对 + 同一方向 +
-    都带 mchId/outTradeNo」就能把 `POST /pay/pos` 和 `POST /trade/sync` 判成疑似同一条
-    交互——两个端点的请求连接根本不同，这是明确的「不是同一条」证据，必须能判出来。
+    实现已收口到 `iface_key`（唯一判据源）：本函数只是丢掉动词的 2 元组视图。
+    需要动词判定（`same_iface` / `ifaces_compatible` / 端点索引）时直接用 `iface_key`。
     """
-    t = text or ""
-    m = _IFACE_REST_VERB_PATH_RE.search(t)
-    path = (m.group(1) if m else "") or ""
-    if not path:
-        mp = _IFACE_REST_PATH_RE.search(t)
-        path = (mp.group(0) if mp else "") or ""
-    if path:
-        return "rest", "/".join(_path_key(path))
-    m = _IFACE_TOPIC_RE.search(t)
-    if m:
-        return "mq", re.sub(r"[^a-z0-9]", "", (m.group(1) or "").lower())
-    m = _IFACE_RPC_METHOD_RE.search(t)
-    if m:
-        cls, _, meth = (m.group(1) or "").partition(".")
-        # `XxxRequest.pay()` / `XxxHandler.java` 都不是「哪个端点」——前者是 SDK 请求类的
-        # 用法，后者是文件名。当成接口身份只会把它们判成「代码中不存在」（实测 4 条误判）。
-        if _NON_HOST_CLS_RE.search(cls) or meth.lower() in _FILE_EXT_METH:
-            return "", ""
-        return "rpc", (m.group(1) or "").lower()
-    m = _IFACE_RPC_CLASS_RE.search(t)
-    if m:
-        return "rpc", re.sub(r"[^a-z0-9]", "", (m.group(1) or "").lower())
-    return "", ""
+    kind, key, _verb = iface_key(text)
+    return kind, key
 
 def ifaces_compatible(a: str, b: str) -> bool:
     """两段接口描述是否**可能**指同一条交互；False 只用于「确证不同」。
@@ -315,10 +377,12 @@ def ifaces_compatible(a: str, b: str) -> bool:
       - REST ↔ RPC：同一端点的两种写法（`/pay/pos` 与 `PosPayController.posPay`），
         键不可比 → True。
     """
-    ka, va = iface_identity(a)
-    kb, vb = iface_identity(b)
+    ka, va, verb_a = iface_key(a)
+    kb, vb, verb_b = iface_key(b)
     if not ka or not kb:
         return True
+    if _verb_conflict(verb_a, verb_b):
+        return False
     if (ka == "mq") != (kb == "mq"):
         return False
     if ka != kb:

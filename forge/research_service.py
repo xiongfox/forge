@@ -64,7 +64,9 @@ CORE_ORCHESTRATION_ROLES = (
 
 
 def _core_roles_present(roles) -> bool:
-    """已存在实现是否覆盖需求主体编排链路（三角判据）。"""
+    """已存在实现是否覆盖需求主体编排链路（三角判据，内置默认角色）。
+
+    服务实例请用 `self._core_roles_present`（尊重配置覆盖）。"""
     return all(r in roles for r in CORE_ORCHESTRATION_ROLES)
 
 
@@ -104,9 +106,33 @@ class ResearchService:
     """
 
     def __init__(self, db: Any = None,
-                 walk_feature: Optional[Callable] = None) -> None:
+                 walk_feature: Optional[Callable] = None, *,
+                 core_roles: Optional[List[str]] = None,
+                 outbound_intent_markers: Optional[List[str]] = None,
+                 inbound_role_markers: Optional[List[str]] = None) -> None:
+        """业务角色 / 意图信号可由 sdlc.yaml `policies.realized_detection` 覆盖。
+
+        这三个常量原本硬编码在通用层（2026-12-06 评审 P1-9）：换一个业务域部署，
+        「调度任务 / 编排服务 / 数据转换器」这套角色名就变成死配置。现改为
+        构造参数注入，缺省回落内置默认（零配置行为不变）。
+        """
         self._db = db
         self._walk = walk_feature or _default_walk_feature()
+        self._core_roles = tuple(core_roles) if core_roles else CORE_ORCHESTRATION_ROLES
+        self._outbound_markers = tuple(outbound_intent_markers) if outbound_intent_markers else _OUTBOUND_INTENT_MARKERS
+        self._inbound_markers = tuple(inbound_role_markers) if inbound_role_markers else _INBOUND_ROLE_MARKERS
+
+    def _core_roles_present(self, roles) -> bool:
+        """三角判据（实例版）：角色清单来自构造参数（可被配置覆盖）。"""
+        return all(r in roles for r in self._core_roles)
+
+    def _direction_conflict(self, requirement_text: str, roles) -> bool:
+        """链路方向核对（实例版）：出站意图 × 入站角色信号，清单同上可覆盖。"""
+        if not requirement_text or not self._core_roles_present(roles):
+            return False
+        outbound = any(k in requirement_text for k in self._outbound_markers)
+        inbound_chain = any(any(m in r for m in self._inbound_markers) for r in roles)
+        return outbound and inbound_chain
 
     async def _requirement_text(self, requirement_id: str) -> str:
         """读需求名 + 正文用于链路方向核对；读不到返回空串（保持旧行为，不阻断调研）。"""
@@ -190,7 +216,7 @@ class ResearchService:
         if not any_hit:
             return ""
         text = await self._requirement_text(requirement_id)
-        if _direction_conflict(text, all_roles):
+        if self._direction_conflict(text, all_roles):
             # 保守解锁：命中入站链路但需求是出站 → 撤销强制档位，交回模型按语义门禁判。
             lines[0] = "# 代码库已存在的实现（链路方向待核对）"
             lines[1] = (
@@ -214,7 +240,7 @@ class ResearchService:
         # （2026-11-21 改造：原「🔒 系统强制可行性结论（禁止修改档位）」命令式注入在此删除，
         #   改为纯事实陈述——确定性命令会掩盖模型根本没读懂事实的随机性错误，
         #   正确做法是给足事实、让模型自己判，再由断言级自查兜底。）
-        if _core_roles_present(all_roles):
+        if self._core_roles_present(all_roles):
             lines.append("")
             lines.append(
                 "> 📋 **代码事实提示**：上方「已存在实现」清单覆盖了需求描述的"

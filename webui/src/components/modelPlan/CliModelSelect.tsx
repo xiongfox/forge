@@ -46,7 +46,17 @@ export function CliModelSelect({
   const staleCurrent = current && !models.some((m) => m.id === current);
 
   const hint = meta?.error || meta?.hint || "";
+  // 本机未登录（codebuddy 的免费模型依赖终端 `/login`）：探测明确判否才提示，
+  // 无法判定（logged_in=null，超时/CLI 版本差异）不告警也不挡选择。
+  const auth = meta?.auth;
+  const loginBlocked = auth?.logged_in === false;
+  const guidance = auth?.guidance;
+  const loginHint = loginBlocked
+    ? (guidance?.hint || `请先在本机终端运行 ${cli} 并输入 /login 完成登录`)
+    : "";
   const title = [
+    loginBlocked ? guidance?.text : "",
+    loginBlocked ? "登录后在终端完成授权，再点 ↻ 重新探测；登录态保存在本机，forge 不代持凭据" : "",
     hint,
     meta?.source === "help" ? "清单来自该 CLI 的 --help（随登录态变化）" : "",
     meta?.source === "cli" ? "清单来自该 CLI 的 models 命令" : "",
@@ -72,7 +82,13 @@ export function CliModelSelect({
         aria-label={ariaLabel || `${cli} 模型`}
         title={title || "该 CLI 的内建模型（不经 LiteLLM 代理）"}
       >
-        <option value="">{loading ? "加载中…" : "（CLI 默认模型）"}</option>
+        <option value="">
+          {loading
+            ? "加载中…"
+            : meta?.default_model
+              ? `（默认：${meta.default_model}）`
+              : "（CLI 默认模型）"}
+        </option>
         {staleCurrent && (
           <option value={current}>{current}（已不在清单）</option>
         )}
@@ -82,6 +98,15 @@ export function CliModelSelect({
           </option>
         ))}
       </select>
+      {loginBlocked && (
+        <span
+          className="rounded bg-warn-soft px-1 text-[11px] text-warn-text"
+          title={guidance?.text || loginHint}
+          role="status"
+        >
+          ⛔ 未登录 · {loginHint}
+        </span>
+      )}
       {onRefresh && (
         <button
           type="button"

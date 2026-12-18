@@ -112,7 +112,7 @@ def test_summarize_duration_is_none_when_timestamps_missing():
 # ---------------------------------------------------------------------------
 async def test_list_stages_exposes_last_run(wired, monkeypatch):
     orch, pdb = wired
-    monkeypatch.setattr(stage_api.run_manager, "run_store", FakeRunStore([
+    monkeypatch.setattr(stage_api, "run_store", FakeRunStore([
         run_row("research", status="error", outcome="failed", failure_reason="timeout"),
     ]))
     data = await stage_api.list_stages(admin_request(), requirement_id=REQ)
@@ -128,7 +128,7 @@ async def test_list_stages_exposes_last_run(wired, monkeypatch):
 async def test_list_stages_counts_attempts_per_stage(wired, monkeypatch):
     """同一阶段跑过多次 → attempts 反映尝试次数（去重 attempt_no）。"""
     orch, pdb = wired
-    monkeypatch.setattr(stage_api.run_manager, "run_store", FakeRunStore([
+    monkeypatch.setattr(stage_api, "run_store", FakeRunStore([
         run_row("research", attempt_no="a1", status="error", outcome="failed",
                 failure_reason="timeout", started_at="2026-11-18T11:00:00"),
         run_row("research", attempt_no="a2", status="error", outcome="failed",
@@ -151,6 +151,6 @@ async def test_list_stages_survives_unavailable_run_store(wired, monkeypatch):
         async def list_runs(self, **kw):
             raise RuntimeError("db down")
 
-    monkeypatch.setattr(stage_api.run_manager, "run_store", BrokenStore())
+    monkeypatch.setattr(stage_api, "run_store", BrokenStore())
     data = await stage_api.list_stages(admin_request(), requirement_id=REQ)
     assert all(s["last_run"] is None for s in data["stages"])

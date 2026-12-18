@@ -37,7 +37,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from .llm_client import DEFAULT_PROXY_URL, normalize_provider
+from .llm_client import DEFAULT_PROXY_URL, normalize_provider  # noqa: F401  测试依赖的再导出
 from .store.db_providers import PROVIDER_FIELDS
 
 logger = logging.getLogger(__name__)
@@ -374,15 +374,6 @@ async def add_provider(db, name: str, spec: dict,
     await db.save_provider(rid, rec)
     logger.info("供应商已新增：name=%s by=%s", rid, actor)
     return rec
-
-
-async def set_default_provider(db, name: str) -> str:
-    """切换默认供应商（裸别名归属）。"""
-    rid = _require_name(name)
-    if not await db.get_provider(rid):
-        raise KeyError(f"未知供应商: {rid}")
-    await db.set_provider_setting(DEFAULT_SETTING, rid)
-    return rid
 
 
 async def delete_provider(db, name: str) -> Dict[str, Any]:

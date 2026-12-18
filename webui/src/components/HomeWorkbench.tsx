@@ -7,6 +7,7 @@ import { cn, fmtDate } from "../lib/utils";
 import { stageLabel } from "../lib/stageView";
 import { summarizeRequirements } from "../lib/reqStats";
 import { Badge, Button, Card, Hint } from "./ui";
+import { GateMetricsCard } from "./GateMetricsCard";
 import type { RequirementSummary } from "../lib/api";
 
 /**
@@ -30,20 +31,22 @@ import type { RequirementSummary } from "../lib/api";
  * - 主区 App.tsx 已有 p-4，这里不再叠加 px-4，避免左右双倍内边距。
  */
 export function HomeWorkbench({
-  summaries, pipeline, lastReq, onSelect, onNew, onBrowse, onContinue,
-  onOpenStageTemplates,
+  summaries, pipeline, lastReq,   onSelect, onNew, onBrowse, onContinue,
+  onOpenStageTemplates, showGateMetrics,
 }: {
   summaries: RequirementSummary[];
   /** 默认阶段管道（catalog 顺序），用于让新用户 3 秒看懂产品形态 */
   pipeline: { id: string; order: number; name: string }[];
   /** 上次选中的需求：自动恢复失败时才作为手动入口出现 */
   lastReq: RequirementSummary | null;
-  onSelect: (id: string) => void;
+  onSelect: (id: string, focusStage?: string | null) => void;
   onNew: () => void;
   onBrowse: () => void;
   onContinue: (id: string) => void;
   /** 仅管理员传入：默认管道区块的「管理默认模板」一级入口（与顶栏按钮同一回调） */
   onOpenStageTemplates?: () => void;
+  /** 仅管理员：显示「门禁有效性」卡（效果度量 UI，数据来自 /api/effect-metrics） */
+  showGateMetrics?: boolean;
 }) {
   // 需求分桶（进行中 / 已完成 / 未开始）与顶栏摘要、侧栏筛选同源：
   // 全部走 lib/reqStats.ts → lib/stageState.ts 的 deriveRequirementExec，
@@ -172,19 +175,29 @@ export function HomeWorkbench({
                     没有卡住的事项，进展正常。
                   </p>
                 ) : (
-                  blocked.map((s) => (
+                  blocked.map((s) => {
+                    // 直达阶段：副行说清「卡在哪」，点击直接落到卡点阶段卡
+                    // （pending_stage 由后端 summary 下发：首个有待确认事项的阶段 id）
+                    const stageLabel = s.pending_stage
+                      ? (pipeline.find((p) => p.id === s.pending_stage)?.name
+                         || s.pending_stage)
+                      : null;
+                    const subline = stageLabel
+                      ? `卡在 ${stageLabel} · 待确认 ${s.pending_count ?? 0} 项，点击直达`
+                      : `有 ${s.stale_count ?? 0} 个阶段需重跑，点击处理`;
+                    return (
                     <button
                       key={s.id}
                       type="button"
-                      onClick={() => onSelect(s.id)}
-                      title={`打开「${s.name}」处理卡点`}
+                      onClick={() => onSelect(s.id, s.pending_stage || undefined)}
+                      title={`打开「${s.name}」${stageLabel ? `并定位到 ${stageLabel}` : "处理卡点"}`}
                       aria-label={`打开「${s.name}」处理卡点`}
                       className="group flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-muted"
                     >
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-[13px] font-medium text-foreground">{s.name}</span>
                         <span className="mt-0.5 block truncate text-[11px] text-fg-3">
-                          点击处理卡点，进入对应需求
+                          {subline}
                         </span>
                       </span>
                       {(s.pending_count ?? 0) > 0 && (
@@ -195,7 +208,8 @@ export function HomeWorkbench({
                       )}
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 text-fg-3 group-hover:text-brand" aria-hidden="true" />
                     </button>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </Card>
@@ -286,6 +300,10 @@ export function HomeWorkbench({
           ))}
         </section>
       )}
+
+      {/* 门禁有效性（仅管理员）：拦截→建议→重跑闭环的效果自证入口。
+          数据独立请求 /api/effect-metrics（summary 不带），管理员首页一张卡。 */}
+      {showGateMetrics && <GateMetricsCard />}
 
       {/* 默认管道预览：编号与流程编排页节点一一对应，让新用户不用点开弹窗就知道产品怎么跑。
           样式与上方两张卡统一为实线卡片——虚线在本站是「空态 / 提示」的专用语言，

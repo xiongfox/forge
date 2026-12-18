@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from .common import STATUS_CONFIRMED
 from .endpoints import NEW_IFACE_HINT_RE
-from .verdict import STATE_CONFIRMED, evaluate
+from .verdict import evaluate
 
 logger = logging.getLogger(__name__)
 

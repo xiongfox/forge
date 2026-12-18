@@ -5,7 +5,9 @@ import { cn } from "../lib/utils";
 export interface BuildCheckRepo {
   repo: string;
   command?: string | null;
-  passed?: boolean;
+  // passed=null + inconclusive=true：副本缺依赖「验不了」，不是「未通过」（红线 6 不编数）
+  passed?: boolean | null;
+  inconclusive?: boolean;
   exit_code?: number;
   stdout_tail?: string;
   stderr_tail?: string;
@@ -22,13 +24,18 @@ export interface BuildCheck {
 function RepoRow({ r }: { r: BuildCheckRepo }) {
   const [open, setOpen] = useState(false);
   const skipped = !!r.skipped;
+  const inconclusive = !!r.inconclusive && r.passed == null;
   const passed = !!r.passed;
-  const failed = !skipped && !passed;
+  const failed = !skipped && !inconclusive && !passed;
   const tail = r.output_tail || r.stderr_tail || r.error || "";
 
   const badge = skipped ? (
     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-muted text-muted-foreground">
       <CircleSlash className="h-3 w-3" /> 跳过
+    </span>
+  ) : inconclusive ? (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-warn-soft text-warn-text">
+      <CircleSlash className="h-3 w-3" /> 验不了
     </span>
   ) : passed ? (
     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700">
@@ -45,6 +52,7 @@ function RepoRow({ r }: { r: BuildCheckRepo }) {
       className={cn(
         "rounded-lg border p-3",
         skipped ? "border-border bg-muted/50"
+          : inconclusive ? "border-warn-line bg-warn-soft/40"
           : passed ? "border-emerald-200 bg-emerald-50/40"
           : "border-rose-200 bg-rose-50/40",
       )}
@@ -124,7 +132,7 @@ export function TestVerifyPanel({ testCheck }: { testCheck: BuildCheck }) {
 }
 
 // 通用「客观验证」面板：构建验证 / 测试验证 共用（标题 / 提示语 / 失败提示语由调用方传入）。
-export function ObjectiveVerifyPanel({
+function ObjectiveVerifyPanel({
   check,
   title,
   hint,
@@ -136,8 +144,9 @@ export function ObjectiveVerifyPanel({
   failHint?: string;
 }) {
   const repos = check.per_repo || [];
-  const passedN = repos.filter((r) => !r.skipped && r.passed).length;
-  const failedN = repos.filter((r) => !r.skipped && !r.passed).length;
+  const passedN = repos.filter((r) => !r.skipped && r.passed === true).length;
+  const failedN = repos.filter((r) => !r.skipped && r.passed !== true && !r.inconclusive).length;
+  const inconclusiveN = repos.filter((r) => !r.skipped && r.inconclusive && r.passed == null).length;
   const skippedN = repos.filter((r) => r.skipped).length;
 
   return (
@@ -154,6 +163,7 @@ export function ObjectiveVerifyPanel({
           <div className="flex flex-wrap items-center gap-3 text-[12px]">
             <span className="text-emerald-600">✅ 通过 {passedN}</span>
             <span className="text-rose-600">❌ 未通过 {failedN}</span>
+            {inconclusiveN > 0 && <span className="text-warn-text">⚠️ 验不了 {inconclusiveN}</span>}
             {skippedN > 0 && <span className="text-muted-foreground">⚪ 跳过 {skippedN}</span>}
           </div>
           <div className="space-y-2">

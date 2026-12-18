@@ -3,7 +3,10 @@
 import asyncio
 import json
 import logging
+import os
+import re
 import shlex
+import signal
 import subprocess
 
 from pathlib import Path
@@ -18,6 +21,19 @@ from ..repo_state import is_git_root
 from . import common
 
 logger = logging.getLogger(__name__)
+
+# 执行器产生的未跟踪产物（构建输出 / 缓存 / 系统文件）不算「新增代码」——它们会
+# 污染变更清单与代码事实清单，让契约回归 / 引用校验核到一堆非源码路径。目录级
+# 按路径段匹配（build/ 这类名字只有作为目录出现才算产物，`build_plan.md` 不受影响）。
+_ARTIFACT_DIR_RE = re.compile(
+    r"(?:^|/)(?:node_modules|__pycache__|\.venv|venv|\.tox|\.mypy_cache|\.ruff_cache|"
+    r"\.pytest_cache|dist|build|out|target|\.next|\.nuxt|\.turbo|\.cache|coverage|"
+    r"vendor|\.gradle|\.idea|\.vscode)(?:/|$)")
+_ARTIFACT_FILE_RE = re.compile(r"(?:^|/)(?:\.DS_Store|Thumbs\.db|(?:[^/]+\.(?:py[co]|log)))$")
+
+
+def _is_artifact(path: str) -> bool:
+    return bool(_ARTIFACT_DIR_RE.match(path) or _ARTIFACT_FILE_RE.match(path))
 
 
 class RunnersVerifyMixin:
@@ -49,8 +65,13 @@ class RunnersVerifyMixin:
                 continue
             name = cb.get("name") or Path(local).name
             try:
+                # -z：NUL 分隔 + 原始字节路径。文本格式对非 ASCII / 含空格路径会加
+                # 引号并用八进制转义（core.quotepath 默认开），`line[3:]` 直接切出
+                # `"src/\347\224\250..."` 乱码——变更清单、事实清单、py_compile 全跟着错。
+                # -z 下 rename/copy 的旧路径是独立的 NUL 段，新路径就在第一个 token 里。
                 proc = await asyncio.create_subprocess_exec(
-                    "git", "-C", local, "status", "--porcelain", "-uall",
+                    "git", "-C", local, "-c", "core.quotepath=false",
+                    "status", "--porcelain", "-uall", "-z",
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
                 out, _ = await proc.communicate()
             except (FileNotFoundError, OSError):
@@ -58,16 +79,19 @@ class RunnersVerifyMixin:
                 continue
             if proc.returncode != 0:
                 continue
-            text = out.decode("utf-8", errors="replace")
+            tokens = out.decode("utf-8", errors="replace").split("\0")
             ra, rm, rd = [], [], []
-            for line in text.splitlines():
-                if not line or len(line) < 4:
+            i = 0
+            while i < len(tokens):
+                tok = tokens[i]
+                i += 1
+                if not tok or len(tok) < 4:
                     continue
-                code = line[:2]
-                path = line[3:].strip()
-                # 重命名显示为 `old -> new`，取新路径
-                if " -> " in path:
-                    path = path.split(" -> ", 1)[1]
+                code, path = tok[:2], tok[3:]
+                if code[0] in ("R", "C") and i < len(tokens):
+                    i += 1  # 跳过 rename/copy 的旧路径段；path 已是新路径
+                if _is_artifact(path):
+                    continue
                 entry = f"{name}/{path}" if multi else path
                 if "?" in code or "A" in code:
                     added.append(entry); ra.append(path)
@@ -86,7 +110,11 @@ class RunnersVerifyMixin:
                     out.append(x)
             return out
         return {
-            "checked": bool(codebases),
+            # 「已检查」= 至少有一个仓库真的被 git 检查过（per_repo 非空）。此前取
+            # bool(codebases)：所有绑定都因非 git / 路径不存在被跳过时也报 checked=True
+            # 且三项全空 → 零变更门禁把「没验过」当「验过且无变更」拦死确认，重跑
+            # 无效形成死锁。checked 的语义必须绑定「实际检查了几个仓库」。
+            "checked": bool(per_repo),
             "added": dedupe(added),
             "modified": dedupe(modified),
             "deleted": dedupe(deleted),
@@ -118,9 +146,11 @@ class RunnersVerifyMixin:
             return None
         changed = (repo_changed.get("added", []) or []) + (repo_changed.get("modified", []) or [])
         py_changed = [f for f in changed if f.endswith(".py")]
-        # Python：仅当有 .py 变更且该仓库像 Python 项目时，编译本次变更文件（无需安装依赖）。
-        if py_changed and (names & {"pyproject.toml", "setup.py", "requirements.txt", "__init__.py"}
-                          or any(n.endswith(".py") for n in names)):
+        # Python：有 .py 变更就编译本次变更文件（py_compile 单文件编译，无需项目级依赖）。
+        # 此前还要求仓库「像 Python 项目」（顶层标记文件 / 顶层 .py）——.py 全在 src/ 等
+        # 子目录、顶层无标记的项目会被漏判，验证静默跳过且不自知。变更文件本身就是
+        # 足够的信号，标记探测只作顺序上的兜底，不再是前置条件。
+        if py_changed:
             quoted = " ".join(shlex.quote(f) for f in py_changed)
             return f"python -m py_compile {quoted}"
         if "tsconfig.json" in names:
@@ -138,6 +168,58 @@ class RunnersVerifyMixin:
         if "Makefile" in names:
             return "make"
         return None
+
+    @staticmethod
+    def _missing_node_deps(repo_path: str, cmd: str) -> Optional[str]:
+        """命令失败时判断是否「缺本地依赖」所致（Node 生态最常见）。
+
+        仅识别 Node 类命令（tsc / npm / jest）：隔离副本从 HEAD 检出，node_modules
+        被 .gitignore 排除必然缺失。其它生态（mvn / gradle / cargo 会自动拉依赖、
+        go 无第三方目录依赖）不在此列，失败就是失败，不猜测。
+        """
+        if not re.search(r"\b(?:npx tsc|npm (?:run build|test)|npx jest)\b", cmd):
+            return None
+        root = Path(repo_path)
+        if (root / "package.json").exists() and not (root / "node_modules").is_dir():
+            return "node_modules"
+        return None
+
+    @staticmethod
+    def _run_verify_cmd_sync(cmd: str, cwd: str, timeout: int):
+        """shell 执行构建/测试验证命令，返回 (returncode, stdout, stderr, error)。
+
+        信任边界（有意声明）：cmd 是从绑定代码库自身文件（package.json scripts /
+        Makefile / pom.xml 等）探测出的命令，执行它 = **信任该代码库**——与 Build
+        阶段允许执行器在该仓库改码同一信任级别，不适用 executor 沙箱。
+        `shell=True` 是有意的：命令含 `&&`、变量展开等 shell 语法。
+
+        超时必须杀**整个进程组**：`subprocess.run` 超时只杀直接子进程，npm / make /
+        gradle 派生的孙进程会继续挂死占住 worker 线程（与执行器看门狗同一教训：
+        `start_new_session=True` + killpg）。
+        """
+        proc = subprocess.Popen(
+            cmd, shell=True, cwd=cwd,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+            return proc.returncode, stdout or "", stderr or "", None
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()  # 兜底：至少杀直接子进程
+            try:
+                stdout, stderr = proc.communicate(timeout=5)
+            except Exception:  # noqa: BLE001
+                stdout, stderr = "", ""
+            return proc.returncode, stdout or "", stderr or "", "timeout"
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            raise
 
     def _run_build_verification_sync(self, valid: List[dict], build_changes: Dict[str, Any]) -> Dict[str, Any]:
         """在绑定代码库真实目录执行探测到的构建命令，采集客观「本地构建/编译是否通过」。
@@ -162,23 +244,41 @@ class RunnersVerifyMixin:
                 continue
             checked = True
             try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=repo_path, capture_output=True,
-                    text=True, timeout=common.BUILD_VERIFY_TIMEOUT)
-                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                code, stdout, stderr, err = self._run_verify_cmd_sync(
+                    cmd, repo_path, common.BUILD_VERIFY_TIMEOUT)
+                if err == "timeout":
+                    per_repo.append({
+                        "repo": repo, "command": cmd, "passed": False,
+                        "error": f"执行超时（>{common.BUILD_VERIFY_TIMEOUT}s）——可能是首次拉取依赖或工程过大；"
+                                 f"可在代码库不依赖重型安装的前提下改用更轻量的编译检查命令，或调大 "
+                                 f"FORGE_BUILD_VERIFY_TIMEOUT。",
+                    })
+                    continue
+                out = stdout + ("\n" + stderr if stderr else "")
+                if code != 0:
+                    missing = self._missing_node_deps(repo_path, cmd)
+                    if missing:
+                        # 红线 6（不编数）：隔离副本是 HEAD 干净检出，.gitignore 排除的
+                        # node_modules 不在副本里，命令注定跑不起来。这是「验不了」，
+                        # 不是「未通过」——报成未通过会误导反思与人工判断。
+                        per_repo.append({
+                            "repo": repo, "command": cmd,
+                            "passed": None, "inconclusive": True,
+                            "stdout_tail": stdout[-1200:],
+                            "stderr_tail": stderr[-1200:],
+                            "error": "隔离副本为 HEAD 干净检出，缺少 node_modules/"
+                                     ".gitignore 排除的本地依赖，命令在此环境无法运行"
+                                     "——本次结果为「验不了」，不代表未通过。"
+                                     "可让执行器在副本内安装依赖后重跑，或临时关闭隔离"
+                                     "（FORGE_BUILD_SANDBOX=0）在真实目录验证。",
+                        })
+                        continue
                 per_repo.append({
-                    "repo": repo, "command": cmd, "exit_code": proc.returncode,
-                    "passed": proc.returncode == 0,
-                    "stdout_tail": (proc.stdout or "")[-1200:],
-                    "stderr_tail": (proc.stderr or "")[-1200:],
+                    "repo": repo, "command": cmd, "exit_code": code,
+                    "passed": code == 0,
+                    "stdout_tail": stdout[-1200:],
+                    "stderr_tail": stderr[-1200:],
                     "output_tail": out[-2000:],
-                })
-            except subprocess.TimeoutExpired:
-                per_repo.append({
-                    "repo": repo, "command": cmd, "passed": False,
-                    "error": f"执行超时（>{common.BUILD_VERIFY_TIMEOUT}s）——可能是首次拉取依赖或工程过大；"
-                             f"可在代码库不依赖重型安装的前提下改用更轻量的编译检查命令，或调大 "
-                             f"FORGE_BUILD_VERIFY_TIMEOUT。",
                 })
             except Exception as e:  # noqa: BLE001
                 per_repo.append({
@@ -301,23 +401,41 @@ class RunnersVerifyMixin:
                 continue
             checked = True
             try:
-                proc = subprocess.run(
-                    cmd, shell=True, cwd=repo_path, capture_output=True,
-                    text=True, timeout=common.TEST_VERIFY_TIMEOUT)
-                out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+                code, stdout, stderr, err = self._run_verify_cmd_sync(
+                    cmd, repo_path, common.TEST_VERIFY_TIMEOUT)
+                if err == "timeout":
+                    per_repo.append({
+                        "repo": repo, "command": cmd, "passed": False,
+                        "error": f"执行超时（>{common.TEST_VERIFY_TIMEOUT}s）——可能是测试套件庞大或首次拉取依赖；"
+                                 f"可在不依赖重型安装的前提下改用更轻量的测试命令，或调大 "
+                                 f"FORGE_TEST_VERIFY_TIMEOUT。",
+                    })
+                    continue
+                out = stdout + ("\n" + stderr if stderr else "")
+                if code != 0:
+                    missing = self._missing_node_deps(repo_path, cmd)
+                    if missing:
+                        # 红线 6（不编数）：隔离副本是 HEAD 干净检出，.gitignore 排除的
+                        # node_modules 不在副本里，命令注定跑不起来。这是「验不了」，
+                        # 不是「未通过」——报成未通过会误导反思与人工判断。
+                        per_repo.append({
+                            "repo": repo, "command": cmd,
+                            "passed": None, "inconclusive": True,
+                            "stdout_tail": stdout[-1200:],
+                            "stderr_tail": stderr[-1200:],
+                            "error": "隔离副本为 HEAD 干净检出，缺少 node_modules/"
+                                     ".gitignore 排除的本地依赖，命令在此环境无法运行"
+                                     "——本次结果为「验不了」，不代表未通过。"
+                                     "可让执行器在副本内安装依赖后重跑，或临时关闭隔离"
+                                     "（FORGE_BUILD_SANDBOX=0）在真实目录验证。",
+                        })
+                        continue
                 per_repo.append({
-                    "repo": repo, "command": cmd, "exit_code": proc.returncode,
-                    "passed": proc.returncode == 0,
-                    "stdout_tail": (proc.stdout or "")[-1200:],
-                    "stderr_tail": (proc.stderr or "")[-1200:],
+                    "repo": repo, "command": cmd, "exit_code": code,
+                    "passed": code == 0,
+                    "stdout_tail": stdout[-1200:],
+                    "stderr_tail": stderr[-1200:],
                     "output_tail": out[-2000:],
-                })
-            except subprocess.TimeoutExpired:
-                per_repo.append({
-                    "repo": repo, "command": cmd, "passed": False,
-                    "error": f"执行超时（>{common.TEST_VERIFY_TIMEOUT}s）——可能是测试套件庞大或首次拉取依赖；"
-                             f"可在不依赖重型安装的前提下改用更轻量的测试命令，或调大 "
-                             f"FORGE_TEST_VERIFY_TIMEOUT。",
                 })
             except Exception as e:  # noqa: BLE001
                 per_repo.append({

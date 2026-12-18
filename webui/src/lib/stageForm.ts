@@ -69,7 +69,7 @@ const SCOPE_MAP = new Map<SharedScope, ShareScopeOption>(
   SHARE_SCOPES.map((s) => [s.value, s]),
 );
 
-export function isSharedScope(v: unknown): v is SharedScope {
+function isSharedScope(v: unknown): v is SharedScope {
   return v === "requirement" || v === "private" || v === "public";
 }
 

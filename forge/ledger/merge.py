@@ -18,7 +18,6 @@ from .common import (
     STATUS_CONFIRMED,
     STATUS_CONFLICT,
     STATUS_DRAFT,
-    _MERGE_SIM_THRESHOLD,
     _contract_core,
     _direction,
     _entry_serial_key,
@@ -28,9 +27,11 @@ from .common import (
     entry_fingerprint,
     render_entry_id,
 )
+from .contract import parse_contract_detail
 from .direction import direction_complete
-from .entries import has_code_evidence, ledger_entry_auto_closable
-from .flow import ifaces_compatible
+from .entries import ledger_entry_auto_closable
+from .flow import iface_key, ifaces_compatible, same_iface
+from .rules import merge_config, normalize_value
 from .view import direction_key
 
 logger = logging.getLogger(__name__)
@@ -115,18 +116,84 @@ def merge_candidates(prev: List[Dict[str, Any]],
     return out
 
 
-def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], bool]:
-    """三级匹配：字面精确 → 归一化精确 → 唯一近邻（≥0.82）。
+def _dir_pair(x: Dict[str, Any]) -> Tuple[str, str]:
+    return (x.get("caller_id") or "", x.get("callee_id") or "")
 
-    返回 `(命中的条目 | None, 是否歧义)`。歧义（多个候选同样接近）时保守**不合并**——
-    把两条不同交互误并成一条，会让下游按错误的契约施工，代价远大于多出一条待确认条目。
-    另有旧数据修正兜底（见函数体注释）。
+
+def _match_score(p: Dict[str, Any], e: Dict[str, Any]) -> Tuple[float, List[str]]:
+    """两个条目「是同一条交互」的分值 + 可读解释（替代 0.82 这个魔数）。
+
+    为什么换掉编辑距离阈值：`0.82` 是一个数，不是一组可解释的判断——用户看到
+    「这两条并成一条了」无法反驳，也没法指着某一项说「这里判错了」。换成特征加权后，
+    每条归并都带解释串（`接口键相同 +14`、`方向相反 -6`），人工判断本身就是下一轮权重的标签。
+
+    特征与权重全部来自 `config/contract_rules.yaml:merge`（改权重不用改代码）：
+      - canonical key 完全相同（`iface_key`）：近决定性证据；
+      - key 宽容相同（网关前缀 / 参数名差异，`same_iface`）：降一档加分；
+      - 系统对相同；方向相同 +4 / 相反 -6（相反仍进候选，但分数掉到 review 档）；
+      - 正文相似度（`_contract_core`，剥离方向子句后）：只作加分，不作否决；
+      - 维度交集 ≥ 2：结构证据（两侧都按「维度：值」写了同一组维度）。
+    """
+    w = merge_config().get("weights") or {}
+    score = 0.0
+    explain: List[str] = []
+
+    ka, va, _ = iface_key(p.get("iface") or "")
+    kb, vb, _ = iface_key(e.get("iface") or "")
+    if va and vb and ka == kb:
+        if va == vb:
+            score += float(w.get("same_key", 14))
+            explain.append(f"接口键相同 +{w.get('same_key', 14)}")
+        elif same_iface(p.get("iface") or "", e.get("iface") or ""):
+            score += float(w.get("same_key_lenient", 10))
+            explain.append(f"接口键宽容相同（前缀/参数差异）+{w.get('same_key_lenient', 10)}")
+
+    pa, pb = set(p.get("pair") or []), set(e.get("pair") or [])
+    if pa and pb and pa == pb:
+        score += float(w.get("pair_same", 3))
+        explain.append(f"系统对相同 +{w.get('pair_same', 3)}")
+
+    dp, de = _dir_pair(p), _dir_pair(e)
+    if all(dp) and all(de):
+        if dp == de:
+            score += float(w.get("direction_same", 4))
+            explain.append(f"方向相同 +{w.get('direction_same', 4)}")
+        elif dp[0] == de[1] and dp[1] == de[0]:
+            score += float(w.get("direction_reversed", -6))
+            explain.append(f"方向相反 {w.get('direction_reversed', -6)}")
+
+    body_a = normalize_value("", _contract_core(p.get("detail") or ""))
+    body_b = normalize_value("", _contract_core(e.get("detail") or ""))
+    if body_a and body_b:
+        ratio = SequenceMatcher(None, body_a, body_b).ratio()
+        add = round(ratio * float(w.get("body_ratio_scale", 3)))
+        if add:
+            score += add
+            explain.append(f"正文相似 {ratio:.2f} +{add}")
+
+    da = set(parse_contract_detail(p.get("detail") or ""))
+    db = set(parse_contract_detail(e.get("detail") or ""))
+    shared = da & db
+    if len(shared) >= int(w.get("dims_overlap_min", 2)):
+        score += float(w.get("dims_overlap", 2))
+        explain.append(f"维度交集 {len(shared)} 个 +{w.get('dims_overlap', 2)}")
+    return score, explain
+
+
+def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]
+                ) -> Tuple[Optional[Dict[str, Any]], bool, Dict[str, Any]]:
+    """唯一归并入口：字面精确 → 归一化精确 → 加权打分（分档见 `contract_rules.yaml:merge`）。
+
+    返回 `(命中的条目 | None, 是否歧义, 解释)`；`解释` = `{score, explain, review}`。
+    歧义（多个候选同样高分）时保守**不合并**——把两条不同交互误并成一条，会让下游按
+    错误的契约施工，代价远大于多出一条待确认条目。另有旧数据修正兜底（见函数体注释）。
     """
     pair = set(p.get("pair") or [])
     iface = p.get("iface") or ""
     # 接口身份不同的既有条目一律不并：`/pay/pos` 与 `/pay/posV2`、`PosPayController.posPay`
     # 与 `PosPayController.payPos` 这类字面极像但确属不同端点的，近邻匹配能把相似度顶到
     # 0.9 以上——误并成一条后下游会按错误契约施工，代价远大于多出一条待确认。
+    # `ifaces_compatible` 同时管 HTTP 动词三态：两侧都写了不同动词 → 直接出局。
     cands = [e for e in entries
              if _pair_compatible(pair, set(e.get("pair") or []))
              and ifaces_compatible(iface, e.get("iface") or "")]
@@ -145,11 +212,11 @@ def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optio
                 cands = same_dir
         literal = [e for e in cands if (e.get("iface") or "") == iface]
         if literal:
-            return literal[0], False
+            return literal[0], False, _meta(*_match_score(p, literal[0]))
         norm = normalize_decision_text(iface)
         same_norm = [e for e in cands if normalize_decision_text(e.get("iface")) == norm]
         if same_norm:
-            return same_norm[0], False
+            return same_norm[0], False, _meta(*_match_score(p, same_norm[0]))
     # 旧数据修正兜底：对端从错误绑定修正为外部伪节点（或反向）后 pair 变化，pair 兼容
     # 候选可能为空、也可能被同伪节点的其它交互占住（如同一 ext 对端的通知回调行）。
     # 此时按「来源系统相同 + iface 字面一致 + 方向残缺」的**唯一**条目认回同一条交互——
@@ -162,25 +229,35 @@ def _find_match(p: Dict[str, Any], entries: List[Dict[str, Any]]) -> Tuple[Optio
                     and (e.get("iface") or "") == iface
                     and not direction_complete(e)]
         if len(same_src) == 1:
-            return same_src[0], False
+            return same_src[0], False, _meta(*_match_score(p, same_src[0]))
     if not cands:
-        return None, False
+        return None, False, {}
     best: Optional[Dict[str, Any]] = None
-    best_ratio = 0.0
+    best_score = 0.0
+    best_explain: List[str] = []
     tie = False
     for e in cands:
-        ratio = SequenceMatcher(None, norm,
-                                normalize_decision_text(e.get("iface"))).ratio()
-        if ratio > best_ratio + 1e-9:
-            best, best_ratio, tie = e, ratio, False
-        elif abs(ratio - best_ratio) <= 1e-9 and best is not None:
+        score, explain = _match_score(p, e)
+        if score > best_score + 1e-9:
+            best, best_score, best_explain, tie = e, score, explain, False
+        elif abs(score - best_score) <= 1e-9 and best is not None:
             tie = True
-    if best is not None and best_ratio >= _MERGE_SIM_THRESHOLD:
+    cfg = merge_config()
+    auto = float(cfg.get("auto", 14))
+    review = float(cfg.get("review", 8))
+    if best is not None and best_score >= review:
         if tie:
             logger.warning(f"[ledger] 条目「{iface}」有多个同样接近的既有条目，保守不合并（按新增处理）")
-            return None, True
-        return best, False
-    return None, False
+            return None, True, {"score": best_score, "explain": best_explain,
+                                "review": True}
+        return best, False, _meta(best_score, best_explain, auto=auto)
+    return None, False, {}
+
+
+def _meta(score: float, explain: List[str], auto: float = None) -> Dict[str, Any]:
+    """归并解释包：`{score, explain, review}`。review=True 表示「并了但要人看一眼」。"""
+    auto = float(merge_config().get("auto", 14)) if auto is None else auto
+    return {"score": score, "explain": explain, "review": score < auto}
 
 def _is_tombstoned(p: Dict[str, Any], removed: List[Dict[str, Any]]) -> bool:
     """该条目是否已被人工删除且内容未变（不该原样回归）。
@@ -243,7 +320,10 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
     tombstones = [r for r in (removed or []) if isinstance(r, dict)]
 
     for p in parsed:
-        match, _ambiguous = _find_match(p, entries)
+        match, ambiguous, meta = _find_match(p, entries)
+        if ambiguous:
+            # 并列最佳：按新增处理，但留一条提示——人工指一句「这两条不该并」就是下一轮的标签
+            changes.setdefault("possible_duplicate", []).append(p.get("iface") or "")
         if match is None:
             if _is_tombstoned(p, tombstones):
                 # 人工已判定这条契约不正确并删除 → 不再入账（想恢复请走「重建台账」）
@@ -274,6 +354,13 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
         is_new_source = (p.get("source") or "") not in prev_sources
         if is_new_source:
             match["sources"] = prev_sources + [p.get("source")]
+        # 归并解释（只读痕迹，不参与判定）：用户能指着解释串说「这两条不该并」，
+        # 这句人工判断就是下一轮权重的标签。`merge_review` = 分数落在 review 档，
+        # 合并但**禁止自动确认**——证据不够硬时把「并了」和「并对了」分开。
+        if meta:
+            match["merge_score"] = meta.get("score")
+            match["merge_explain"] = meta.get("explain") or []
+            match["merge_review"] = bool(meta.get("review"))
 
         details = dict(match.get("details") or {})
         if not details and match.get("detail"):
@@ -356,7 +443,8 @@ def merge_entries(prev_entries: List[Dict[str, Any]], prev_status: Dict[str, str
             if prev_status.get(match.get("id")) == STATUS_CONFLICT:
                 match["status"] = STATUS_CONFLICT
             elif (prev_status.get(match.get("id")) == STATUS_CONFIRMED
-                    or ledger_entry_auto_closable(match, provisional=provisional)):
+                    or (ledger_entry_auto_closable(match, provisional=provisional)
+                        and not match.get("merge_review"))):
                 match["status"] = STATUS_CONFIRMED
             else:
                 match["status"] = STATUS_DRAFT

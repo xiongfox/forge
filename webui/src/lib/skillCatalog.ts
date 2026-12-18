@@ -28,7 +28,7 @@ export interface SkillInfo {
   hidden?: boolean;
 }
 
-export const SKILL_CATALOG: Record<string, SkillInfo> = {
+const SKILL_CATALOG: Record<string, SkillInfo> = {
   // ---- 调研：动手前建立上下文 ----
   "prime-codebase": { summary: "通读结构、文档与关键文件，建立代码库整体理解", group: "调研" },
   "prime-backend": { summary: "只读后端：API 路由、服务、数据模型与存储层", group: "调研" },

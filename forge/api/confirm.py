@@ -1,44 +1,32 @@
 """forge · confirm API 路由（从 server.py 拆分，端点契约不变）"""
 import os
-import json
-import re
-import yaml
 import asyncio
-import uuid
-import time
-import hashlib
 import logging
-from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict, Any
 from datetime import datetime
 
 from fastapi import (
-    APIRouter, HTTPException, Query, UploadFile, File, Request, Response,
-    Header, Depends, BackgroundTasks,
+    APIRouter, HTTPException, Query, Request,
 )
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from .state import orchestrator, state, db, run_manager
+from .state import orchestrator, state, db
 from .deps import (
-    _require_requirement_access, _require_admin, _public_user, _norm_collaborators,
-    _session_cache_get, _session_cache_set, _session_cache_invalidate,
+    _require_requirement_access,
 )
-from .. import auth as auth_mod
 from ..stage_config import (
     CONTRACT_REGRESSION_KEY, DOC_REFERENCE_KEY,
     LEDGER_PROVISIONAL_KEY, LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, REFLECTION_GATE_KEY,
-    RESEARCH_SECTIONS_KEY, ITERATION_KEY, REFLECTION_HISTORY_KEY, REFLECTION_STALE_KEY,
-    REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
-    BUILD_CHANGE_KEY, VERDICT_GATE_KEY,
+    RESEARCH_SECTIONS_KEY, BUILD_CHANGE_KEY, VERDICT_GATE_KEY,
 )
-from ..code_review import REVIEW_STAGE_ID
-from ..ledger import ledger_auto_ingest_allowed
 from ..stage_orchestrator import UpstreamPendingError
-from ..stage_reflection import reflection_has_judgment, reflection_empty_hint
+from ..gate_events import GATE_PENDING_PASSTHROUGH as _GATE_PENDING_PASSTHROUGH
+from ..stage_reflection import (
+    preserve_objective_unmet,
+    reflection_has_judgment,
+    reflection_empty_hint,
+)
 from ..gate_service import gate_result_fresh
-from ..stage_store import StageStateStore, ForgeDB, record_id_to_str, _sys_suffix
-from ..llm_client import LLMClient, DEFAULT_PROXY_URL
 
 logger = logging.getLogger(__name__)
 
@@ -128,15 +116,8 @@ _BLOCKED_BY_PRIORITY = (
 )
 
 # 节点上报的 blocker 里、还原 pending 时必须一并带回来的字段。
-# 判据只有一处（gate_service 构造 pending 的键），这里只是字段透传清单：
-# 漏一个字段就等于「门禁判出来的那条理由」在双轨路径上凭空消失。
-_GATE_PENDING_PASSTHROUGH = (
-    "issues", "sections", "codes", "conclusion", "pass_rate", "min_pass_rate",
-    "systems", "cleared",
-    # 引用完整性门禁的结构化明细：漏掉任何一个，双轨路径下「哪条引用是编的」就查不到，
-    # 409 只剩一句「有 N 条臆造」而没有可改清单。
-    "refs", "counts", "coverage", "truncated",
-)
+# 唯一权威清单在 forge/gate_events.py（与节点侧 runner import 同一份，历史变量名保留）：
+# 判据只有一处（gate_service 构造 pending 的键），漏一个字段就等于那条门禁理由在双轨路径上凭空消失。
 
 
 async def _validated_gate_pending(requirement_id: str, stage: str,
@@ -280,6 +261,19 @@ def _self_gate_feedback(pending: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             lines.append(f"{txt}{('（' + alt + '）') if alt else ''}")
         if refs_info.get("truncated"):
             lines.append(f"另有 {refs_info['truncated']} 条同类引用未列出，同样需要改")
+        # 形态不全（缺路径 / 缺行号 / 代码块无出处或贴错位置）：这是「能定位」问题，不是
+        # 「真不真」问题，措辞必须区分开——否则模型会去改内容，而它该做的是补 path:line。
+        for c in (refs_info.get("cites") or []):
+            if not isinstance(c, dict):
+                continue
+            reason = str(c.get("reason") or "")
+            tok = str(c.get("token") or "").strip()
+            extra = str(c.get("suggest") or "").strip()
+            detail = str(c.get("detail") or "").strip()
+            tail = f"（应为 {extra}）" if extra else (f"（{detail}）" if detail else "")
+            lines.append(f"{tok}：{reason}{tail}".strip("："))
+        if refs_info.get("cite_truncated"):
+            lines.append(f"另有 {refs_info['cite_truncated']} 条同类写法问题未列出，同样需要补全")
         if lines:
             fb["issues"] = (fb.get("issues") or []) + lines
     if not fb:
@@ -413,6 +407,8 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
                 "code": 409,
                 "blocked_by": "code_fact_alignment",
                 "refs": refs_info.get("refs") or [],
+                "cites": refs_info.get("cites") or [],
+                "cite_counts": refs_info.get("cite_counts") or {},
                 "counts": refs_info.get("counts") or {},
                 "coverage": refs_info.get("coverage"),
                 "truncated": refs_info.get("truncated") or 0,
@@ -540,6 +536,18 @@ async def re_reflect_stage(stage: str, requirement_id: str = Query(...),
     # 故：不写库、不清 stale，如实报错并给出原文摘录。
     if not reflection_has_judgment(reflection):
         raise HTTPException(status_code=502, detail=reflection_empty_hint(reflection))
+    # 全量重判保护：本轮 verifications=None（没有构建/测试客观证据），上一轮由
+    # 确定性检查（客观验证 / 章节校验）判定的未达标项不得因文字重判翻成达标——
+    # 与决策确认后的局部重验同一条纪律（preserve_objective_unmet）。
+    try:
+        from ..stage_sections import validate_required_sections
+        _all_sections_pass = all(
+            r.get("ok") for r in validate_required_sections(stage_def, content))
+    except Exception:
+        _all_sections_pass = None  # 校验异常按「未知」处理，保守不翻案
+    reflection = preserve_objective_unmet(
+        ((st_state.get("reflection") or {}).get("items") or []),
+        reflection, all_sections_pass=_all_sections_pass)
     await state.update_reflection(requirement_id, stage, reflection, codebase_id=codebase_id)
     return {"success": True, "stage": stage, "reflection": reflection,
             "reflection_stale": False}

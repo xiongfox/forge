@@ -62,7 +62,7 @@ export function downloadMarkdown(content: string, filename: string): void {
 }
 
 // 文件名安全化：替换文件系统保留字符，避免下载失败 / 名字被截断
-export function safeFileName(name: string): string {
+function safeFileName(name: string): string {
   const cleaned = (name || "document").replace(/[\\/:*?"<>|]+/g, "_").trim();
   return cleaned || "document";
 }
