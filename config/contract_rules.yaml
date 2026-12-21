@@ -1,0 +1,109 @@
+# 跨系统契约「说法比对」规则表（唯一判据源）
+#
+# 为什么把规则做成数据（2026-12-06 台账准确性方案 L2）
+# ------------------------------------------------------------------
+# 原先两侧说法差异由 `contract._norm_value` 的「去标点 + 去填充词」硬编码判定，
+# 结果是**字面比较**：`orderNo` 与 `订单号` 报分歧、`同步返回` 与 `同步` 报分歧，
+# 3 条分歧里只有 1 条真问题——用户看到这种面板只会关掉它。
+# 改成规则表后：每条规则有 id / 维度 / 严重度 / 人读文案 / 修法，severity 由一条公理派生，
+# 规则命中与否可统计、可关、可扩，同义改写进 `synonyms`（人可审，不是黑箱相似度）。
+#
+# 严重度公理（severity 只能由它派生，不按阶段 id / 规则名硬编码）：
+#   breaking_if_request_rejected_or_response_unexpected
+#   —— 请求方的合法请求会被拒绝，或响应方会返回对方没写过的结构。
+#
+# 三档语义（消费出口只有 `verdict.evaluate`）：
+#   breaking     → 条目判 problem（下游照此施工必然联调失败）
+#   warn         → 只进 note / 面板提示，不改结论
+#   unclassified → 只展示，且**不并进「矛盾」**；它高说明规则表还没覆盖真实写法
+#
+# 改 severity 前先想清楚：`unclassified_rate` 是对外公布的诚实刻度，把它调成 warn
+# 只是把盲区藏起来，不会让判定变准。
+
+version: 1
+axiom: breaking_if_request_rejected_or_response_unexpected
+
+# 结构化维度（`contract.CORE_DIMS` 的配置来源；方向由 direction_complete 单独判）
+dimensions: [字段, 时机, 幂等, 补偿]
+
+# 同义表：`规范词: [别名...]`。比对前先按维度把别名替换成规范词（长词优先、大小写不敏感）。
+# 这是「假分歧」的直接解药，且是人可审的——
+# 不用 LLM / 向量判「两侧是不是一回事」（不可复现、不可回归、会变成第二套判据源）。
+synonyms:
+  字段:
+    orderNo: [订单号, 订单编号, 订单 id, 订单ID, 订单 Id]
+    tradeNo: [流水号, 交易号, 交易流水号, 支付流水号]
+    amount: [金额, 支付金额, 交易金额, 订单金额]
+    status: [状态, 订单状态, 支付状态]
+  时机:
+    同步返回: [同步响应, 直接返回, 实时返回, 同步]
+    异步回调: [异步通知, 异步响应, 回调通知, 回调, 异步]
+  幂等:
+    orderNo: [订单号, 订单编号]
+  补偿:
+    回滚: [冲正, 撤销, 反向冲销]
+    重试: [重试机制, 失败重试]
+
+# 归并打分（L3）：权重与阈值进配置，改阈值不用改代码。
+# 单位是「分」，与 `merge._match_score` 的 explain 串一一对应。
+merge:
+  auto: 14          # >= 直接合并（canonical key 相同这种近决定性证据单独就有 14 分）
+  review: 8         # 8–14 合并但标 merge_review（不自动确认，面板显示解释串）
+  weights:
+    same_key: 14            # canonical key 完全相同（近决定性）
+    same_key_lenient: 10    # 网关前缀 / 参数名差异，`same_iface` 认作同一条
+    pair_same: 3
+    direction_same: 4
+    direction_reversed: -6
+    body_ratio_scale: 3
+    dims_overlap: 2
+    dims_overlap_min: 2
+
+rules:
+  - id: REST_VERB_CONFLICT
+    dim: 接口
+    severity: breaking
+    enabled: true
+    when: 两侧都写了 HTTP 动词且不同（`GET /pay/pos` vs `POST /pay/pos`）
+    message: "一侧写 %(a)s、另一侧写 %(b)s：HTTP 动词不同就是不同端点（运行时会 405）"
+    fix: 按被调方 Controller 的映射注解改正（@GetMapping / @PostMapping）
+
+  - id: DIM_ABSENT_ONE_SIDE
+    dim: "*"
+    severity: warn
+    enabled: true
+    when: 结构化正文里，某一侧完全没提某个核心维度（另一侧写了）
+    message: "「%(side)s」未说明 %(dim)s"
+    fix: 让该侧补写 %(dim)s；确实不涉及就明确写「%(dim)s：不涉及」
+
+  - id: TIMING_SYNC_VS_ASYNC
+    dim: 时机
+    severity: warn
+    enabled: true
+    when: 两侧的时机一侧含「同步」、另一侧含「异步」
+    message: "时机一侧为同步、另一侧为异步：调用方按同步写会把超时当失败，回调来了又不处理"
+    fix: 以被调方实现为准统一口径，并写清超时 / 重试
+
+  - id: IDEMPOTENCY_KEY_DIFFERS
+    dim: 幂等
+    severity: warn
+    enabled: true
+    when: 两侧都写了幂等键，且按同义表归一后仍不同
+    message: "两侧幂等键不同（%(a)s vs %(b)s）：重复请求会被当成两笔业务"
+    fix: 统一幂等键；若确有两层去重，写清两层各自的键
+
+  - id: FIELD_SUBSET
+    dim: 字段
+    severity: warn
+    enabled: true
+    when: 一侧的字段集合是另一侧的真子集（少写了必填字段）
+    message: "「%(side)s」少写了字段：%(missing)s"
+    fix: 以被调方请求体 / DTO 定义补齐字段，不要按需求文档推测
+
+  - id: DIM_VALUE_DIFFERS
+    dim: "*"
+    severity: unclassified
+    enabled: true
+    when: 两侧同维度都有值、归一后不同，但没有更具体的规则命中
+    message: "两侧说法不同（已按同义表归一）：%(a)s vs %(b)s"
+    fix: 若只是措辞差异，把同义词补进本文件 synonyms；若是真差异，统一到代码事实
