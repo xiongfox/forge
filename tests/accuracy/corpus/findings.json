@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "note": "规则表黄金集：每条规则至少 1 正例 1 反例。期望 rule_id 出现/不出现，以及 divergent 与 unclassified 的分桶（unclassified 不并进「矛盾」）。",
+  "cases": [
+    {
+      "name": "字段少一个 → FIELD_SUBSET（真问题）",
+      "sides": {"订单系统": "字段：orderNo、amount、status；时机：同步返回", "支付系统": "字段：orderNo、amount；时机：同步返回"},
+      "expect_rule": "FIELD_SUBSET",
+      "expect_absent": ["TIMING_SYNC_VS_ASYNC"]
+    },
+    {
+      "name": "同义改写（订单号/orderNo）→ 不报幂等分歧",
+      "sides": {"订单系统": "字段：orderNo；幂等：以 orderNo 去重", "支付系统": "字段：orderNo；幂等：以订单号去重"},
+      "expect_rule": null,
+      "expect_absent": ["IDEMPOTENCY_KEY_DIFFERS", "FIELD_SUBSET"]
+    },
+    {
+      "name": "幂等键不同 → IDEMPOTENCY_KEY_DIFFERS",
+      "sides": {"订单系统": "字段：orderNo；幂等：以 orderNo 去重", "支付系统": "字段：orderNo；幂等：以流水号去重"},
+      "expect_rule": "IDEMPOTENCY_KEY_DIFFERS",
+      "expect_absent": []
+    },
+    {
+      "name": "同步 vs 异步 → TIMING_SYNC_VS_ASYNC",
+      "sides": {"订单系统": "字段：orderNo；时机：支付成功后异步回调", "支付系统": "字段：orderNo；时机：同步返回扣款结果"},
+      "expect_rule": "TIMING_SYNC_VS_ASYNC",
+      "expect_absent": ["IDEMPOTENCY_KEY_DIFFERS"]
+    },
+    {
+      "name": "单侧漏写幂等/补偿 → DIM_ABSENT_ONE_SIDE + absent_dims",
+      "sides": {"订单系统": "字段：orderNo；时机：同步返回；幂等：以 orderNo 去重；补偿：失败回滚库存", "支付系统": "字段：orderNo；时机：同步返回"},
+      "expect_rule": "DIM_ABSENT_ONE_SIDE",
+      "expect_absent": ["FIELD_SUBSET"],
+      "expect_absent_dims": ["幂等", "补偿"]
+    },
+    {
+      "name": "措辞差异但无具体规则 → unclassified（不并进矛盾）",
+      "sides": {"订单系统": "字段：orderNo；时机：下单后同步返回", "支付系统": "字段：orderNo；时机：同步返回"},
+      "expect_rule": "DIM_VALUE_DIFFERS",
+      "expect_absent": ["TIMING_SYNC_VS_ASYNC", "FIELD_SUBSET"],
+      "expect_unclassified": true
+    },
+    {
+      "name": "接口维度动词冲突 → REST_VERB_CONFLICT（breaking）",
+      "sides": {"订单系统": "接口：GET /pay/pos；字段：orderNo", "支付系统": "接口：POST /pay/pos；字段：orderNo"},
+      "expect_rule": "REST_VERB_CONFLICT",
+      "expect_absent": ["DIM_VALUE_DIFFERS"]
+    },
+    {
+      "name": "散文没按维度写 → 不产任何 finding",
+      "sides": {"订单系统": "订单系统调用支付系统完成扣款，失败时由订单侧重试", "支付系统": "支付系统同步返回扣款结果"},
+      "expect_rule": null,
+      "expect_absent": ["DIM_ABSENT_ONE_SIDE", "DIM_VALUE_DIFFERS", "TIMING_SYNC_VS_ASYNC", "FIELD_SUBSET"]
+    },
+    {
+      "name": "只有一侧 → 不比对（没有另一侧可谈「不一致」）",
+      "sides": {"订单系统": "字段：orderNo；时机：同步返回；幂等：以 orderNo 去重"},
+      "expect_rule": null,
+      "expect_absent": ["DIM_ABSENT_ONE_SIDE", "DIM_VALUE_DIFFERS"]
+    }
+  ]
+}

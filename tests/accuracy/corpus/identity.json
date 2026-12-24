@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "note": "接口身份黄金集：哪些写法是同一条交互、哪些是确证不同。判据唯一实现在 flow.iface_key / same_iface / ifaces_compatible。human=false 的样本建议先在真实需求里复核再加。",
+  "cases": [
+    {"a": "GET /pay/pos", "b": "POST /pay/pos", "same": false, "why": "HTTP 动词三态：都写了且不同 → 不同端点"},
+    {"a": "POST /pay/pos", "b": "/pay/pos", "same": true, "why": "一侧没写动词 = 通配（散文常只写路径）"},
+    {"a": "POST /pay/pos/{orderId}", "b": "POST /pay/pos/{id}", "same": true, "why": "参数名不改变端点身份"},
+    {"a": "POST /api/v1/pay/pos", "b": "POST /pay/pos", "same": true, "why": "网关前缀 / 版本段要剥掉"},
+    {"a": "POST /jy-oms/pay/pos", "b": "POST /pay/pos", "same": true, "why": "网关前缀（带连字符）"},
+    {"a": "POST /pay/pos", "b": "POST /pos/pay", "same": false, "why": "段序颠倒就是另一个端点"},
+    {"a": "POST /pay/pos", "b": "POST /pay/posV2", "same": false, "why": "路径末段不是参数，不能按前缀吞"},
+    {"a": "topic: order.paid", "b": "topic: order_paid", "same": false, "why": "MQ 分隔符是 topic 名的一部分"},
+    {"a": "topic: ORDER.PAID", "b": "topic: order.paid", "same": true, "why": "大小写不敏感"},
+    {"a": "Kafka topic: a.b.paid", "b": "topic: a.b.paid", "same": true, "why": "同一 topic 的两种前缀写法"},
+    {"a": "PosPayController.posPay", "b": "PosPayController.payPos", "same": false, "why": "同类不同方法"},
+    {"a": "IOrderService", "b": "IOrderService.queryOrder", "same": true, "why": "只写接口类名 = 方法未写，视为同一接口"},
+    {"a": "支付结果回调", "b": "POST /pay/pos", "same": false, "why": "识别不出身份不能声称同一条"},
+    {"a": "TpayPayRequest（支付请求）", "b": "TpayPayRequest", "same": false, "why": "传输对象不是端点宿主"},
+    {"a": "POST /pay/pos (PosPayController.posPay)", "b": "POST /pay/pos", "same": true, "why": "括号注不参与身份"}
+  ]
+}

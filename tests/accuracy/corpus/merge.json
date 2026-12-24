@@ -1,0 +1,246 @@
+{
+  "version": 1,
+  "note": "归并黄金集：incoming 一条、existing 若干条，期望命中哪条 / 是否落在 review 档 / 是否因歧义不并。判据唯一实现在 merge._find_match（权重见 config/contract_rules.yaml:merge）。",
+  "cases": [
+    {
+      "name": "同一端点两侧各报一次 → 直接合并",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo、amount；时机：同步返回",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-1",
+          "iface": "POST /pay/pos",
+          "detail": "字段：orderNo、amount；时机：同步返回",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": "C-1",
+        "review": false
+      }
+    },
+    {
+      "name": "网关前缀不同 → 宽容同键，仍直接合并（同键证据足够）",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo、amount",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-2",
+          "iface": "POST /jy-oms/pay/pos",
+          "detail": "字段：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": "C-2",
+        "review": false
+      }
+    },
+    {
+      "name": "动词不同 → 不并（确证不同端点）",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-3",
+          "iface": "GET /pay/pos",
+          "detail": "字段：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": null,
+        "review": false
+      }
+    },
+    {
+      "name": "topic 分隔符不同 → 不并",
+      "incoming": {
+        "iface": "topic: order.paid",
+        "detail": "字段：orderNo",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-4",
+          "iface": "topic: order_paid",
+          "detail": "字段：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": null,
+        "review": false
+      }
+    },
+    {
+      "name": "段序颠倒 → 不并",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-5",
+          "iface": "POST /pos/pay",
+          "detail": "字段：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": null,
+        "review": false
+      }
+    },
+    {
+      "name": "方向相反 → 仍并进候选（由 dir_conflict 判争议，不静默当同一条）",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo；时机：同步返回；幂等：orderNo",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "direction": "outbound",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-6",
+          "iface": "POST /pay/pos",
+          "detail": "字段：orderNo；时机：同步返回；幂等：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:pay",
+          "callee_id": "codebase:order",
+          "direction": "outbound",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": "C-6",
+        "review": false
+      }
+    },
+    {
+      "name": "完全不同端点 → 不并",
+      "incoming": {
+        "iface": "POST /pay/pos",
+        "detail": "字段：orderNo",
+        "source": "订单系统",
+        "source_id": "codebase:order",
+        "caller_id": "codebase:order",
+        "callee_id": "codebase:pay",
+        "pair": [
+          "codebase:order",
+          "codebase:pay"
+        ]
+      },
+      "existing": [
+        {
+          "id": "C-7",
+          "iface": "POST /trade/sync",
+          "detail": "字段：orderNo",
+          "source": "支付系统",
+          "source_id": "codebase:pay",
+          "caller_id": "codebase:order",
+          "callee_id": "codebase:pay",
+          "pair": [
+            "codebase:order",
+            "codebase:pay"
+          ]
+        }
+      ],
+      "expect": {
+        "match": null,
+        "review": false
+      }
+    }
+  ]
+}
