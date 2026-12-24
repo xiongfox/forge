@@ -16,7 +16,6 @@ from surrealdb import (
 
 from .common import (
     norm_mid,
-    record_id_to_str,
     safe_rid,
 )
 
@@ -231,11 +230,6 @@ class ForgeDBCore:
             # 不会回落文件兜底——旧文案「将走文件兜底」会误导运维以为服务可用。
             logger.error("SurrealDB 初始化失败（已配置 DB，不做文件兜底，服务启动中止）: %s", e)
             raise
-
-    @staticmethod
-    def _rid_to_str(v) -> str:
-        """见模块级 record_id_to_str（保留方法签名供既有调用）。"""
-        return record_id_to_str(v)
 
     @staticmethod
     def _norm_mid(requirement_id) -> str:

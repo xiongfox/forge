@@ -19,7 +19,7 @@
 #                    必填（留空则回落别名模式：代理按 litellm_config.yaml 静态路由转发）
 #   litellm_provider 请求级路由的协议前缀：openai（缺省，OpenAI 兼容后端）/
 #                    ollama_chat（Ollama）等，决定代理用哪种协议打 api_base
-#   api_key          供应商密钥（随请求交给代理转发到上游）；支持 ${ENV} 插值
+#   api_key          供应商密钥（随请求交给代理转发到上游）；可直接写明文，也支持 ${ENV} 插值
 #   default_model    该供应商默认模型（经代理转发的真实模型名）
 #   models           UI 可选模型清单
 #
@@ -72,6 +72,12 @@ providers:
     # 默认 16384 会让 research 的「固定注入 + 代码库素材」必然溢出 → 自研路径被预检拦下。
     # 9000 ≈ 9000 中文字，对一份调研 / 规划 / 设计文档足够，同时给提示词留出约 5.7k tokens。
     max_tokens: 9000
+    # 关闭模型思考（透传为 LiteLLM/上游请求体的 `think: false`，仅自研构建工具循环读取）。
+    # 2026-12-21 实测：qwen3:30b-a3b 开思考时，build self 模式工具循环第 2 轮
+    # 一次请求挂 13.5 分钟无任何响应（一直在生成思考 + 正文，9000 tokens 上限慢于 10 tok/s），
+    # 且 OLLAMA_NUM_PARALLEL=1 下把后续请求全部堵死，前端表现为「重跑卡死」；
+    # 关思考后同链路单轮 10-15s、tool_calls 正常。
+    think: false
     # qwen3:14b 上下文窗口 32768：提示词估算超过该值直接报错（服务端会静默截断、
     # 预填充数分钟后必超时），引导换大上下文模型或精简需求，而不是让用户干等
     context_limit: 32768

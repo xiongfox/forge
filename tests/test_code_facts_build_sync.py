@@ -244,7 +244,7 @@ def test_deleted_cited_file_vanishes_and_marks_system_stale(tmp_path):
     out = asyncio.run(svc.absorb_build_changes("req", CB_ORDER, _chg(deleted=[ORDER])))
     assert out["lost_count"] == len(live) and out["stale"] == [CB_ORDER], out
     assert out["stale_marked"] == 2, out
-    assert calls == [{"rid": "req", "systems": [CB_ORDER], "source": "build",
+    assert calls == [{"rid": "req", "systems": [CB_ORDER], "source": "code_facts",
                       "policy": "facts"}], calls
     gone = [f for f in state.saved["facts"] if f["state"] == "gone"]
     assert [f["path"] for f in gone] == [ORDER, ORDER], state.saved["facts"]
@@ -332,3 +332,114 @@ def test_wiring_reaches_the_orchestrator(single_orch):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# ⑥ 失效传导的 source 语义：code_facts 不是「上游阶段变更」
+# ---------------------------------------------------------------------------
+
+def test_stale_reason_for_facts_source_is_not_upstream_wording():
+    """facts 失效传导的 stale_from 必须是专用值 code_facts，前端文案讲「清单更新」，
+    不许伪装成「上游（Build · 构建）已变更」——那会让用户以为阶段依赖接错了
+    （2026-12-22 实测：plan 卡片被标「上游 build 已变更」，实际依赖是 plan→research）。"""
+    from forge.api.stages import _stale_reason
+
+    class _Orch:
+        def get_stage(self, sid):
+            return {"name": "Build · 构建"}
+
+    msg = _stale_reason("code_facts", _Orch())
+    assert "代码事实清单" in msg
+    assert "上游" not in msg
+    # 回归锚点：阶段 id 形态的 source 才走「上游已变更」文案
+    assert "上游" in _stale_reason("build", _Orch())
+
+
+# ---------------------------------------------------------------------------
+# ⑦ 行号漂移不算失效：符号挪行是「续籍」，不是「新增+失效」假账
+# ---------------------------------------------------------------------------
+
+def test_merge_facts_line_drift_renews_and_keeps_id():
+    """同一 system+path+symbol 挪了行号：续籍原条目（保 ID、更新行号），不发新 ID。
+    2026-12-22 实测：构建合入后 4 个符号行号漂移，旧逻辑判「新增4+失效4」，
+    清单签名不变、可引用数不变，却向下游标脏三个阶段。"""
+    from forge.facts.store import merge_facts
+
+    old = [{"id": "F-1", "system": "sys", "path": "a.java", "line": 105,
+            "symbol": "save", "kind": "method", "tier": TIER_CITABLE}]
+    new = [{"system": "sys", "path": "a.java", "line": 120,
+            "symbol": "save", "kind": "method", "tier": TIER_CITABLE}]
+    facts, seq, diff = merge_facts(old, new, seq=1)
+    assert diff == {"added": 0, "renewed": 1, "vanished": 0, "dropped": 0}, diff
+    assert len(facts) == 1 and facts[0]["id"] == "F-1", facts
+    assert facts[0]["line"] == 120 and facts[0]["state"] == "verified", facts[0]
+
+
+def test_merge_facts_overload_shrink_vanishes_only_the_surplus():
+    """重载同名两条、本轮只核到一条：就近续籍一条，多余的那条才降级 gone。"""
+    from forge.facts.store import merge_facts
+
+    old = [{"id": "F-1", "system": "sys", "path": "a.java", "line": 105,
+            "symbol": "save", "tier": TIER_CITABLE},
+           {"id": "F-2", "system": "sys", "path": "a.java", "line": 187,
+            "symbol": "save", "tier": TIER_CITABLE}]
+    new = [{"system": "sys", "path": "a.java", "line": 120,
+            "symbol": "save", "tier": TIER_CITABLE}]
+    facts, seq, diff = merge_facts(old, new, seq=2)
+    assert diff["renewed"] == 1 and diff["added"] == 0 and diff["vanished"] == 1, diff
+    live = [f for f in facts if f["state"] != "gone"]
+    assert [f["id"] for f in live] == ["F-1"] and live[0]["line"] == 120, live
+
+
+def test_merge_facts_unanchored_entry_is_not_upgraded_by_citable():
+    """无行号锚点的「仅存在」条目不许被可引用条目顶替（fact_key 的同级约束不因
+    同一性匹配而放松）。"""
+    from forge.facts.store import merge_facts
+
+    old = [{"id": "F-1", "system": "sys", "path": "a.java", "line": None,
+            "symbol": "", "tier": "exists"}]
+    new = [{"system": "sys", "path": "a.java", "line": 42,
+            "symbol": "Foo", "tier": TIER_CITABLE}]
+    facts, seq, diff = merge_facts(old, new, seq=1)
+    assert diff["added"] == 1 and diff["renewed"] == 0, diff
+    by_id = {f["id"]: f for f in facts}
+    assert by_id["F-1"]["tier"] == "exists", by_id["F-1"]
+
+
+def test_symbol_line_drift_does_not_dirty_downstream(tmp_path):
+    """服务级回归：构建合入后符号整体挪行（文件头加注释行）→ 清单按同一性续籍，
+    lost_count=0、不向下游标脏。修复前：含行号的 key 比较判「新增+失效」假账，
+    直接把 plan/design/build 三个阶段标脏（2026-12-22 实测）。"""
+    root, bindings = _single(tmp_path)
+    calls = []
+
+    def _mark(rid, systems, source, policy=None):
+        calls.append((rid, list(systems), source, policy))
+        return 0
+
+    state, svc = _svc(tmp_path, bindings, doc=f"- 证据：{ORDER}:4(create)\n",
+                      mark_stale=_mark)
+    asyncio.run(svc.derive("req"))
+    ids_before = {f["id"]: f["line"] for f in state.saved["facts"]
+                  if f["tier"] == TIER_CITABLE}
+    assert ids_before, "夹具前提：derive 应产出可引用事实"
+
+    # 模拟构建合入：文件头加两行注释，文件内符号整体 +2 行
+    (root / ORDER).write_text("// 构建生成头注释\n// 第二行\n"
+                              + _BODY.format(cls="OrderService", meth="create"),
+                              encoding="utf-8")
+    reset_index_cache()
+    out = asyncio.run(svc.absorb_build_changes("req", CB_ORDER, _chg(modified=[ORDER])))
+    assert out["lost_count"] == 0 and out["stale"] == [], out
+    assert calls == [], f"行号漂移不许向下游标脏: {calls}"
+    # 挪行的类声明条目续籍：保既有 ID、行号跟随新位置（新类声明在第 5 行），
+    # 正文里的 [F-n] 不串位（就近匹配选中的是离新位置最近的旧锚点）
+    live = [f for f in state.saved["facts"]
+            if f["tier"] == TIER_CITABLE and f["state"] != "gone"]
+    renewed = [f for f in live if f["id"] in ids_before]
+    assert any(f["symbol"] == "OrderService" and f["line"] == 5 for f in renewed), \
+        (ids_before, live)
+    # 同符号的另一条锚点（旧类声明行）本轮只剩一个位置可认领 → 多余锚点降级 gone，
+    # 但它的同一性仍在清单里活着，所以不触发失效传导（上一条断言已锁）
+    gone = [f for f in state.saved["facts"] if f["state"] == "gone"]
+    assert [f["id"] for f in gone] == ["F-1"], gone

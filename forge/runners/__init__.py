@@ -35,6 +35,7 @@ from .cli_parsers import (
     try_parse_json_line,
 )
 from .runners_mixin import StageRunnersMixin
+from .runners_verify import format_test_evidence
 
 __all__ = [
     "BUILD_VERIFY_TIMEOUT",
@@ -62,4 +63,5 @@ __all__ = [
     "try_parse_json_line",
     "_phase_scratch_dir",
     "request_executor_cancel",
+    "format_test_evidence",
 ]

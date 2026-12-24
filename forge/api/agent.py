@@ -217,11 +217,17 @@ async def api_node_heartbeat(request: Request, body: Dict[str, Any] = Body(defau
     node_id = _node_id(node)
     body = body or {}
     await db.touch_agent_node(node_id, body.get("capabilities"))
-    # 心跳顺带续租：长阶段运行期间节点一直有心跳，不该被判失联
-    await db.renew_agent_lease(node_id, LEASE_SECONDS)
+    # 心跳顺带续租：节点上报当前实际在跑的任务清单，只给活任务续租；
+    # 未上报的旧节点保持全量续租（向后兼容）。节点重启后清单为空 → 遗留任务
+    # 自动收敛为 interrupted 并放锁，不再出现「后台一直卡在运行中」。
+    raw_active = body.get("active_task_ids")
+    active_ids = ([str(x) for x in raw_active if isinstance(x, str)]
+                  if isinstance(raw_active, list) else None)
+    await db.renew_agent_lease(node_id, LEASE_SECONDS, active_task_ids=active_ids)
     # 需求锁与任务租约同一份心跳、同一个 TTL：分两个定时器必然漂移，
     # 结果是「任务还在跑，锁先过期被别人抢走」
-    await db.renew_requirement_locks_for_node(node_id, LOCK_SECONDS)
+    await db.renew_requirement_locks_for_node(node_id, LOCK_SECONDS,
+                                               active_task_ids=active_ids)
     # 反向取消下行：本节点被取消且未回执的任务随心跳带下去，节点终止本地进程后
     # 经 /cancel-ack 回执。没有这条通道，控制面「取消」只是宣布作废，节点上的
     # LLM 进程会继续烧完整个阶段。

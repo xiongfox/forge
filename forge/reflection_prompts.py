@@ -7,7 +7,7 @@ import re
 
 from typing import Dict, Any, List, Optional
 
-from .stage_constants import _PENDING_HEADING_RE, _CONFIRMED_HEADING_RE
+from .stage_constants import is_pending_heading, is_confirmed_heading
 from .stage_sections import validate_required_sections
 from .pending_text import split_confirmed_by_source
 
@@ -37,9 +37,12 @@ def _reflection_system_prompt(strict_evidence: bool = True) -> str:
     return _REFLECTION_SYSTEM + (_STRICT_EVIDENCE_DISCIPLINE if strict_evidence else "")
 
 
-def _extract_sections(full: str, heading_re, max_chars: Optional[int] = 1800) -> str:
-    """从阶段产出中抽取所有匹配 `heading_re` 的章节区块（标题行 + 其下内容，直到下一个
+def _extract_sections(full: str, is_match, max_chars: Optional[int] = 1800) -> str:
+    """从阶段产出中抽取所有标题命中 `is_match(title)` 的章节区块（标题行 + 其下内容，直到下一个
     Markdown 标题为止），供反思评审员聚焦文档**自声明的事实**。
+
+    `is_match` 传 `is_pending_heading` / `is_confirmed_heading`（章节性质判据唯一入口，
+    标题先归一剥括注再匹配，避免「设计约束（来自已确认决策）」被当成已确认章节）。
 
     multi_doc 阶段（如设计阶段）的多个子阶段都会产出同类章节（例如 system_architect
     的后端决策、frontend_prototype 的前端结论），因此这里**抽取全部**区块而非仅首个，
@@ -56,7 +59,7 @@ def _extract_sections(full: str, heading_re, max_chars: Optional[int] = 1800) ->
         if hm:
             level = len(hm.group(1))
             title = hm.group(2)
-            if heading_re.search(title):
+            if is_match(title):
                 # 命中目标章节标题：结束上一区块，开启新区块
                 if cur is not None:
                     blocks.append("\n".join(cur).strip())
@@ -88,7 +91,7 @@ def _extract_sections(full: str, heading_re, max_chars: Optional[int] = 1800) ->
 def _extract_pending_section(full: str, max_chars: int = 1800) -> str:
     """抽取全部「待确认事项」区块（仅仍待用户拍板的开放决策点），供反思评审员了解
     本阶段**仍待确认**的事项。已闭环结论请走 `_extract_confirmed_section`。"""
-    return _extract_sections(full, _PENDING_HEADING_RE, max_chars)
+    return _extract_sections(full, is_pending_heading, max_chars)
 
 
 def _extract_confirmed_section(full: str, max_chars: Optional[int] = 1800) -> str:
@@ -98,7 +101,7 @@ def _extract_confirmed_section(full: str, max_chars: Optional[int] = 1800) -> st
     `pending_text.split_confirmed_by_source`，按「人工逐项确认 / 模型自声明」分栏。
     直接把整章当正向证据是本模块 2026-11-30 修掉的漏洞（作者补一行 `- [x]` 即可自证）。
     """
-    return _extract_sections(full, _CONFIRMED_HEADING_RE, max_chars)
+    return _extract_sections(full, is_confirmed_heading, max_chars)
 
 # 反思评审员的 system prompt：用 system_prompt_override 注入，避免依赖 agents.yaml
 # 是否注册了对应角色（缺省时 _system_prompt 返回空串，也能正常工作）。
@@ -125,6 +128,68 @@ _OVERALL_LABEL = {
 }
 
 class ReflectionPromptsMixin:
+    def _change_evidence_from_changes(
+            self, changes: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """把 `changed_files` 结构规范成反思证据列表（按代码库分组）。
+
+        数据来源必须是系统 git 检测结果（运行期 `run.build_changes` 或落库的
+        `stage_state.changed_files`），**绝不能**从模型正文自述拼出来——否则又把
+        「作者自证」喂回给评审员。`checked` 不为真时返回空列表（没检测过 ≠ 0 变更）。
+        """
+        if not isinstance(changes, dict) or not changes.get("checked"):
+            return []
+        repos = changes.get("per_repo")
+        if isinstance(repos, list) and repos:
+            out: List[Dict[str, Any]] = []
+            for r in repos:
+                if not isinstance(r, dict):
+                    continue
+                out.append({
+                    "repo": str(r.get("repo") or r.get("name") or ""),
+                    "added": list(r.get("added") or []),
+                    "modified": list(r.get("modified") or []),
+                    "deleted": list(r.get("deleted") or []),
+                })
+            return out
+        return [{
+            "repo": "",
+            "added": list(changes.get("added") or []),
+            "modified": list(changes.get("modified") or []),
+            "deleted": list(changes.get("deleted") or []),
+        }]
+
+    def _render_change_evidence(
+            self, change_evidence: Optional[List[Dict[str, Any]]]) -> str:
+        """把 git 变更实证渲染成反思提示词区块（无检测结果时为空串）。"""
+        if not change_evidence:
+            return ""
+        lines: List[str] = []
+        for item in change_evidence:
+            if not isinstance(item, dict):
+                continue
+            repo = str(item.get("repo") or "")
+            added = [str(x) for x in (item.get("added") or []) if str(x or "").strip()]
+            modified = [str(x) for x in (item.get("modified") or []) if str(x or "").strip()]
+            deleted = [str(x) for x in (item.get("deleted") or []) if str(x or "").strip()]
+            lines.append(f"## 代码库：{repo or '（未命名）'}")
+            lines.append(f"- 新增 {len(added)} 个 / 修改 {len(modified)} 个 / 删除 {len(deleted)} 个")
+            for label, arr in (("新增", added), ("修改", modified), ("删除", deleted)):
+                for p in arr:
+                    lines.append(f"  - {label}：{p}")
+        if not lines:
+            return ""
+        return (
+            "\n# 代码变更客观事实（由系统对构建工作区执行 git 状态检测得到，属于**不可质疑的事实证据**）\n"
+            + "\n".join(lines) + "\n"
+            "说明：以上清单由系统 git 检测真实生成，代表本轮构建**已实际落盘**的文件（或经检测确认 "
+            "0 变更）。判定「是否完成代码修改」「改动落点与方案是否一致」「是否擅自扩大范围」时，"
+            "必须以上述清单与正文逐项对照为依据：清单里有对应文件且正文说明一致即应判 met=true。\n"
+            "**不得**仅凭产出里模型自写的「已完成」判 met=true，也**不得**仅凭历史轮次遗留的确认"
+            "文案（如旧一轮曾出现的「写权限被拒 / 代码未落地」）断言本轮代码未落地——若本清单显示"
+            "确有新增/修改文件，说明权限与落盘问题已不存在，必须以本清单为准逐项核验；只有本清单"
+            "显示 0 变更时，才可认定代码未落地。\n\n"
+        )
+
     def _build_reflection_prompt(
         self,
         stage: dict,
@@ -135,6 +200,7 @@ class ReflectionPromptsMixin:
         focus_criteria: List[str] = None,
         decision_note: str = "",
         human_items: Optional[List[str]] = None,
+        change_evidence: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         stage_name = stage.get("name") or stage.get("id")
         # 局部重验（决策确认后）：只把上一轮「未达标」的标准交给评审员重新判定，
@@ -247,6 +313,7 @@ class ReflectionPromptsMixin:
             )
         else:
             single_block = ""
+        change_block = self._render_change_evidence(change_evidence)
         return (
             local_block + decision_block
             + f"你是「{stage_name}」阶段的验收评审员。请严格依据下列【验收标准】，并**综合结合**"
@@ -260,6 +327,7 @@ class ReflectionPromptsMixin:
             f"{self_declared_block}"
             f"{pending_block}"
             f"{verifications_text}"
+            f"{change_block}"
             f"{single_block}"
             "评审要求：\n"
             "- 对每条验收标准给出 met（true=满足 / false=未满足）与 comment"

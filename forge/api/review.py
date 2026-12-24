@@ -13,6 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from .state import orchestrator, state
+from ..review_service import ReviewService
 from .deps import (
     _require_requirement_access,
 )
@@ -24,56 +25,15 @@ router = APIRouter(tags=["review"])
 @router.get("/api/requirements/{requirement_id}/review-scope")
 async def review_scope(requirement_id: str,
                        codebase_id: Optional[str] = Query(None)):
-    """返回评审将覆盖的范围（不调 LLM、不含完整 diff）：逐代码库解析出的
-    分支 / 模式 / 需求名称关键词匹配情况 / 提交数，以及 4 个待确认事项的确认状态。
-    供前端在评审卡片透明展示「会被评审什么」并逐项确认范围。
-    无可用代码库绑定时返回 {ok:false, reason:'no_codebase'}。"""
-    pairs = await orchestrator.collect_review_scope(
-        requirement_id, with_diff=False, codebase_id=codebase_id)
-    if not pairs:
-        return {"ok": False, "reason": "no_codebase",
-                "message": "尚未绑定可用的代码库（需填写本地路径并指向 git 仓库）。"}
-    repos = []
-    collecteds = []   # 采集成功的库：供评审范围事项 / 签名复用
-    for b, collected in pairs:
-        if collected.get("ok"):
-            collecteds.append(collected)
-            repos.append({
-                "name": b.get("name"), "local_path": collected["repo"],
-                "branch": collected["branch"], "ok": True,
-                "mode": collected.get("scope_mode"),
-                "since": collected.get("since"), "until": collected.get("until"),
-                "requirement_name": collected.get("requirement_name"),
-                "keywords": collected.get("keywords"),
-                "total_commits": collected.get("total_commits"),
-                "matched_commits": collected.get("matched_commits"),
-                "excluded_commits": collected.get("excluded_commits"),
-                "commit_count": collected.get("commit_count"),
-                "file_count": collected.get("file_count"),
-                "insertions": collected.get("insertions"),
-                "deletions": collected.get("deletions"),
-                "truncated": collected.get("truncated"),
-                "commits": collected.get("commits"),
-                "files": collected.get("files"),
-            })
-        else:
-            repos.append({"name": b.get("name"), "local_path": b.get("local_path"),
-                          "branch": b.get("branch"), "ok": False,
-                          "error": collected.get("error"), "message": collected.get("message")})
-    # 4 个待确认事项（代码分支 / 本地代码库地址 / 代码时间范围 / 提交记录匹配关键字）
-    # 及逐项确认状态；签名与已确认状态不一致时 resolve 内部自动重置为未确认。
-    items: List[Dict[str, Any]] = []
-    confirmed = False
-    confirmed_at = None
-    if collecteds:
-        items, scope_state = await orchestrator.resolve_review_scope_items(
-            requirement_id, collecteds, codebase_id=codebase_id)
-        confirmed = bool(scope_state.get("all_confirmed"))
-        confirmed_at = scope_state.get("confirmed_at")
-    return {"ok": True, "repos": repos,
-            "total_commit_count": sum(r.get("commit_count", 0) for r in repos if r.get("ok")),
-            "items": items,
-            "confirmed": confirmed, "confirmed_at": confirmed_at}
+    """评审范围前置条件快照（不调 LLM、不含完整 diff）：逐代码库解析出的分支 /
+    时间窗 / 关键词 / 命中提交数 / 文件变更量，以及统一的状态机：
+
+      state = no_codebase | collect_failed | unconfirmed | stale | tuning_error | confirmed
+
+    评审范围是 review 阶段的**前置条件**（独立于阶段产出文档），不再混入
+    待确认 / 已确认事项列表；看板顶部的前置条件面板据此展示并一次确认。"""
+    return await orchestrator.review_scope_snapshot(
+        requirement_id, codebase_id=codebase_id)
 
 
 
@@ -122,37 +82,19 @@ async def review_collect(requirement_id: str = Query(...),
 async def confirm_review_scope(requirement_id: str,
                                codebase_id: Optional[str] = Query(None),
                                request: Request = None):
-    """一键确认评审范围全部待确认事项（按建议值采纳）。
+    """一次性确认（锁定）评审范围：按当前生效值（含已保存的自定义时间窗 /
+    关键词）整体确认；确认前先验证自定义参数能成功重采。
 
-    逐项确认请走标准入口 `POST /api/stage/pending/confirm`（stage=review），
-    可对「需输入」类事项（时间范围 / 关键字）填自定义值；本端点用于快速全量确认。
-    绑定被改 / 需求名变化导致签名不一致时，确认自动失效，需重新确认。
-    """
+    评审范围是 review 的前置条件，调参后需回到未确认状态、重新点本端点确认。
+    绑定被改 / 需求名变化 / 交互契约修订导致签名不一致时，确认自动失效。"""
     await _require_requirement_access(request, requirement_id)
-    pairs = await orchestrator.collect_review_scope(
-        requirement_id, with_diff=False, codebase_id=codebase_id)
-    collecteds = [c for _, c in pairs if c.get("ok")]
-    if not collecteds:
-        raise HTTPException(status_code=400,
-                            detail="尚未绑定可用的代码库（需填写本地路径并指向 git 仓库）。")
-    items, scope_state = await orchestrator.resolve_review_scope_items(
-        requirement_id, collecteds, codebase_id=codebase_id)
-    now = datetime.now().isoformat()
-    conf = dict(scope_state.get("items") or {})
-    for it in items:
-        rec = conf.get(it["scope_key"]) or {}
-        rec.setdefault("confirmed_at", now)
-        rec.setdefault("confirmation", "")
-        conf[it["scope_key"]] = rec
-    scope_state["items"] = conf
-    scope_state["confirmed_at"] = now
-    scope_state["all_confirmed"] = True
     try:
-        await state.forge_db.save_review_scope_state(requirement_id, scope_state, codebase_id)
+        return await orchestrator.confirm_all_review_scope(
+            requirement_id, codebase_id=codebase_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"保存确认状态失败: {e}")
-    return {"success": True, "confirmed": True, "confirmed_at": now,
-            "codebase_id": codebase_id or None, "items": items}
 
 
 
@@ -168,6 +110,32 @@ async def unconfirm_review_scope(requirement_id: str,
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清除确认状态失败: {e}")
     return {"success": True, "confirmed": False}
+
+
+class ScopeItemEditReq(BaseModel):
+    scope_key: str                    # "<库序号>:time_range" | "<库序号>:keywords"
+    value: str = ""                   # 新值；留空 = 清除自定义值、回到自动建议值
+    item_text: str = ""               # 可选：事项文本（用于校验，面板可传空）
+
+
+@router.post("/api/requirements/{requirement_id}/review-scope/item")
+async def edit_review_scope_item(requirement_id: str,
+                                 codebase_id: Optional[str] = Query(None),
+                                 req: ScopeItemEditReq = None,
+                                 request: Request = None):
+    """调整单个评审范围参数（时间窗 / 匹配关键词）：立即重采并回显生效值预览，
+    但**不记确认**——调参后范围已变，需重新点「确认此范围」才放行运行评审。
+    value 留空 = 回到自动建议值；分支 / 本地路径不可在此编辑（由代码库绑定决定）。"""
+    await _require_requirement_access(request, requirement_id)
+    if not req or not (req.scope_key or "").strip():
+        raise HTTPException(status_code=400, detail="需要 scope_key（形如 0:time_range）")
+    try:
+        res = await orchestrator.edit_review_scope_item(
+            requirement_id, req.scope_key.strip(), req.item_text,
+            req.value, codebase_id=codebase_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"success": True, **res}
 
 
 # ============ 评审发现（静态审查问题清单结构化抽取）+ 逐条采纳修复 ============
@@ -202,7 +170,24 @@ async def review_findings(requirement_id: str,
     doc = await state.forge_db.get_review_findings(requirement_id)
     if not doc or doc.get("content_hash") != h or doc.get("findings") is None:
         findings = await orchestrator.extract_static_findings(content)
+        # 发现出自 LLM 抽取：路径 / 行号过代码事实校验后再落库，标 unverified 供前端提示
+        binds = await state.forge_db.list_codebase_bindings(requirement_id)
+        # 事实校验要触盘（is_file / rglob）：异步路径禁直调同步 IO（红线 8）
+        findings = await asyncio.to_thread(ReviewService.verify_findings, findings, binds)
         doc = await state.forge_db.save_review_findings(requirement_id, h, findings)
+    else:
+        # 缓存命中也可能缺校验标记：事实校验上线前抽取的历史发现、以及执行节点
+        # 直接回写的 findings（agent_result ③ 不做校验）都没有 `unverified` 字段，
+        # 前端 `!!f.unverified` 恒为假 → 假路径发现的按钮仍可点击。读侧补判一次
+        # 并回写（只补标记，不重抽取）；绑定的 local_path 是控制面本机路径，
+        # 读不到时 verify_findings 全标 unverified，与 run_finding_fix 的口径一致。
+        findings = doc.get("findings") or []
+        if findings and any(not isinstance(f, dict) or "unverified" not in f
+                            for f in findings):
+            binds = await state.forge_db.list_codebase_bindings(requirement_id)
+            findings = await asyncio.to_thread(ReviewService.verify_findings, findings, binds)
+            doc = await state.forge_db.save_review_findings(
+                requirement_id, doc.get("content_hash") or h, findings)
     return {"ok": True, "findings": doc.get("findings") or [],
             "content_hash": doc.get("content_hash"), "extracted": doc.get("content_hash") != h}
 

@@ -66,8 +66,12 @@ async def api_executor_models(cli: str, refresh: bool = False):
     """某个执行器可选的**内建模型**清单（前端选中执行器后填充模型下拉）。
 
     以前端卡片为例：选 codebuddy 后展示的是 CodeBuddy 自己的模型 ID
-    （deepseek-v4-pro / custom-local:chat…），而不是 forge 的 LiteLLM 别名——
+    （hy4flash-free / minimax-m4 / custom-local:chat…），而不是 forge 的 LiteLLM 别名——
     两者填错一侧 CLI 会直接拒绝，用户看到的是「选了却不生效」。
+
+    清单来源按执行器不同：codebuddy 已登录时优先取账号实际可用模型（source=account，
+    哨兵探测报错里返回），未登录回落到 `--help` 候选（source=help）；trae 来自
+    `traecli models --json`（source=cli）。
 
     `refresh=true` 绕过进程内缓存：换账号登录、改了自定义模型后强制重探。
     探测失败一律降级为「空清单 + error/hint」，不让页面因为某个 CLI 版本差异而报 500。

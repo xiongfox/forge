@@ -4,15 +4,6 @@
 
 export type CitationKind = "file" | "url";
 
-export interface CitationRef {
-  id: string;
-  name: string;
-  kind: CitationKind;
-  path?: string; // kind=file：本地文件路径
-  url?: string; // kind=url：外部链接
-  description?: string;
-}
-
 export function makeRefId(): string {
   return `ref_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }

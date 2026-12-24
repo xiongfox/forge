@@ -13,16 +13,17 @@ from ..code_review import REVIEW_STAGE_ID
 from ..stage_config import HUMAN_CONFIRMED_ITEMS_KEY
 from ..stage_constants import (
     _PENDING_SECTION_RE,
-    _PENDING_HEADING_RE,
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
+    _PENDING_PLAIN_RE,
     _PENDING_TODO_RE,
     _PENDING_SUGGEST_RE,
     _PENDING_IMPACT_RE,
     _PENDING_INPUT_RE,
     _PENDING_CONFIRM_RE,
     _PENDING_DECISION_RE,
-    _CONFIRMED_HEADING_RE,
+    is_pending_heading,
+    is_confirmed_heading,
     input_required,
     is_placeholder_pending_item,
     match_decision_text,
@@ -155,7 +156,7 @@ class PendingExtractMixin:
             if m:
                 level = len(m.group(1))
                 title = m.group(2).strip()
-                if _PENDING_HEADING_RE.search(title):
+                if is_pending_heading(title):
                     _flush()
                     capture = True
                     capture_level = level
@@ -267,13 +268,13 @@ class PendingExtractMixin:
             if m:
                 level = len(m.group(1))
                 title = m.group(2).strip()
-                if _CONFIRMED_HEADING_RE.search(title):
+                if is_confirmed_heading(title):
                     _flush()
                     capture = True
                     capture_level = level
                     in_confirmed = True
                     continue
-                if _PENDING_HEADING_RE.search(title):
+                if is_pending_heading(title):
                     _flush()
                     capture = True
                     capture_level = level
@@ -325,7 +326,7 @@ class PendingExtractMixin:
             # 普通列表主项（无勾选框）：仅在「已确认事项」章节、且为**顶层**（无缩进）时算已确认结论。
             # 缩进子行（如台账条目的「- 代码依据：」「- 方向：」）即便未被上方子键正则识别，
             # 也只应吸附 / 忽略，绝不能当成一条新的已确认事项 —— 否则一条实体台账条目会被拆成多条已确认卡片。
-            pl = re.match(r"^[-*]\s+(?!\[)(.+?)\s*$", line)
+            pl = _PENDING_PLAIN_RE.match(line)
             if pl:
                 _flush()
                 cur = _new_item(pl.group(1).strip())
@@ -431,6 +432,27 @@ class PendingExtractMixin:
                 "decision": it.get("decision", ""),
             })
         return out
+
+    @staticmethod
+    def derive_confirmed_items(content: str,
+                               pending_items: List[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        """看板「已确认事项」判据：文档已确认条目减去仍待人工确认的条目。
+
+        与 `derive_pending_items` 成对，共同守住「自述不是证据」：后者只认
+        `human_confirmed_items`，模型自写进「## 已确认事项」却无人工痕的条目仍算待确认。
+        早期 UI 直接用 `extract_confirmed_items` 渲染绿色「已确认」区，未与待确认区做互斥，
+        导致同一条决策同时出现在「待确认（模型自述已确认 · 需人工复核）」和「已确认
+        （可重新确认）」，状态自相矛盾（2026-12-23 截图实测，全阶段公共路径）。
+        这里以 `pending_items` 为唯一反向判据（`match_decision_text` 同口径）过滤，
+        任一阶段的已确认区都不再冒充人工闭环。
+        """
+        items = PendingExtractMixin.extract_confirmed_items(content or "")
+        pending_texts = [str(p.get("text") or "").strip() for p in (pending_items or [])]
+        pending_texts = [t for t in pending_texts if t]
+        if not pending_texts:
+            return items
+        return [it for it in items
+                if match_decision_text(it.get("text"), pending_texts) is None]
 
     def stage_pending_scope(self, stage_id: str) -> str:
         """阶段待确认事项的归属范围：`requirement`（需求级）或 `codebase`（默认，绑定级）。
@@ -589,12 +611,31 @@ class PendingExtractMixin:
         用于重跑时：① 作为参考注入提示词（已闭环决策直接采用，不重新列为待确认）；
         ② 对齐新产出（把被模型重新列出的已确认项自动勾除、补回未复述的条目）。
         含多轮补充确认累计的全部条目（每次确认都追加进 `## 已确认事项`）。
+
+        **人工确认痕（`HUMAN_CONFIRMED_ITEMS_KEY`）是权威来源，必须并入**（2026-12-19 死循环
+        修复）：逐条确认的人只点了「确认」，未必每次都重写整篇文档；带反馈重跑时模型又常把
+        `## 已确认事项` 章节删掉或换措辞改写。若只读文档章节，重跑一次就把用户确认过的决策
+        忘掉 → 提示词不再注入、对齐不再回填 → 门禁再次要求确认同一条 → 死循环。
+        这里以文档条目为主体（带完整 decision / impact），再把痕里"文档没有"的条目补进来；
+        决策意见取文档里匹配项的，痕本身只有 text，不编造结论。
         """
         st = await self.state.get_state(requirement_id, stage_id, codebase_id) or {}
         content = st.get("draft_content") or st.get("confirmed_content") or ""
-        if not content:
-            return []
-        return self.extract_confirmed_items(content)
+        items = self.extract_confirmed_items(content) if content else []
+        human = [str(t or "").strip() for t in
+                 (st.get(HUMAN_CONFIRMED_ITEMS_KEY) or []) if str(t or "").strip()]
+        if not human:
+            return items
+        doc_texts = [(it.get("text") or "").strip() for it in items if (it.get("text") or "").strip()]
+        for t in human:
+            # 文档里已有该条（同文案 / 换措辞命中）→ 保留文档版本（含 decision），不重复补
+            if match_decision_text(t, doc_texts) is not None:
+                continue
+            items.append({
+                "text": t, "suggestion": "", "impact": "", "needs_input": False,
+                "input_hint": "", "confirmation": "", "decision": "",
+            })
+        return items
 
     async def get_upstream_confirmed_items(self, requirement_id: str, stage_id: str,
                                           codebase_id: str = None) -> List[Dict[str, Any]]:

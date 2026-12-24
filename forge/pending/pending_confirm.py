@@ -14,15 +14,20 @@ from ..code_review import REVIEW_STAGE_ID
 from ..stage_config import HUMAN_CONFIRMED_ITEMS_KEY, LEDGER_STAGE_ID
 from ..pending_text import HUMAN_CONFIRMED_CAP, item_main_text
 from ..stage_constants import (
+    _PENDING_SECTION_RE,
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
+    _PENDING_PLAIN_RE,
     _PENDING_IMPACT_RE,
     _ECHO_QUESTION_OVERLAP,
+    _ECHO_QUESTION_VERY_HIGH,
     bigram_coverage,
     same_question_strong,
     decision_echoed_in,
     match_decision_text,
     decision_text_matches,
+    is_pending_heading,
+    is_confirmed_heading,
 )
 from ..ledger import (
     ledger_entry_id_in_text,
@@ -49,6 +54,11 @@ def _echo_repeat_hit(item_text: str, block_text: str,
       - **中档**：覆盖 ≥50% + 决策回声（`decision_echoed_in`：`block_text` 里该决策意见
         的字符有 ≥85% 按顺序出现，且决策 ≥12 字）。这一档专门覆盖「复述了结论、但故意
         换个问法」的情形。
+      - **极高覆盖档**：覆盖 ≥85% 即判重复，不看长度、不看决策回声。强档的 20 字门槛
+        挡的是「共享前缀的不同问题」（实测覆盖 0.78），但覆盖到 0.85+ 的短句已是同一句
+        的词序重排（如「接口超时时间取哪个值, 扣款相关的」vs「扣款接口超时时间取哪个值」
+        覆盖 0.909）——短决策（如「改成 3s」）又够不着中档的 12 字门槛，没有这档，
+        这类重跑换问法就会漏判、反复要求用户确认同一条。
     低于 50% 一律不摘：以已确认决策为前提、追加新问题的条目覆盖率落在 0.35~0.47，
     必须保留给用户拍板（宁可漏判也不误摘真实新问题）。
     """
@@ -59,8 +69,11 @@ def _echo_repeat_hit(item_text: str, block_text: str,
             continue
         if same_question_strong(item_text, text):
             return text
+        cov = bigram_coverage(item_text, text)
+        if cov >= _ECHO_QUESTION_VERY_HIGH:
+            return text
         if (decision and decision_echoed_in(decision, block_text)
-                and bigram_coverage(item_text, text) >= _ECHO_QUESTION_OVERLAP):
+                and cov >= _ECHO_QUESTION_OVERLAP):
             return text
     return ""
 
@@ -390,15 +403,18 @@ class PendingConfirmMixin:
             raise ValueError(f"阶段 {stage} 尚无产出，无法确认待确认项")
         lines = content.splitlines()
 
-        def _match_idxs(pattern) -> List[int]:
+        def _match_idxs(pattern, scope: Optional[set] = None) -> List[int]:
             """收集所有文本匹配的行下标（同一事项可能在多个子阶段重复出现，须全部处理）。
 
             匹配走规范化 + 相似度兜底（stage_constants.match_decision_text）：
             前端回传的 item_text 与文档行文案在标点全半角 / 空白 / 个别字词上可能
             有微调（模型复述、历史草稿遗留），字面精确比对会误报「未找到待确认项」。
-            先试规范化精确相等（取全部命中行），无命中再用相似度最佳项。"""
+            先试规范化精确相等（取全部命中行），无命中再用相似度最佳项。
+            `scope` 非空时只在该行下标集合内匹配（用于限定「已确认事项」章节内的普通列表项）。"""
             cand = []
             for i, line in enumerate(lines):
+                if scope is not None and i not in scope:
+                    continue
                 m = pattern.match(line)
                 if m:
                     cand.append((i, m.group(1).strip()))
@@ -410,12 +426,39 @@ class PendingConfirmMixin:
                 return []
             return [i for i, t in cand if t == hit]
 
+        def _confirmed_section_plain_idxs() -> set:
+            """落在「已确认事项」章节内的**顶格普通列表项**行下标（无勾选框）。
+
+            `extract_confirmed_items` 会把这类模型自写的 `- 结论` 抽成待人工确认项
+            （见 pending_extract 普通列表主项规则），确认动作必须能闭环：只认章节内
+            顶格行，避免把正文里普通 `- ` 列表误当可确认项。"""
+            out: set = set()
+            in_conf = False
+            level = 0
+            for i, line in enumerate(lines):
+                m = _PENDING_SECTION_RE.match(line)
+                if m:
+                    lv, title = len(m.group(1)), m.group(2).strip()
+                    if is_confirmed_heading(title):
+                        in_conf, level = True, lv
+                    elif is_pending_heading(title) or (in_conf and lv <= level):
+                        in_conf = False
+                    continue
+                if in_conf and _PENDING_PLAIN_RE.match(line):
+                    out.add(i)
+            return out
+
         # 1) 先找所有未勾选匹配行（常规确认：需把该事项从「待确认事项」迁移到「已确认事项」）
         idxs = _match_idxs(_PENDING_UNCHECKED_RE)
         is_reconfirm = False
         # 2) 没有未勾选项 → 找所有已勾选匹配行（重新确认场景：已在「已确认事项」，无需迁移）
         if not idxs:
             idxs = _match_idxs(_PENDING_CHECKED_RE)
+            is_reconfirm = True
+        # 3) 仍无命中 → 「已确认事项」章节里的普通列表项（模型自述已确认、无勾选框）。
+        #    它们是待人工确认项，点确认须能原地升级为 `- [x]` 并留痕，不能报「未找到」。
+        if not idxs:
+            idxs = _match_idxs(_PENDING_PLAIN_RE, _confirmed_section_plain_idxs())
             is_reconfirm = True
         if not idxs:
             raise ValueError(f"未在阶段 {stage} 中找到待确认项：{item_text}")
@@ -441,8 +484,12 @@ class PendingConfirmMixin:
         else:
             # 重新确认：已在「已确认事项」中，原地归一块内子行（幂等保 [x]）：
             # 旧格式的「建议 / 确认」→「决策意见」；用户填了新意见即覆盖，留空保留原决策。
+            # 普通列表项（无勾选框）先升级为 `- [x]`，与已确认事项的格式口径对齐。
             for idx in sorted(set(idxs), reverse=True):
                 block_lines, end = self._collect_item_block(lines, idx)
+                if _PENDING_PLAIN_RE.match(block_lines[0]):
+                    block_lines[0] = re.sub(
+                        r"^([-*]\s+)", r"\1[x] ", block_lines[0], count=1)
                 block_lines[0] = re.sub(r"\[\s\]", "[x]", block_lines[0], count=1)
                 new_block = self._to_confirmed_block(
                     block_lines, (confirmation_input or "").strip())

@@ -543,7 +543,7 @@ class ReflectionVerdictMixin:
             # 1) section_contract：未达标项的判定词命中某失败章节的 id / 标题词
             if src != "llm" and section_texts:
                 blob = (crit + " " + (it.get("comment", ""))).lower()
-                for sid, guid, match in section_texts:
+                for sid, _guid, match in section_texts:
                     tokens = self._section_heading_tokens(match)
                     if sid.lower() in blob or any(t in blob for t in tokens):
                         it = dict(it); it["source"] = "section_contract"; items.append(it); break

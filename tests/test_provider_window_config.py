@@ -62,8 +62,8 @@ class MemDB:
     async def save_provider(self, name, data):
         patch = {k: v for k, v in data.items() if k in PROVIDER_FIELDS}
         key = patch.get("api_key", "")
-        if key and not re.match(r"^\$\{[^{}]+\}$", str(key)):
-            raise ValueError("api_key 只能为空串或 ${VAR} 引用字面量")
+        if key and ("\n" in str(key) or "\r" in str(key)):
+            raise ValueError("api_key 不能包含换行符")
         patch["name"] = str(name)
         self.rows[str(name)] = patch
         return dict(patch)
@@ -191,17 +191,37 @@ async def test_update_self_budget_leaves_exec_output_intact():
 
 
 # ---- 新增：密钥不外泄（事实源入库后最重要的边界）----
-async def test_api_key_ref_only_no_plaintext_in_db_or_export():
+async def test_api_key_plaintext_stored_directly_and_env_ref_compat(tmp_path, monkeypatch):
+    """配置页直接粘贴明文：原样存库（读取侧脱敏），不再写本地 .env；${VAR} 引用仍兼容。"""
+    env_file = tmp_path / ".env"
+    monkeypatch.setenv("FORGE_ENV_FILE", str(env_file))
     db = _db()
-    # 明文被拒
-    with pytest.raises(ValueError):
-        await provider_service.update_provider(db, "demo", api_key="sk-plaintext-not-allowed")
-    with pytest.raises(ValueError):
-        await provider_service.add_provider(
-            db, "bad", {"default_model": "chat", "api_key": "sk-plaintext-not-allowed"})
-    # 引用可写，且导出只有引用
+    await provider_service.update_provider(db, "demo", api_key="sk-plaintext-now-allowed")
+    row = await db.get_provider("demo")
+    # 明文原样落库，不转成 ${FORGE_PROVIDER_KEY_*} 引用，也不偷偷写 .env
+    assert row["api_key"] == "sk-plaintext-now-allowed"
+    assert not env_file.exists(), "明文直接存库后不应再写本地 .env"
+    # 运行时注册表拿到原值（明文原样保留）
+    reg = await provider_service.load_registry(db)
+    assert reg["demo"]["api_key"] == "sk-plaintext-now-allowed"
+    # 导出产物保留原值（明文或引用），便于新环境首启
+    exported = provider_service.dump_yaml(await provider_service.config_view(db))
+    assert "sk-plaintext-now-allowed" in exported
+
+    # 新增供应商同样直接存明文
+    await provider_service.add_provider(
+        db, "cloud2", {"default_model": "m", "api_key": "sk-cloud2-secret"})
+    assert (await db.get_provider("cloud2"))["api_key"] == "sk-cloud2-secret"
+
+    # 改成 ${VAR} 引用：原样保存，由 env_expand 在运行时插值
     await provider_service.update_provider(db, "demo", api_key="${VLLM_API_KEY}")
     assert (await db.get_provider("demo"))["api_key"] == "${VLLM_API_KEY}"
-    exported = provider_service.dump_yaml(await provider_service.config_view(db))
-    assert "sk-plaintext" not in exported
-    assert "${VLLM_API_KEY}" in exported
+    assert not env_file.exists()
+
+    # 旧版自动托管引用：改成别的值时顺手清理 .env 里的旧行
+    env_file.write_text("FORGE_PROVIDER_KEY_LEGACY=sk-old\n", encoding="utf-8")
+    db.rows["legacy"] = {"name": "legacy", "default_model": "chat", "category": "lan",
+                         "api_key": "${FORGE_PROVIDER_KEY_LEGACY}"}
+    await provider_service.update_provider(db, "legacy", api_key="sk-legacy-new")
+    assert (await db.get_provider("legacy"))["api_key"] == "sk-legacy-new"
+    assert "FORGE_PROVIDER_KEY_LEGACY" not in env_file.read_text(encoding="utf-8")

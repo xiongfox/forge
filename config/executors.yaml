@@ -22,7 +22,8 @@
 #          providers.yaml 模型清单里。
 #   true  = 走本地 LiteLLM 代理（统一出口、模型取 providers.yaml 那套局域网/云端模型）。
 #   false = 仅当该 CLI 已登录、且明确要用它自己的账号与模型时才设（逃生口）；
-#           此时模型下拉展示 CLI 内建候选 + 默认模型（账号实际可用以运行时提示为准）。
+#           此时模型下拉展示 CLI 账号实际可用模型（codebuddy 已登录时来自账号清单，
+#           未登录回落到 --help 候选；账号实际可用以运行时提示为准）。
 #   三个 CLI 的注入通道不同（进程级隔离，均不改各自全局配置）：
 #     codebuddy  环境变量 CODEBUDDY_BASE_URL / MODEL / API_KEY（CLI 官方支持）
 #     trae       -c model_providers.forge={base_url=...,env_key=...} + -c model=<别名>

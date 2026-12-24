@@ -33,10 +33,6 @@ MEDIA_FIELDS = (
     "title", "source_url", "page_url", "query", "created_at",
 )
 
-# 允许的素材形态：image = 静态图，animated = 动图（GIF / 动画 WebP）
-MEDIA_KINDS = ("image", "animated")
-
-
 class MediaRepoMixin:
     """媒体素材元数据的持久化。"""
 
@@ -84,6 +80,3 @@ class MediaRepoMixin:
         await self._q("UPSERT $rid CONTENT $data",
                       {"rid": self._rid_obj(rid), "data": data})
         return {**data, "id": rid}
-
-    async def count_media(self, requirement_id) -> int:
-        return len(await self.list_media(requirement_id, limit=1000))

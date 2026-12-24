@@ -54,6 +54,21 @@ describe("runStatus · 运行留痕", () => {
     expect(runNotice(mkRun({ result: "partial" }))!.title).toBe("运行部分完成");
   });
 
+  it("构建副本待处理：拦截标题说清原因，并带可定位到副本面板的入口标记", () => {
+    const n = runNotice(mkRun({
+      result: "blocked",
+      blocked_type: "build_sandbox_pending",
+      reason_detail: "⛔ 构建副本待处理：上次构建的隔离副本中还有未合入的改动（支付系统）",
+    }));
+    expect(n!.title).toBe("运行被拦截：构建副本待处理");
+    expect(n!.kind).toBe("build_sandbox");
+    expect(n!.detail).toContain("构建副本待处理");
+    // 其它拦截类型不受影响：仍走通用标题、不带构建副本入口
+    const other = runNotice(mkRun({ result: "blocked", blocked_type: "binding_untrusted" }));
+    expect(other!.title).toBe("运行被拦截");
+    expect(other!.kind).toBeUndefined();
+  });
+
   it("多次尝试：短文案带出次数（窄栏用）", () => {
     const n = runNotice(mkRun({ attempts: 3, failure_reason: "timeout" }));
     expect(n!.short).toBe("运行失败 · 第 3 次");

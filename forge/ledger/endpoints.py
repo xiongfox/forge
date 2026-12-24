@@ -225,19 +225,6 @@ def _endpoint_routes(text: str) -> List[Tuple[str, str]]:
     return [(v, p) for v, p in routes if p]
 
 
-def _endpoint_paths(text: str) -> List[str]:
-    """一个文件里的**真实端点**路径（不带动词的视图，保留给只关心路径的调用方）。
-
-    两个坑都要避开：
-      - 只取方法级字面量会漏：`@RequestMapping("/pos")` + `@RequestMapping("/pay")` 的真路径
-        `/pos/pay` 只存在于拼接结果里；
-      - 把类级前缀当成端点会误放行：`/pos` 单独成条时，模型写的 `/pay/pos`（段序颠倒）
-        会因为「`/pos` 是它的后缀」被判成存在——实测就是这么放过一条颠倒路径的。
-    因此类级只在「方法级没给路径」（如裸 `@GetMapping`）时才单独成条。
-    """
-    return [p for _verb, p in _endpoint_routes(text)]
-
-
 def _iface_symbol(iface: str) -> Optional[Tuple[str, str]]:
     """接口描述里括号注的 `类.方法`（如 `(PosPayController.posPay)`）——同样是可核项。
 

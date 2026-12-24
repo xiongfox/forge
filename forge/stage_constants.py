@@ -7,19 +7,75 @@
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 
-# 待确认事项检测：阶段产出若改动原有业务逻辑，须在文档中增加「## 待确认事项」章节，
-# 未确认项用未勾选清单 `- [ ] 描述` 列出；下游阶段运行前会扫描上游产出并据此拦截。
-# 该章节**只放仍需用户拍板的决策**（`- [ ]`），已闭环 / AI 主动声明的确认结论一律放
-# 「## 已确认事项」，二者标题严格分离，避免 AI 把已确认内容误读为「仍待确认」。
-_PENDING_HEADING_RE = re.compile(r"待确认事项|待确认清单|待确认项|待确认", re.IGNORECASE)
+# ---- 待确认 / 已确认章节判定（唯一判据入口：is_pending_heading / is_confirmed_heading）----
+# 阶段产出若改动原有业务逻辑，须在文档中增加「## 待确认事项」章节（未确认项用 `- [ ]`），
+# 已闭环 / AI 主动声明的确认结论一律放「## 已确认事项」，二者严格分离。
+#
+# 为什么不能按关键词子串匹配（2026-12-18 实测，同类误判已复发）：
+#   1) design 产出有正文小节 `### 设计约束（来自已确认决策）`——「已确认决策」只是括注出处，
+#      旧实现直接对原始标题 search，整节被当成已确认章节，其下 4 条普通 `- ` 设计约束被抽成
+#      「模型自述已确认」的待确认项；用户点确认又因 confirm_pending_item 只认 `- [ ]` / `- [x]`
+#      报「未找到待确认项」，门禁永远被这 4 条拦死。
+#   2) research 历史产出有正文小节 `## 待确认风险`（有序风险列表，不是决策清单），旧实现同样
+#      按子串命中，下游剥离时被改写成「已确认决策（用户已拍板）」。
+#   3) 台账渲染的 `_CHECKLIST_SECTION_RE` 更宽（含「已确认决策」），把设计约束小节当清单章，
+#      删除/清空台账时会误删其中的 `[C-x]` 列表项。
+# 因此：判定前先经 heading_core 剥掉括注与编号，再按分隔符拆成多个名称**整名比对**
+# 规范词表（覆盖 `待确认事项（重要）`、`六、待确认事项`、`待确认事项 / 已确认事项` 等变体）。
+_PENDING_SECTION_NAMES = frozenset({
+    "待确认", "待确认事项", "待确认清单", "待确认项", "待确认问题", "待确认决策",
+})
+_CONFIRMED_SECTION_NAMES = frozenset({
+    "已确认", "已确认事项", "已确认清单", "已确认项", "已确认决策", "已确认结论", "确认结论",
+})
+# 合并写法 `## 7. 待确认事项 / 已确认事项` 按分隔符拆开，两侧分别判定
+_SECTION_NAME_SPLIT_RE = re.compile(r"[/／、,，与和]")
 
-# 已确认事项检测：阶段产出中已闭环或 AI 主动声明的确认结论（如「需求不涉及到前端变动」）
-# 应放在独立的「## 已确认事项」章节。与 _PENDING_HEADING_RE 互斥（首字「已」vs「待」），
-# 不存在「待确认事项」被本正则误命中、或「已确认事项」被待确认正则误命中的情况。
-_CONFIRMED_HEADING_RE = re.compile(
-    r"已确认事项|确认结论|已确认清单|已确认项|已确认", re.IGNORECASE)
+# ---- 章节标题归一：判定章节性质前先剥掉括注与编号前缀 ----
+# 为什么（2026-12-18 实测）：design 产出里有正文小节 `### 设计约束（来自已确认决策）`，
+# 标题里的「已确认决策」只是括注出处，不是「已确认事项」章节。旧实现直接对原始标题
+# search → 该小节整段被当成已确认章节，其下 4 条普通 `- ` 设计约束被抽成「模型自述已确认」
+# 的待确认项；用户点确认又因 confirm_pending_item 只认 `- [ ]` / `- [x]` 报
+# 「未找到待确认项」，且门禁永远被这 4 条无法确认的项拦住。
+# 所以所有「是不是待确认 / 已确认章节」的判断都必须走 is_pending_heading /
+# is_confirmed_heading，不要再直接 search 原始标题。
+_HEADING_PAREN_RE = re.compile(r"[（(【\[][^（()）【】\[\]]*[)）】\]]")
+_HEADING_NUMBER_RE = re.compile(
+    r"^\s*(?:(?:[（(【\[]?[一二三四五六七八九十百]+[)）】\]]?\s*[、.．:：]\s*)"
+    r"|(?:[0-9]+(?:\.[0-9]+)*(?:[、.．:：]|\s)\s*))+")
+
+
+def heading_core(title: str) -> str:
+    """标题主体：去掉括注（`设计约束（来自已确认决策）` → `设计约束`）与编号前缀
+    （`六、待确认事项` → `待确认事项`、`9.1 补充说明` → `补充说明`）。"""
+    t = _HEADING_PAREN_RE.sub("", title or "")
+    t = _HEADING_NUMBER_RE.sub("", t)
+    return re.sub(r"\s+", "", t)
+
+
+def _heading_names(title: str) -> List[str]:
+    """归一后的标题按分隔符拆成名称列表（`待确认事项/已确认事项` → 两项）。"""
+    core = heading_core(title)
+    if not core:
+        return []
+    return [p for p in _SECTION_NAME_SPLIT_RE.split(core) if p]
+
+
+def is_pending_heading(title: str) -> bool:
+    """该标题是否为「待确认事项」章节（唯一判据入口）。"""
+    return any(p in _PENDING_SECTION_NAMES for p in _heading_names(title))
+
+
+def is_confirmed_heading(title: str) -> bool:
+    """该标题是否为「已确认事项」章节（唯一判据入口）。"""
+    return any(p in _CONFIRMED_SECTION_NAMES for p in _heading_names(title))
+
+
+def is_checklist_heading(title: str) -> bool:
+    """该标题是否为确认类清单章节（待确认事项 ∪ 已确认事项 / 已确认决策）。"""
+    return is_pending_heading(title) or is_confirmed_heading(title)
 
 # 扫描仓库时跳过的目录（避免把构建产物 / 依赖 / 版本库塞进提示词）
 _IGNORE_DIRS = frozenset({
@@ -54,6 +110,9 @@ _PENDING_UNCHECKED_RE = re.compile(r"^\s*[-*]\s*\[\s\]\s+(.+?)\s*$")
 _PENDING_CHECKED_RE = re.compile(r"^\s*[-*]\s*\[[xX]\]\s+(.+?)\s*$")
 # 已勾选项（已确认 / 已闭环）：重新确认时按此匹配，避免「未找到待确认项」
 _PENDING_TODO_RE = re.compile(r"^\s*[-*]?\s*待确认[：:]\s*(.+?)\s*$")
+# 无勾选框的普通列表主项（仅「已确认事项」章节内、且顶格无缩进时才算已确认结论；
+# 缩进子行不在此列，见 extract_confirmed_items / confirm_pending_item）
+_PENDING_PLAIN_RE = re.compile(r"^[-*]\s+(?!\[)(.+?)\s*$")
 # 待确认项的「建议 / 影响 / 需输入 / 确认」子行（紧跟 - [ ] 项之后，缩进或同级均可）
 _PENDING_SUGGEST_RE = re.compile(r"^\s*[-*]\s*建议[：:]\s*(.+?)\s*$")
 _PENDING_IMPACT_RE = re.compile(r"^\s*[-*]\s*影响[：:]\s*(.+?)\s*$")
@@ -137,15 +196,26 @@ def is_placeholder_pending_item(text: Any) -> bool:
     # 与 input_required 同一预处理顺序：先剥括注（`无（按现状实现）` → `无`），
     # 再取首段（`无。按现状实现` → `无`），最后剥标点 / 引号。
     s = _INPUT_PLACEHOLDER_RE.sub("", s).strip()
-    if not input_required(s):        # 整串先判一次，避免 `N/A` 被下面的首段切分拆坏
-        return True
-    s = _INPUT_SEGMENT_SPLIT_RE.split(s, 1)[0].strip()
-    s = s.strip(" .,:;!?。！？；：、\"'`“”‘’").strip()
     if not s:
         return True
-    if not input_required(s):        # 复用否定词 / 否定前缀判据（无、暂无、n/a、无需…）
+    seg = s.strip(" .,:;!?。！？；：、\"'`“”‘’")
+    if seg.lower() in _INPUT_NEGATION_WORDS:   # 整串先判（`N/A` 含 `/`，不能先按分隔符切）
         return True
-    return bool(_PENDING_PLACEHOLDER_RE.match(s))
+    if _PENDING_PLACEHOLDER_RE.match(seg):
+        return True
+    # 必须先确认**整条确实以否定词开头**，不能直接复用 `input_required(s)`：
+    # 它按 `/` 等分隔符取首段，`/pageData 的 HTTP 方法与类级 @RequestMapping 路径前缀…`
+    # 这类以路径开头的真实决策句首段为空 → 被误判「无需输入」→ 整条当占位项静默过滤，
+    # 用户看不到也确认不了、门禁直接放行（2026-12-18 实测 design 阶段）。
+    head = _INPUT_SEGMENT_SPLIT_RE.split(s, 1)[0].strip().strip(" .,:;!?。！？；：、\"'`“”‘’")
+    if not head:
+        return False
+    head_np = re.sub(r"^(?:本次|本轮|此次|目前|当前)\s*", "", head)
+    for h in (head, head_np):
+        if h and (h.lower() in _INPUT_NEGATION_WORDS
+                  or h.startswith(_INPUT_NEGATION_HEADS)):
+            return True
+    return False
 
 
 # ============ 待确认 / 已确认条目的鲁棒匹配 ============
@@ -258,6 +328,13 @@ _ECHO_DECISION_COVERAGE = 0.85
 _ECHO_QUESTION_OVERLAP = 0.5
 _ECHO_QUESTION_STRONG = 0.7
 _ECHO_STRONG_MIN_CHARS = 20
+# 极高覆盖档：二元组覆盖 ≥0.85 时，即便较短一方不足 20 字也判为「同一事项换措辞重述」。
+# 强档的 20 字门槛是为了挡掉「共享前缀的不同问题」（实测覆盖 0.78 的反例），但覆盖到
+# 0.85+ 的短句已是同一句话的词序重排（如「接口超时时间取哪个值, 扣款相关的」vs
+# 「扣款接口超时时间取哪个值」覆盖 0.909），不再是不同问题。此档不依赖决策回声——
+# 短决策（如「改成 3s」）够不着中档的 12 字门槛，但问句重复本身已是充分信号。
+# 反例上界：以已确认决策为前提追加新问题的条目覆盖 ≤0.47，远低于 0.85，不会误摘。
+_ECHO_QUESTION_VERY_HIGH = 0.85
 
 
 def content_projection(s: Any) -> str:

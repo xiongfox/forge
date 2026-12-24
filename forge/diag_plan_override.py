@@ -26,7 +26,7 @@ import os
 import sys
 
 try:
-    from surrealdb import AsyncSurreal, RecordID
+    from surrealdb import AsyncSurreal
 except ImportError:
     sys.stderr.write(
         "缺少依赖 surrealdb，请用项目 venv 运行：./.venv/bin/python forge/diag_plan_override.py\n"
@@ -56,11 +56,6 @@ def record_id_to_str(v):
     if tb is not None and rid is not None:
         return f"{tb}:{rid}"
     return str(v)
-
-
-def rid_obj(rid: str) -> RecordID:
-    table, _, ident = rid.partition(":")
-    return RecordID(table, ident)
 
 
 async def main(stage: str, clear: bool, yes: bool) -> int:

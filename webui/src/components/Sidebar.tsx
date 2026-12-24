@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users, Loader2, LayoutDashboard, Archive } from "lucide-react";
+import { Search, Plus, FileText, ChevronLeft, ChevronRight, Pencil, Eraser, EyeOff, GripVertical, Maximize2, MoreVertical, GitBranch, Code2, Sparkles, Package, Users, Loader2, LayoutDashboard, Archive, Settings2 } from "lucide-react";
 import { cn, fmtDate, fmtShortDate } from "../lib/utils";
 import { Input, Button, Modal } from "./ui";
 import type { RequirementSummary, User } from "../lib/api";
@@ -37,7 +37,7 @@ const EXEC_META: Record<Exec, { dot: string; text: string; chip: string }> = {
 type MenuEntry = { key: string; label: string; title: string; icon: ReactNode; danger?: boolean; onClick: () => void };
 
 export function Sidebar({
-  summaries, users, selectedId, pendingId, onSelect, onNew, onEdit, onReset, onCustomizePipeline, onOpenCodebases, collapsed, onToggle,
+  summaries, users, selectedId, pendingId, onSelect, onNew, onEdit, onConfigure, onReset, onCustomizePipeline, onOpenCodebases, collapsed, onToggle,
   aiReadyIds, codebaseNamesById, overlay = false, onBackToOverview, onOpenRecycleBin,
 }: {
   summaries: RequirementSummary[];
@@ -47,7 +47,10 @@ export function Sidebar({
   pendingId?: string | null;
   onSelect: (id: string) => void;
   onNew: () => void;
+  /** 编辑正文：进主区内容编辑视图（标题 / 正文 / 引用） */
   onEdit?: (id: string) => void;
+  /** 需求配置：开轻量弹窗（协作 / 属性 / 代码库 / 状态） */
+  onConfigure?: (id: string) => void;
   onReset?: (id: string) => void;
   /** 需求级流程编排：作用于卡片对应的需求，可能与当前选中需求不同 */
   onCustomizePipeline?: (id: string) => void;
@@ -303,10 +306,11 @@ export function Sidebar({
               return u?.display_name || u?.username || cid || "?";
             });
             const aiReady = !!aiReadyIds?.has(s.id);
-            // 卡片「⋯」菜单：只留低频的编辑 / 重置 / 放大。
-            // 编排已固定为右上角常驻小图标，关联代码库管理移入「放大查看」详情 → 菜单不再重复这两项。
+            // 卡片「⋯」菜单：内容编辑与配置是两个独立入口（前者进主区视图、后者开轻量弹窗），
+            // 再加低频的重置 / 放大。编排已固定为右上角常驻小图标，关联代码库管理移入「放大查看」详情。
             const menuItems: MenuEntry[] = [
-              ...(onEdit ? [{ key: "edit", label: "编辑需求", title: "编辑需求", icon: <Pencil className="h-3.5 w-3.5" />, onClick: () => onEdit(s.id) }] : []),
+              ...(onEdit ? [{ key: "edit", label: "编辑内容", title: "编辑内容：在主区编辑标题 / 正文 / 引用", icon: <Pencil className="h-3.5 w-3.5" />, onClick: () => onEdit(s.id) }] : []),
+              ...(onConfigure ? [{ key: "configure", label: "需求配置", title: "需求配置：协作人 / 属性 / 代码库 / 状态", icon: <Settings2 className="h-3.5 w-3.5" />, onClick: () => onConfigure(s.id) }] : []),
               ...(onReset ? [{ key: "reset", label: "重置需求", title: "重置需求：清空全部产出，状态回到未开始", icon: <Eraser className="h-3.5 w-3.5" />, danger: true, onClick: () => onReset(s.id) }] : []),
               { key: "preview", label: "放大查看", title: "放大查看：遮罩层放大预览需求卡片（含关联代码库管理）", icon: <Maximize2 className="h-3.5 w-3.5" />, onClick: () => setPreviewId(s.id) },
             ];
@@ -634,7 +638,7 @@ export function Sidebar({
                     <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-fg-2">{pvCbNames.length}</span>
                   </h4>
                   {onOpenCodebases && (
-                    <Button size="sm" variant="outline" title="打开该需求的「编辑需求」弹窗，在关联代码库区块中维护绑定"
+                    <Button size="sm" variant="outline" title="打开该需求的「需求配置」弹窗，在关联代码库区块中维护绑定"
                       onClick={() => { setPreviewId(null); onOpenCodebases(pv.id); }}>
                       <Code2 className="h-3.5 w-3.5" /> 管理关联代码库
                     </Button>

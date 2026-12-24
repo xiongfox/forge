@@ -112,6 +112,59 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
     push("需求原文已保存（相关阶段已标记为需重新运行并确认）", "ok");
   };
 
+  // 主区「内容编辑」视图专用：只提交标题 / 正文 / 引用，不传配置字段。
+  // 后端 PUT 对未传字段原样保留，所以不会碰到协作人 / 负责人 / 优先级 / 截止——
+  // 于是「配置弹窗未保存的改动」不会被这里覆盖。原 saveRequirementById 保留给全量场景。
+  const saveRequirementContent = async (
+    id: string, title: string, content: string, references?: RequirementReference[],
+  ) => {
+    const updated = await api.updateRequirement(id, title, content, references);
+    setRequirements((prev) =>
+      prev.map((m) =>
+        m.id === id
+          ? {
+              ...m,
+              name: updated.name,
+              content: updated.content,
+              doc_path: updated.doc_path ?? null,
+              doc_name: updated.doc_name ?? null,
+              references: (updated.references as RequirementReference[]) ?? references ?? m.references ?? [],
+              updated_at: updated.updated_at,
+            }
+          : m,
+      ),
+    );
+    setSummaries((prev) => prev.map((s) => (s.id === id ? { ...s, name: updated.name } : s)));
+    // 正文变化 → 后端已标记所有已执行阶段 stale，立刻刷新看板展示「需重跑」提示
+    await refreshStages(id);
+    push("需求内容已保存（相关阶段已标记为需重新运行并确认）", "ok");
+  };
+
+  // 「需求配置」弹窗专用：只提交协作人 / 负责人 / 优先级 / 截止，不传标题 / 正文 / 引用。
+  // 配置变更不改需求文档，后端不会标 stale——所以这里不刷阶段，只刷本地需求与侧栏摘要。
+  const saveRequirementConfig = async (
+    id: string,
+    patch: { collaborators?: string[]; owner?: string; priority?: string; due?: string },
+  ) => {
+    const updated = await api.updateRequirementFields(id, patch);
+    setRequirements((prev) =>
+      prev.map((m) =>
+        m.id === id
+          ? {
+              ...m,
+              collaborators: (updated.collaborators as string[]) ?? m.collaborators ?? [],
+              owner: updated.owner,
+              priority: updated.priority,
+              due: updated.due,
+              updated_at: updated.updated_at,
+            }
+          : m,
+      ),
+    );
+    await refreshMeta();
+    push("需求配置已保存", "ok");
+  };
+
   // 面板内「编辑需求」复用：以当前选中需求保存（协作人员由编辑弹窗单独保存，这里不传）
   const handleSaveRequirement = async (
     title: string, content: string, references?: RequirementReference[], collaborators?: string[],
@@ -248,6 +301,8 @@ export function useRequirementActions(deps: RequirementActionsDeps) {
     reqMgmtOpen, reqMgmtBusy, resetTargetId,
     handleEditRequirement,
     saveRequirementById,
+    saveRequirementContent,
+    saveRequirementConfig,
     handleSaveRequirement,
     applyDocUpload,
     handleUploadDoc,

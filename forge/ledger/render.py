@@ -14,6 +14,7 @@ from ..stage_config import (
     LEDGER_STAGE_ID,
     RESEARCH_STAGE_ID,
 )
+from ..stage_constants import _PENDING_SECTION_RE, is_checklist_heading
 
 from .common import (
     LEDGER_TABLE_HEADER,
@@ -21,7 +22,6 @@ from .common import (
     STATUS_CONFIRMED,
     STATUS_CONFLICT,
     STATUS_DRAFT,
-    _CHECKLIST_SECTION_RE,
     _ENTRY_ID_IN_TEXT_RE,
     _HEADING_RE,
     _LEDGER_LIST_ITEM_RE,
@@ -278,6 +278,17 @@ def _ledger_entry_actionable(entry: Dict[str, Any], bound_ids: set) -> bool:
         return True
     return all(s in bound_ids for s in syms)
 
+def _is_checklist_line(line: str) -> bool:
+    """标题行是否为确认类清单章节（待确认事项 / 已确认事项 / 已确认决策）。
+
+    必须走 `is_checklist_heading`（剥括注 + 整名比对）：旧实现用
+    `_CHECKLIST_SECTION_RE.search(line)` 直接匹配整行，`### 设计约束（来自已确认决策）`
+    因括注里的「已确认决策」被当成清单章，清理台账时会误删其中的 `[C-x]` 列表项。
+    """
+    m = _PENDING_SECTION_RE.match(line)
+    return bool(m and is_checklist_heading(m.group(2).strip()))
+
+
 def purge_ledger_from_document(text: str) -> str:
     """从阶段文档里摘除「跨系统交互契约」投影块与台账衍生的待确认项。
 
@@ -301,7 +312,7 @@ def purge_ledger_from_document(text: str) -> str:
     in_checklist = False
     for line in p1:
         if _HEADING_RE.match(line):
-            in_checklist = bool(_CHECKLIST_SECTION_RE.search(line))
+            in_checklist = _is_checklist_line(line)
             p2.append(line)
             continue
         if in_checklist and _LEDGER_LIST_ITEM_RE.match(line) and _ENTRY_ID_IN_TEXT_RE.search(line):
@@ -364,7 +375,7 @@ def purge_ledger_entry_refs(text: str, entry_ids) -> str:
     changed = False
     for line in lines:
         if _HEADING_RE.match(line):
-            in_checklist = bool(_CHECKLIST_SECTION_RE.search(line))
+            in_checklist = _is_checklist_line(line)
             skip_indent = None
             out.append(line)
             continue

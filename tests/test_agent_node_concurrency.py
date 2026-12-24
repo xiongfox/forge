@@ -32,7 +32,7 @@ class _Cfg:
 async def _run_briefly(monkeypatch, cfg, peak_reached: asyncio.Event, counter: dict):
     """跑一小段 _serve 就取消，返回峰值并发。"""
 
-    async def fake_run_one(c, wait, *, resend=True):
+    async def fake_run_one(c, wait, *, resend=True, active_tasks=None):
         if resend:
             counter["resend_true"] += 1
         counter["active"] += 1
@@ -72,7 +72,7 @@ async def test_serve_honours_max_parallel_one(monkeypatch):
     counter = {"active": 0, "peak": 0, "resend_true": 0}
     ev = asyncio.Event()
 
-    async def fake_run_one(c, wait, *, resend=True):
+    async def fake_run_one(c, wait, *, resend=True, active_tasks=None):
         counter["active"] += 1
         counter["peak"] = max(counter["peak"], counter["active"])
         ev.set()
@@ -96,6 +96,44 @@ async def test_serve_honours_max_parallel_one(monkeypatch):
             await task
 
     assert counter["peak"] == 1
+
+
+async def test_serve_startup_heartbeat_reports_empty_active_tasks(monkeypatch):
+    """节点启动即报空清单：控制面当场收敛上轮遗留任务与锁，不等租约超时。"""
+    seen = []
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def heartbeat(self, capabilities, active_task_ids=None):
+            seen.append(active_task_ids)
+            return {"ok": True}
+
+        def capabilities(self, repos):
+            return {}
+
+    async def idle(*a, **kw):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(node, "AgentClient", _FakeClient)
+    monkeypatch.setattr(node, "_resend_loop", idle)
+    monkeypatch.setattr(node, "_worker", idle)
+
+    task = asyncio.create_task(node._serve(_Cfg(1), 0))
+    try:
+        await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    assert seen and seen[0] == []
 
 
 def test_max_parallel_defaults_and_can_be_configured():

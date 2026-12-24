@@ -21,6 +21,7 @@ from ..ledger.evidence import (
     _normalize,
     _resolve_with_root,
     _roots,
+    symbol_on_line,
 )
 from .common import (
     SRC_LEDGER,
@@ -167,11 +168,17 @@ def resolve_refs(cands: List[Dict[str, Any]],
         line = cand.get("line")
         if line:
             line = int(line)
-            # 越界、或落在扫描窗口之外（无法核实该行）→ 不采信这个行号
+            # 越界、或该行核不到候选符号 → 不能拿这个「行号 + 符号」当可引用事实
             if not reader.in_range(fp, line) or line > len(lines):
                 line = None
             elif not _line_ok(lines, line, symbol or Path(real_rel).stem):
-                line = None
+                # 优先保住行号：这一行自己声明了别的符号（字段 / 变量 / 方法），
+                # 就按该行真实符号写证据，而不是把行号挪去类声明处。
+                own = symbol_on_line(lines[line - 1])
+                if own and _line_ok(lines, line, own):
+                    symbol, kind = own, "class"
+                else:
+                    line = None
         if not line:
             anchor = symbol or Path(real_rel).stem
             line = _find_decl_line(lines, anchor) if anchor else None
@@ -225,17 +232,20 @@ def resolve_refs(cands: List[Dict[str, Any]],
 
 
 def _line_ok(lines: List[str], line: int, symbol: str) -> bool:
-    """`verify_code_lines` 的同款判据：该行 ±2 行内出现符号，或该行本身像真实代码。
+    """与产出侧门禁（`verify_code_lines`）**同一条判据**：该行 ±2 行内必须出现符号。
 
-    这里放宽一档（`_CODE_LINE_RE` 兜底）是有意的：清单要给的是「可抄的行」，
-    只要该行是真实代码且有符号锚点即可；严格「该行必须含该符号」由门禁在**产出侧**执行，
-    物化侧过严会导致大量真实引用降级为「仅存在」，反而把模型推向自己编行号。
+    这里曾放宽为「符号不在窗口内，但该行像真实代码也算通过」。后果是清单里会产出
+    「行号 + 符号」自相矛盾的 `citable` 事实（例如把 `TripleMchParamConfig.java:30`
+    写成 `(TripleMchParamConfig)`，而第 30 行其实是字段 `tripleMchId`）：提示词要求
+    模型「整行照抄清单」，模型照抄后门禁却按严格窗口判「行号对不上这段代码」→
+    重跑永远修不完（按下葫芦浮起瓢）。清单只能给门禁会放行的行。
+    没有符号的纯路径引用仍沿用「该行是真实代码行」的兜底（与门禁同名分支一致）。
     """
     if line < 1 or line > len(lines):
         return False
     window = lines[max(0, line - 3):line + 2]
-    if symbol and any(symbol in ln for ln in window):
-        return True
+    if symbol:
+        return any(symbol in ln for ln in window)
     target = lines[line - 1]
     if not target.strip():
         return False

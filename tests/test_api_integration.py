@@ -354,19 +354,27 @@ def test_review_scope_items_surface_without_build_stage(app_ctx, monkeypatch):
         # 模拟「上游只有 research 且已确认」：review 没有待确认上游
         return {"ok": True, "missing": []}
 
-    async def fake_scope_items(*_a, **_kw):
-        return [dict(it) for it in items]
+    async def fake_snapshot(*_a, **_kw):
+        return {"ok": True, "state": "unconfirmed", "confirmed": False,
+                "confirmed_at": None, "stale_reason": "", "adjusted": False,
+                "scope_error": None, "repos": [], "items": [dict(it) for it in items],
+                "total_commit_count": 0}
 
     monkeypatch.setattr(orch, "check_gate", fake_gate)
-    monkeypatch.setattr(orch, "review_scope_stage_items", fake_scope_items)
+    monkeypatch.setattr(orch, "review_scope_snapshot", fake_snapshot)
 
     r = client.get("/api/stages", params={"requirement_id": REQ})
     assert r.status_code == 200, r.text
     review = next(s for s in r.json()["stages"] if s["id"] == "review")
-    assert {it.get("scope_key") for it in review["pending_items"]} == {
+    # 评审范围是独立前置条件，不再混入待确认 / 已确认事项池
+    assert review["pending_items"] == []
+    assert review["confirmed_items"] == []
+    assert review["review_scope"] is True
+    assert review["precondition"]["state"] == "unconfirmed"
+    assert {it.get("scope_key") for it in review["precondition"]["items"]} == {
         it["scope_key"] for it in items}
-    # 未确认时看板必须能渲染（text 是 PendingItemCard 的主键）
-    assert all(it.get("text") for it in review["pending_items"])
+    # 未确认时看板必须能渲染（text 是面板行与事项的展示主键）
+    assert all(it.get("text") for it in review["precondition"]["items"])
 
 
 def test_review_scope_items_hidden_while_upstream_unconfirmed(app_ctx, monkeypatch):
@@ -376,13 +384,58 @@ def test_review_scope_items_hidden_while_upstream_unconfirmed(app_ctx, monkeypat
     async def fake_gate(*_a, **_kw):
         return {"ok": False, "missing": ["build"]}
 
-    async def fake_scope_items(*_a, **_kw):   # 不该被调用
-        raise AssertionError("上游未确认时不应解析评审范围事项")
+    async def fake_snapshot(*_a, **_kw):   # 不该被调用
+        raise AssertionError("上游未确认时不应解析评审范围")
 
     monkeypatch.setattr(orch, "check_gate", fake_gate)
-    monkeypatch.setattr(orch, "review_scope_stage_items", fake_scope_items)
+    monkeypatch.setattr(orch, "review_scope_snapshot", fake_snapshot)
 
     r = client.get("/api/stages", params={"requirement_id": REQ})
     assert r.status_code == 200, r.text
     review = next(s for s in r.json()["stages"] if s["id"] == "review")
+    assert review["precondition"] is None
     assert review["pending_items"] == []
+
+
+# ---------------------------------------------------------------------------
+# 4. 全阶段：待确认 / 已确认两区互斥（2026-12-23 截图实测）
+# ---------------------------------------------------------------------------
+def test_stages_pending_and_confirmed_items_are_mutually_exclusive(app_ctx):
+    """模型自述已确认但无人工痕的条目，在**所有阶段**都只出现在待确认区。
+
+    此前 /api/stages 用 derive_pending_items 算 pending_items、用 extract_confirmed_items
+    算 confirmed_items，两套口径未做互斥：同一条决策同时出现在「待确认（模型自述已确认·
+    需人工复核）」与「已确认（可重新确认）」，状态自相矛盾。
+    """
+    client, orch = _auth_client(app_ctx)
+    doc = """# 阶段产出
+
+## 待确认事项
+
+- [ ] 未拍板决策甲
+  - 建议：沿用现状
+
+## 已确认事项
+
+- [x] 模型自述已确认决策丙
+  - 决策意见：按现状实现
+- [x] 人工确认决策丁
+  - 决策意见：采用丁方案
+"""
+    stage_ids = [s["id"] if isinstance(s, dict) else s for s in orch.stage_order]
+    for sid in stage_ids:
+        orch.state.put(sid, CB_PAY, doc, status="draft",
+                       human_confirmed_items=["人工确认决策丁"])
+
+    r = client.get("/api/stages", params={"requirement_id": REQ, "codebase_id": CB_PAY})
+    assert r.status_code == 200, r.text
+    stages = r.json()["stages"]
+    assert len(stages) == len(stage_ids)
+    for st in stages:
+        p_texts = {it["text"] for it in st["pending_items"]}
+        c_texts = {it["text"] for it in st["confirmed_items"]}
+        assert "模型自述已确认决策丙" in p_texts, f"{st['id']} 门禁应拦模型自述项"
+        assert "模型自述已确认决策丙" not in c_texts, f"{st['id']} 已确认区不该冒充闭环"
+        assert "人工确认决策丁" in c_texts, f"{st['id']} 人工确认项应留在已确认区"
+        assert "人工确认决策丁" not in p_texts, f"{st['id']} 人工确认项不该重复待确认"
+        assert not (p_texts & c_texts), f"{st['id']} 两区不得有交集：{p_texts & c_texts}"

@@ -24,6 +24,7 @@ from forge.facts.verify import (
     mask_exempt_lines,
     verify_doc_references,
 )
+from forge.ledger.evidence import invalidate_bindings
 from forge.gate_service import SELF_GATE_KEYS, GateService, UpstreamPendingError
 from forge.stage_config import (
     DOC_REFERENCE_ACK_KEY,
@@ -137,6 +138,43 @@ def test_declared_new_lines_are_exempt(bindings):
     assert res["verdict"] in ("none", VERDICT_LISTED)
 
 
+def test_self_declared_line_only_exempts_the_following_identifier(repo, bindings):
+    """P0-①：免责遮罩只能遮「声明为新增 / 诚实标待核对的那一个标识符」，不能整行免检。
+
+    旧实现命中「建议改造」就把整行遮成空格：同行里没声明的臆造类与真引用一起被放过。
+    现在「建议改造」不再算免责词（改造意味着目标本就存在），同行里的真引用照常核到
+    （fresh_true）、同行的臆造类照常判假。
+    测试用带类名后缀的 XxxGhostService（`extract_refs` 的引用形态认后缀类名；裸
+    `XxxGhost` 本身不产生引用候选，不构成检测对象）。
+    """
+    yyy = "svc/src/main/java/com/x/order/YyyDao.java"
+    fp = repo / yyy
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text("package com.x.order;\n\npublic class YyyDao {\n"
+                  "    public String find() { return null; }\n}\n", encoding="utf-8")
+    res = _verify(
+        f"# 设计\n\n- 建议改造 XxxGhostService 且引用真实 {yyy}:4(find)\n",
+        bindings)
+    toks = _tokens(res)
+    assert any("XxxGhostService" in t for t in toks), toks
+    assert not any("YyyDao" in t for t in toks), toks
+    # 判假反馈要给可执行动作：拟新建请写「新增 Xxx类」，改造请用真实类名
+    assert any("拟新建" in i.get("reason", "") and "新增" in i.get("reason", "")
+               for i in res["fabricated"]), res["fabricated"]
+    # 同行的真引用应被正常计入（仓库核到但清单没有 → fresh_true），而不是被连坐遮掉
+    assert res["counts"][VERDICT_TRUE] == 1
+
+    # 真声明为新增的仍只遮紧随其后的那一个 token，同行真引用照常判定；遮罩等长
+    line2 = f"- 新增 XxxHandlerService 且引用真实 {yyy}:4(find)"
+    res2 = _verify("# 设计\n\n" + line2, bindings)
+    assert res2["counts"][VERDICT_FABRICATED] == 0
+    assert res2["counts"][VERDICT_TRUE] == 1
+    assert res2["counts"]["exempt"] >= 1
+    masked2, _n = mask_exempt_lines(line2)
+    assert len(masked2) == len(line2)
+    assert "XxxHandlerService" not in masked2 and "YyyDao" in masked2
+
+
 def test_pending_section_is_fully_masked(bindings):
     """「待确认事项 / 风险与待办」整章不判：那里的条目本就是悬而未决的说法。"""
     doc = ("# 设计\n\n## 方案\n"
@@ -149,18 +187,222 @@ def test_pending_section_is_fully_masked(bindings):
     assert _tokens(res) == ["svc/src/main/java/com/x/order/GhostService.java:7"]
 
 
-def test_real_class_with_unverified_member_is_suspect_not_fabricated(bindings):
-    """类核到了、成员没核到，且**没给行号**：记 suspect 不记 fabricated。
+def test_confirmed_section_is_fully_masked(bindings):
+    """「已确认事项」整章不判：它是决策留痕，不是本阶段对既有代码的断言。
 
-    没有行号就没有可证伪的锚点，硬判会逼模型给真类配一个假行号来「补全格式」——
-    那比现状更糟。suspect 不拦确认，只出现在反馈里提醒它自己给真行号。
+    2026-12-20 实测：用户确认过的旧待确认项原文引用了当初臆造的路径（
+    `src/main/java/com/pay/AlipayPayCallbackHandler.java:42`），重跑后由 reconcile 原样
+    回填进已确认章；不遮罩则每次都被判假，带反馈重跑永远消不掉，确认被永久卡死。
+    """
+    doc = ("# 设计\n\n## 方案\n"
+           "- 幻影：svc/src/main/java/com/x/order/GhostService.java:7\n\n"
+           "## 已确认事项\n"
+           "- [x] `AlipayPayCallbackHandler`类的`handle()`方法"
+           "（`src/main/java/com/pay/AlipayPayCallbackHandler.java:42`）处理支付宝支付回调\n"
+           "  - 决策意见：与本次需求无关\n")
+    masked, n = mask_exempt_lines(doc)
+    assert n >= 1 and "AlipayPayCallbackHandler" not in masked
+    res = _verify(doc, bindings)
+    # 遮罩只吃掉已确认章，正文里的假引用照判
+    assert _tokens(res) == ["svc/src/main/java/com/x/order/GhostService.java:7"]
+
+
+def test_real_class_with_fake_member_is_fabricated(bindings):
+    """P1-④：真类 + 假方法且无行号也判 fabricated（回仓库 grep 不到该成员）。
+
+    旧实现只记 suspect 放行，「真路径/真类名 + 假方法」正是文档自述最典型的杜撰形态。
+    现在对非通用成员名回仓库检索（复用 evidence._find_decl_line），搜不到即判假。
     """
     res = _verify(f"# 设计\n\n- 证据：{ORDER}:4(create)\n- 顺带调用 OrderService.freezeStock()\n",
                   bindings)
+    assert res["counts"][VERDICT_FABRICATED] == 1
+    assert any("freezeStock" in f"{s.get('token', '')}{s.get('symbol', '')}{s.get('reason', '')}"
+               for s in res["fabricated"]), res["fabricated"]
+
+
+def test_real_class_with_generic_member_stays_suspect(bindings):
+    """通用方法名（get/set/handle 等）搜不到仍只记 suspect：常由框架/Lombok 生成，防误杀。"""
+    res = _verify(f"# 设计\n\n- 证据：{ORDER}:4(create)\n- 顺带调用 OrderService.getOrder()\n",
+                  bindings)
     assert res["counts"][VERDICT_FABRICATED] == 0
     assert res["counts"]["suspect"] >= 1
-    assert any("freeze" in f"{s.get('token', '')}{s.get('symbol', '')}"
+    assert any("getOrder" in f"{s.get('token', '')}{s.get('symbol', '')}"
                for s in res["suspect"]), res["suspect"]
+
+
+def test_real_member_found_in_repo_passes_and_fake_member_is_caught(repo, bindings):
+    """P1-④ 对照：成员在仓库里搜得到 → 放行；写成另一个不存在的方法 → 判假。
+
+    文档反面教材形态：真实方法 `saveAfterSaleLack` 被写成不存在的 `lackCommit`。
+    """
+    svc = "svc/src/main/java/com/x/order/AfterSaleService.java"
+    fp = repo / svc
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text("package com.x.order;\n\npublic class AfterSaleService {\n"
+                  "    public void saveAfterSaleLack(String no) { }\n}\n",
+                  encoding="utf-8")
+    ok = _verify("# 设计\n\n- 售后：AfterSaleService.saveAfterSaleLack()\n", bindings)
+    assert ok["counts"][VERDICT_FABRICATED] == 0
+    assert ok["counts"]["suspect"] == 0
+    assert ok["counts"][VERDICT_TRUE] == 1
+
+    bad = _verify("# 设计\n\n- 售后：AfterSaleService.lackCommit()\n", bindings)
+    assert bad["counts"][VERDICT_FABRICATED] == 1
+    assert any("lackCommit" in f"{s.get('symbol', '')}{s.get('reason', '')}"
+               for s in bad["fabricated"]), bad["fabricated"]
+
+
+def test_lombok_or_inherited_member_is_suspect_not_fabricated(repo, bindings):
+    """误杀保护：成员可能由 Lombok/父类生成时降级 suspect，封闭类仍照常判假。
+
+    源码 grep 不到不等于臆造：@Data/@Builder 等注解处理器在编译期生成成员，
+    继承自父类或依赖 jar 的成员在本仓库源码里也不可见。此时只提示补真实行号，
+    不判 fabricated；既无注解处理器也无继承的封闭类，假成员照判。
+    """
+    lombok_rel = "svc/src/main/java/com/x/order/LombokOrderService.java"
+    base_rel = "svc/src/main/java/com/x/order/BaseOrderService.java"
+    closed_rel = "svc/src/main/java/com/x/order/ClosedOrderService.java"
+    files = {
+        lombok_rel: "package com.x.order;\n\n@Data\npublic class LombokOrderService {\n"
+                    "    private String orderNo;\n}\n",
+        base_rel: "package com.x.order;\n\npublic class BaseOrderService extends AbstractSupport {\n"
+                  "    private String orderNo;\n}\n",
+        closed_rel: "package com.x.order;\n\npublic class ClosedOrderService {\n"
+                    "    private String orderNo;\n}\n",
+    }
+    for rel, body in files.items():
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+
+    # Lombok 注解处理器：成员编译期生成 → suspect，不判假
+    r1 = _verify("# 设计\n\n- 订单：LombokOrderService.cancelOrder()\n", bindings)
+    assert r1["counts"][VERDICT_FABRICATED] == 0
+    assert any("cancelOrder" in f"{s.get('token', '')}{s.get('symbol', '')}"
+               for s in r1["suspect"]), r1["suspect"]
+    assert any("注解处理器" in s.get("reason", "") for s in r1["suspect"])
+
+    # 声明了继承：父类/依赖 jar 里的成员源码不可见 → suspect，不判假
+    r2 = _verify("# 设计\n\n- 订单：BaseOrderService.legacySettle()\n", bindings)
+    assert r2["counts"][VERDICT_FABRICATED] == 0
+    assert any("legacySettle" in f"{s.get('token', '')}{s.get('symbol', '')}"
+               for s in r2["suspect"]), r2["suspect"]
+    assert any("继承" in s.get("reason", "") for s in r2["suspect"])
+
+    # 封闭类（无注解处理器、无继承）仍照常判假——误杀保护不能把门禁放空
+    r3 = _verify("# 设计\n\n- 订单：ClosedOrderService.ghostMethod()\n", bindings)
+    assert r3["counts"][VERDICT_FABRICATED] == 1
+    assert any("ghostMethod" in f"{i.get('symbol', '')}{i.get('reason', '')}"
+               for i in r3["fabricated"]), r3["fabricated"]
+
+
+def test_ambiguous_class_resolved_by_unique_fact_entry(repo, bindings):
+    """误杀保护：仓库跨包同名，但清单里恰好只有一条同名条目 → 清单已唯一定位。
+
+    多模块仓库经常有两个同名类；若清单只收录了与需求相关的那一个，正文只写类名
+    时不应降级 suspect（否则大量合法纯类名提及被提示改路径）。清单里也有同名歧义时
+    仍按 P1-③ 提示补完整相对路径。
+    """
+    other = "web/src/main/java/com/x/order/OrderService.java"
+    fp = repo / other
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text("package com.x.web;\n\npublic class OrderService {\n"
+                  "    public String list() { return null; }\n}\n", encoding="utf-8")
+    res = _verify("# 设计\n\n- 订单：OrderService.create()\n", bindings)
+    assert res["counts"][VERDICT_LISTED] == 1
+    assert res["counts"][VERDICT_FABRICATED] == 0
+    assert not any("同名类" in s.get("reason", "") for s in res["suspect"]), res["suspect"]
+
+    # 清单里也有两个同名类 → 仍无法唯一定位，降级 suspect
+    facts2 = FACTS + [_fact("F-3", other, 4, "list")]
+    res2 = _verify("# 设计\n\n- 订单：OrderService.create()\n", bindings, facts=facts2)
+    assert res2["counts"][VERDICT_FABRICATED] == 0
+    assert any("同名类" in s.get("reason", "") for s in res2["suspect"]), res2["suspect"]
+
+
+def test_design_planned_new_file_is_exempt_in_truth_layer(bindings):
+    """设计阶段按章节契约声明的「规划新增」文件 / 类：真伪层豁免，不再判路径不存在。
+
+    2026-12-20 实测设计稿写法（TripleMchParamPageVO.java）：
+      - ``**新增响应 VO**：`path`（新增）…``
+      - `` `path` —— 新增响应 VO（新增）``
+      - `` 文件：`path` → 改动：`[新建独立文件]` ``
+    旧 extract_new_decls 只认「新增+紧邻路径」，这些规范写法全漏 → 被真伪层判「路径不存在」。
+    对照：同一文档里没声明新增的臆造类仍照判。
+    """
+    nf = "svc/src/main/java/com/x/order/OrderPageVO.java"
+    doc = (
+        "# 设计\n\n## 模块改动点\n"
+        f"- 文件：`{nf}` → 改动：`[新建独立文件]`。承载分页数据。\n\n"
+        "## 接口契约\n"
+        f"- 响应：改为新增 `{nf}`（新增），字段由 `OrderPageVO.shopIds` 提供。\n\n"
+        "## 已确认事项\n"
+        f"- [x] 响应新增 `OrderPageVO`，置于 `{nf}`（已确认）\n"
+    )
+    res = _verify(doc, bindings)
+    assert res["counts"][VERDICT_FABRICATED] == 0, res["fabricated"]
+    assert res["counts"]["exempt"] >= 1
+    assert not any("OrderPageVO" in f"{s.get('token', '')}{s.get('symbol', '')}"
+                   for s in res["suspect"]), res["suspect"]
+
+    # 对照：未声明新增的臆造类两层都还要拦（真伪层判假）——放在正文段落里
+    bad = doc.replace("## 已确认事项", "幻影见 `svc/src/main/java/com/x/order/GhostPageVO.java`。\n\n## 已确认事项")
+    assert _verify(bad, bindings)["counts"][VERDICT_FABRICATED] == 1
+
+
+def test_new_decl_forms_extract_without_member_phrase_false_positives():
+    """设计稿常见的三种新增写法都能抽到；「新增方法 / 新增 DAO」短语不误标既有文件。"""
+    from forge.facts.common import new_decl_sets
+    nf = "t_payment_common/src/main/java/com/jy/payment/common/model/vo/TripleMchParamPageVO.java"
+    doc = (
+        f"- **新增响应 VO**：`{nf}`（新增），承载分页结果。\n"
+        f"13. `{nf}` —— 新增响应 VO（新增），承载 `shopIds`。\n"
+        f"- 文件：`{nf}` → 改动：`[新建独立文件]`。\n"
+        "新增响应 VO `TripleMchParamPageVO`（新增）。\n"
+    )
+    paths, names = new_decl_sets(doc)
+    assert any(p.endswith("/triplemchparampagevo.java") for p in paths), paths
+    assert "triplemchparampagevo" in names
+
+    noise = (
+        "- 在 `MerchantParamConfigDao`（证据：svc/src/main/java/com/x/dao/MerchantParamConfigDao.java:16(MerchantParamConfigDao)）"
+        "新增方法签名、`MerchantParamConfigDao.xml`（证据：svc/src/main/resources/mapper/MerchantParamConfigDao.xml:15(id)）。\n"
+        "- 在现有 `svc/src/main/java/com/x/order/OrderService.java` 新增 `cancel()` 方法；新增字段 `shopIds`。\n"
+        "- 回滚：若新增 DAO/Mapper 占位一并移除；新增 SQL 脚本一并回滚。\n"
+    )
+    paths2, names2 = new_decl_sets(noise)
+    assert not paths2, paths2
+    assert not (names2 & {"merchantparamconfigdao", "orderservice", "dao", "sql"}), names2
+
+
+def test_same_name_class_across_packages_is_suspect_until_path_given(repo, bindings):
+    """P1-③：跨包同名类不能凭 basename 命中就放行——降级 suspect 并提示补相对路径。
+
+    仓库里两个包都有 XxxController.java 时，光写类名无法唯一定位；旧判据只查
+    「仓库中存在同名 stem」就计 fresh_true/listed，与「同名异业务≠已实现」矛盾。
+    补上完整相对路径:行号 后才升级为 listed/true；唯一同名不受影响。
+    """
+    rel_a = "svc/src/main/java/com/x/order/XxxController.java"
+    rel_b = "web/src/main/java/com/x/pay/XxxController.java"
+    body = ("package com.x;\n\npublic class XxxController {\n"
+            "    public String list() { return null; }\n}\n")
+    for rel in (rel_a, rel_b):
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(body, encoding="utf-8")
+    doc = "# 设计\n\n- 入口：XxxController.list()\n"
+    res = _verify(doc, bindings)
+    assert res["counts"][VERDICT_FABRICATED] == 0
+    assert res["counts"][VERDICT_TRUE] == 0
+    assert res["counts"]["suspect"] >= 1
+    assert any("同名类" in s.get("reason", "") and "相对路径" in s.get("reason", "")
+               for s in res["suspect"]), res["suspect"]
+
+    # 给出完整相对路径后才可定位（清单未收录 → fresh_true）；不再按同名歧义拦下
+    resolved = _verify(f"# 设计\n\n- 入口：{rel_a}:4(list)\n", bindings)
+    assert resolved["counts"]["suspect"] == 0
+    assert resolved["counts"][VERDICT_TRUE] == 1
+    assert resolved["counts"][VERDICT_FABRICATED] == 0
 
 
 def test_missing_class_name_is_fabricated(bindings):
@@ -172,6 +414,66 @@ def test_missing_class_name_is_fabricated(bindings):
     assert res["counts"][VERDICT_FABRICATED] == 1
     assert "RiskGateService" in _tokens(res)[0]
     assert "不存在" in res["fabricated"][0]["reason"]
+
+
+def test_jdk_and_third_party_classes_are_not_fabricated(bindings):
+    """JDK / 常见第三方类（Collections / JSON / StrUtil）本地仓库本就没有定义。
+
+    这类纯类名引用不是「臆造项目类」——不判假、不计入覆盖率分母，只记 external 计数；
+    同段里的虚构项目类（RiskGateService）仍须照常判假。
+    """
+    res = _verify(
+        "# 审查\n\n"
+        "- 降级返回：Collections.emptyList()\n"
+        "- 解析：JSON.parseObject(text)\n"
+        "- 判空：StrUtil.isBlank(value)\n"
+        "- 虚构类：RiskGateService.check()\n",
+        bindings)
+    assert res["counts"][VERDICT_FABRICATED] == 1, res["fabricated"]
+    assert any("RiskGateService" in t for t in _tokens(res))
+    assert res["counts"]["external"] == 3
+    assert {x["symbol"].split(".")[0]
+            for x in res["external"]} == {"Collections", "JSON", "StrUtil"}
+    # 外部类不进覆盖率分母：judged = listed(0)+true(0)+fabricated(1)
+    assert res["coverage"] == 0.0
+
+
+def test_repo_imported_dependency_class_is_not_fabricated(repo, bindings):
+    """内部框架 / 第三方 jar 的类：仓库只 import、本地没有同名 .java（BeanCopyUtil 那类）。
+
+    判据是「仓库源码 import 里出现过这个简单名」——有 import 才算外部依赖；
+    写入新 import 后必须经唯一失效入口 `invalidate_bindings` 才能生效（索引缓存同一生命周期）。
+    """
+    doc = "# 审查\n\n- 拷贝：BeanCopyUtil.copy(a, target)\n"
+    bad = _verify(doc, bindings)
+    assert bad["counts"][VERDICT_FABRICATED] == 1
+
+    target = repo / "svc/src/main/java/com/x/order/UseUtil.java"
+    target.write_text(
+        "package com.x.order;\n"
+        "import com.jy.framework.boot.utils.BeanCopyUtil;\n"
+        "class UseUtil { Object o = BeanCopyUtil.copy(a, b); }\n", encoding="utf-8")
+    invalidate_bindings(bindings)
+    ok = _verify(doc, bindings)
+    assert ok["counts"][VERDICT_FABRICATED] == 0, ok["fabricated"]
+    assert ok["counts"]["external"] == 1
+    assert ok["external"][0]["symbol"] == "BeanCopyUtil.copy"
+
+
+def test_local_class_with_external_name_is_still_local(repo, bindings):
+    """仓库里真有同名类时走既有判定，不能被内置外部类名单吞掉。"""
+    doc = "# 审查\n\n- 本地实现：Collections.build()\n"
+    first = _verify(doc, bindings)
+    assert first["counts"]["external"] == 1          # 本地还没有该类时按 JDK 类放行
+
+    target = repo / "svc/src/main/java/com/x/order/Collections.java"
+    target.write_text(
+        "package com.x.order;\npublic class Collections {\n"
+        "    public static Object build() { return null; }\n}\n", encoding="utf-8")
+    invalidate_bindings(bindings)
+    res = _verify(doc, bindings)
+    assert res["counts"]["external"] == 0, res["external"]
+    assert res["counts"][VERDICT_TRUE] == 1          # 仓库有、清单漏收 → fresh_true
 
 
 def test_bare_class_with_fake_line_is_fabricated(bindings):
@@ -384,6 +686,22 @@ async def test_strict_stage_blocks_and_consume_stage_does_not(gate_orch):
     assert await orch._gate_service()._refs_gate(REQ, "plan", plan_stage, None) is None
 
 
+async def test_same_missing_file_is_reported_once(gate_orch):
+    """跨层去重：文件不存在时，真伪层（路径核不到）与形态层（file_missing）会对
+    **同一个 token** 各判一次。展示 / 409 反馈只该有一条——否则「N 条」里一半是
+    回声，用户会以为问题比实际多（2026-12-20 实测：4 条里 2 条是同一引用的两层回声）。
+    """
+    orch = gate_orch
+    _seed_design(orch)
+    block = await orch._gate_service()._refs_gate(REQ, "design", orch.get_stage("design"), None)
+    ghost = "svc/src/main/java/com/x/order/RiskGateService.java:88"
+    texts = [i["text"] for i in block["items"]]
+    assert sum(1 for t in texts if t.startswith(ghost)) == 1, texts
+    # 保留真伪层那条（带 path_miss_reason 区分措辞与替代建议），形态层回声去掉
+    assert [r["token"] for r in block["refs"]] == [ghost]
+    assert all(c.get("kind") != "file_missing" for c in block["cites"])
+
+
 async def test_clean_document_produces_no_block(gate_orch):
     """引用全部来自清单时零阻塞——门禁的存在不能把正常产出也拦下来反复重跑。"""
     orch = gate_orch
@@ -476,6 +794,35 @@ async def test_accept_refs_only_lifts_its_own_blocker(gate_orch):
     assert DOC_REFERENCE_KEY in pending or "章节" in str(pending)
     st = await orch.state.get_state(REQ, "design", None)
     assert DOC_REFERENCE_ACK_KEY not in st
+
+
+async def test_confirmed_old_ref_is_historical_suspect_not_blocking(gate_orch):
+    """P0-② + 红线 1：已确认项里的旧引用既不卡死确认，也不被静默忽略。
+
+    旧条目由 reconcile 原样回填进「已确认事项」，章内引用若照常判 fabricated / cites
+    会让确认永久卡死；但若整章彻底不看，模型把臆造类塞进待确认项即可绕过门禁。
+    现在章内引用走「历史引用」提示通道：只记 suspect（historical=True），不进 fabricated。
+    """
+    orch = gate_orch
+    item = ("`AlipayPayCallbackHandler`类的`handle()`方法"
+            "（`src/main/java/com/pay/AlipayPayCallbackHandler.java:42`）与本次需求无关")
+    doc = DESIGN_DOC + f"\n## 已确认事项\n- [x] {item}\n"
+    # 已由人工拍板留痕（否则自身待确认门禁会先于引用门禁拦住确认）
+    orch.state.put("design", "", doc, status="draft",
+                   facts_stamp=dict(_STAMP), human_confirmed_items=[item])
+    res = await orch.check_doc_references(REQ, stage_id="design", codebase_id=None,
+                                         content=doc)
+    assert res["checked"] is True
+    assert res["fabricated"] == []
+    assert res["cites"] == []
+    hist = [s for s in res["suspect"] if s.get("historical")]
+    assert hist, res["suspect"]
+    assert any("Alipay" in f"{s.get('token')}{s.get('symbol')}{s.get('path')}"
+               for s in hist), hist
+    # 历史引用提示不生成引用阻塞；确认流程不被卡死
+    assert await orch._gate_service()._refs_gate(
+        REQ, "design", orch.get_stage("design"), None) is None
+    assert (await orch.confirm_stage(REQ, "design", by="human"))["status"] == "confirmed"
 
 
 async def test_refs_gate_is_idempotent_and_not_node_trusted(gate_orch):

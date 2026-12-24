@@ -18,7 +18,7 @@ import logging
 import re
 from typing import Dict, Any, List, Optional
 
-from .stage_constants import _PENDING_SECTION_RE
+from .stage_constants import _PENDING_SECTION_RE, heading_core
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +40,6 @@ def _has_markdown_table(block: str) -> bool:
         if re.match(r"^\s*\|.*\|\s*$", ln) and re.search(r"-{2,}", ln):
             return True
     return False
-
-
-def _section_present(content: str, sec: Dict[str, Any]) -> bool:
-    """单条章节契约判定（布尔版，供向后兼容）。详见 `_section_status`。"""
-    return _section_status(content, sec) == "ok"
 
 
 def _section_status(content: str, sec: Dict[str, Any]) -> str:
@@ -87,7 +82,9 @@ def _section_status(content: str, sec: Dict[str, Any]) -> str:
         hm = _PENDING_SECTION_RE.match(ln)
         if not hm:
             continue
-        if not mre.search(hm.group(2)):
+        # 匹配前先归一（剥括注 / 编号）：否则 `### 既有实体（不新增字段、不改表结构）`
+        # 会因括注里的「表结构」被当成《数据模型》章节（2026-12-18 同类误判扫描）。
+        if not mre.search(heading_core(hm.group(2))):
             continue
         # 命中标题：标记存在，并做区块形态检查
         seen_header = True
@@ -118,7 +115,7 @@ def extract_section_block(content: str, match: str) -> Optional[str]:
     lines = content.splitlines()
     for i, ln in enumerate(lines):
         hm = _PENDING_SECTION_RE.match(ln)
-        if hm and mre.search(hm.group(2)):
+        if hm and mre.search(heading_core(hm.group(2))):
             # 区块只抽一次：此前把 `_extract_section_block(...)` 在同一行里调了两遍
             # （一遍判空、一遍拼接），既浪费又容易在改成有副作用的实现时出岔子。
             body = _extract_section_block(lines, i, len(hm.group(1)))
@@ -153,7 +150,7 @@ def extract_section_blocks(content: str, match: str) -> str:
     i = 0
     while i < len(lines):
         hm = _PENDING_SECTION_RE.match(lines[i])
-        if not hm or not mre.search(hm.group(2)):
+        if not hm or not mre.search(heading_core(hm.group(2))):
             i += 1
             continue
         level = len(hm.group(1))

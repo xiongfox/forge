@@ -32,6 +32,7 @@ from .ledger.regression import compare as compare_contracts
 from .stage_config import (CONTRACT_REGRESSION_KEY,
                            DOC_REFERENCE_ACK_KEY, DOC_REFERENCE_KEY,
                            FACTS_MODE_OFF, FACTS_MODE_STRICT, FACTS_STAMP_KEY,
+                           HUMAN_CONFIRMED_ITEMS_KEY,
                            LEDGER_MODE_OFF,
                            LEDGER_PROVISIONAL_KEY,
                            LEDGER_RESEARCH_FORMAT_KEY, LEDGER_STAGE_ID, RESEARCH_SECTIONS_KEY,
@@ -94,6 +95,10 @@ def gate_input_fingerprint(states: Dict[tuple, Dict[str, Any]],
             "reflection": state.get("reflection"),
             "stale": bool(state.get(REFLECTION_STALE_KEY)),
             "changed_files": state.get("changed_files"),
+            # 人工确认痕必须进指纹：模型预勾选（`- [x]` 但未人工确认）的条目在确认后
+            # 只追加 human_confirmed_items，draft/confirmed/status 都可能不变——漏了它，
+            # 「节点判 pending → 用户确认完 → 旧结论仍被判 fresh」会无限 409（2026-12-22 实测）。
+            "human_confirmed": state.get(HUMAN_CONFIRMED_ITEMS_KEY),
             # 注入水位线有没有记上，直接决定引用门禁判不判（存量豁免），必须进指纹
             "facts_stamp": bool(state.get(FACTS_STAMP_KEY)),
         }
@@ -413,13 +418,19 @@ class GateService:
     # ============ 结论值门禁（读结论 / 通过率的“值”） ============
     @staticmethod
     def _verdict_gate(stage: Dict[str, Any],
-                      content: str) -> tuple:
+                      content: str,
+                      test_check: Optional[Dict[str, Any]] = None) -> tuple:
         """算结论值门禁：`(pending 条目 or None, 判定明细)`。
 
         抽成静态纯函数：服务端两条路径（现算 / 消费节点结论）都要用，且不该各写一遍
         「什么叫不合格」——判据唯一源是 `stage_verdict.evaluate_verdict`。
+
+        `test_check`：本阶段的客观测试记录（`stage_state.test_check`）。有它时门禁读
+        「证据的値」而不是只读报告自述（建议 2）：真实通过记录可免于被「未执行」误拦，
+        报告通过率与记录冲突（记录失败却写达标）直接拦。`skipped` / `inconclusive`
+        不算证据，不参与校正。
         """
-        info = evaluate_verdict(stage, content)
+        info = evaluate_verdict(stage, content, test_check=test_check)
         if not info.get("blocking"):
             return None, info
         return ({
@@ -429,6 +440,10 @@ class GateService:
             "conclusion": info.get("conclusion"),
             "pass_rate": info.get("pass_rate"),
             "min_pass_rate": info.get("min_pass_rate"),
+            "evidence": info.get("evidence"),
+            # 非阻塞告警随阻塞条目一起透传：409 时「拦下的原因」与「顺带发现的
+            # 问题」要一起可见（如 pass_rate_low 阻塞 + unverified_claim 告警并存）
+            "warnings": info.get("warnings") or [],
         }, info)
 
     # ============ 代码引用完整性门禁（strict 阶段判臆造） ============
@@ -477,6 +492,15 @@ class GateService:
         # 两个 checked 必须各管各的：清单为空（`checked=False`）只说明「真伪不可判」，
         # 形态判据不依赖清单，不能跟着一起失效——否则第一步打开开关的正是没料的需求。
         fabricated = fabricated if res.get("checked") else []
+        # 跨层去重：文件不存在时，真伪层（verify.py 的 path_miss_reason）与形态层
+        # （cites.py ①-b 的 file_missing）会对**同一个 token** 各判一次——两层互不替代
+        # 是判据层面的约定，但展示 / 409 反馈只该有一条，否则「N 条」里一半是回声。
+        # 保留真伪层那条：它带 path_miss_reason 的区分措辞（省略号歧义等），
+        # 且 `attach_suggestions` 已补过真实替代。
+        fab_tokens = {str(r.get("token") or "") for r in fabricated}
+        cites = [c for c in cites
+                 if not (str(c.get("kind") or "") == "file_missing"
+                         and str(c.get("token") or "") in fab_tokens)]
         if not (fabricated or cites):
             return None
         items = [{"text": f"{r.get('token') or ''}：{r.get('reason') or ''}"} for r in fabricated]
@@ -630,7 +654,8 @@ class GateService:
             # 确认，下游就拿着「已通过的评审」开工。这里读**结论值**与**通过率**：
             # 判据唯一源 stage_verdict.evaluate_verdict，策略来自阶段定义 verdict_policy
             # （不按阶段 id 硬编码，自定义阶段声明同样生效）。
-            verdict_block, verdict_info = self._verdict_gate(stage, sec_content)
+            verdict_block, verdict_info = self._verdict_gate(
+                stage, sec_content, test_check=sec_state.get("test_check"))
             if verdict_block:
                 pending[VERDICT_GATE_KEY] = verdict_block
             # 反思闭环确认门：反思过期 / 反思质量未达标（unmet>0）时拦截确认，带豁免逃生口。
@@ -654,7 +679,8 @@ class GateService:
                 st_now = await self._state.get_state(requirement_id, stage_id, codebase_id) or {}
                 content_now = (st_now.get("draft_content")
                                or st_now.get("confirmed_content") or "")
-                verdict_block, verdict_info = self._verdict_gate(stage, content_now)
+                verdict_block, verdict_info = self._verdict_gate(
+                    stage, content_now, test_check=st_now.get("test_check"))
                 if verdict_block:
                     pending[VERDICT_GATE_KEY] = verdict_block
             except Exception as e:  # 读不到正文不该让确认卡住：交给章节 / 反思门禁兜底
@@ -848,10 +874,20 @@ class GateService:
             allow_without_run and self.allows_confirm_without_run(stage))
         if will_confirm and self.stage_writes_code(stage):
             try:
-                from .build_sandbox import apply as apply_sandboxes
+                from .build_sandbox import apply as apply_sandboxes, commit_message as build_commit_message
+                req_name = None
+                if hasattr(self._state, "get_requirement"):
+                    try:
+                        req = await self._state.get_requirement(requirement_id)
+                        req_name = (req or {}).get("name")
+                    except Exception as e:
+                        logger.warning("读取需求名以生成构建 commit 信息失败（回退默认标题）: %s", e)
                 sandbox_applied = await asyncio.to_thread(
                     apply_sandboxes, requirement_id, codebase_id,
-                    f"forge: {stage.get('label') or stage_id} 构建产物（{requirement_id}）")
+                    build_commit_message(
+                        requirement_id, req_name,
+                        trigger="确认构建合入",
+                        stage_label=stage.get("label") or stage_id))
             except Exception as e:
                 raise ValueError(
                     f"构建副本合入失败：{e}。改动仍在隔离副本中，未影响原检出；"
@@ -859,7 +895,7 @@ class GateService:
             sandbox_reason = (sandbox_applied or {}).get("reason")
             if sandbox_reason == "ff_failed":
                 raise ValueError(
-                    "构建副本无法合入原分支：" + (sandbox_applied.get("message") or "")
+                    "构建副本无法合入绑定分支：" + (sandbox_applied.get("message") or "")
                     + "。请先把原仓库切回构建时的分支并保持无本地改动，再重试确认"
                     "（改动仍在隔离副本中，原检出未被修改）。")
             if sandbox_reason == "error":
@@ -903,7 +939,9 @@ class GateService:
             await self._ingest_ledger_if_source(requirement_id, stage_id, codebase_id)
             await self._refresh_facts_if_source(requirement_id, stage_id, codebase_id)
             # 「有条件通过」不拦确认，但必须让调用方看得见——否则它就是一句被忽略的话。
-            if verdict_info.get("conclusion") == "warn" and isinstance(res, dict):
+            # 同理 `unverified_claim` 这类不阻塞告警：确认后也要回到界面，不能静默吞掉。
+            if isinstance(res, dict) and (verdict_info.get("conclusion") == "warn"
+                                          or verdict_info.get("warnings")):
                 res = {**res, "verdict": verdict_info}
             return res
         if not (allow_without_run and self.allows_confirm_without_run(stage)):

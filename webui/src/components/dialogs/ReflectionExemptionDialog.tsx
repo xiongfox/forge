@@ -1,4 +1,4 @@
-import { AlertTriangle, XCircle, Sparkles, RotateCcw } from "lucide-react";
+import { AlertTriangle, XCircle, Sparkles, RotateCcw, RefreshCw } from "lucide-react";
 import { Modal, Button } from "../ui";
 
 /**
@@ -27,7 +27,7 @@ export type ReflectionExemption = {
 };
 
 export function ReflectionExemptionDialog({
-  exemption, onClose, onReasonChange, onConfirm, onReReflect,
+  exemption, onClose, onReasonChange, onConfirm, onReReflect, onRerunWithFeedback,
 }: {
   exemption: ReflectionExemption | null;
   onClose: () => void;
@@ -35,6 +35,9 @@ export function ReflectionExemptionDialog({
   onConfirm: () => void;
   /** 「改为重新反思」：关闭弹窗并触发该阶段反思重跑（不改写产出） */
   onReReflect: (stageId: string) => void;
+  /** 「带反馈重跑」：关闭弹窗并以 gate_fix 重跑本阶段（服务端已把驳回意见 + 真实行号
+   *  定位表落进 gate_feedback，重跑时自动注入提示词定向修订）。仅代码引用 / 结论值门禁可用。 */
+  onRerunWithFeedback?: (stageId: string) => void;
 }) {
   const stale = exemption?.blockedBy === "reflection_stale";
   const verdict = exemption?.kind === "verdict";
@@ -43,11 +46,15 @@ export function ReflectionExemptionDialog({
   // 所以文案把「重跑」放在第一条，且必须说清留痕字段（code_facts_ack）。
   const refs = exemption?.kind === "refs";
   const codes = exemption?.verdictCodes || [];
-  const verdictTitle = codes.includes("pass_rate_low")
-    ? "测试通过率未达标，确认受阻"
-    : codes.includes("not_executed")
-      ? "未读到执行结果，确认受阻"
-      : "评审结论为「不合格」，确认受阻";
+  const verdictTitle = codes.includes("evidence_conflict")
+    ? "执行记录与报告结论冲突，确认受阻"
+    : codes.includes("unverified_claim")
+      ? "缺少客观执行证据，确认受阻"
+      : codes.includes("pass_rate_low")
+      ? "测试通过率未达标，确认受阻"
+      : codes.includes("not_executed")
+        ? "未读到执行结果，确认受阻"
+        : "评审结论为「不合格」，确认受阻";
   return (
     <Modal
       open={!!exemption}
@@ -64,7 +71,11 @@ export function ReflectionExemptionDialog({
           : verdict
           // 结论值门禁不是「没写完」，而是「写完了、但结论就是不合格」——
           // 必须先说清这一点，否则用户会去补章节而不是修问题。
-          ? "本阶段产出的结论值（评审判定 / 通过率）未达标，与缺章不同：形态齐备即可通过结构校验，但结论自己说了不合格。请修复问题后重跑本阶段，或填写理由带责放行。"
+          ? codes.includes("evidence_conflict")
+            ? "报告声称执行通过（通过率达标 / 全部通过），但系统真实跑出的执行记录里有失败用例（见阻塞条目里的仓库、命令与退出码）。报告结论与客观证据矛盾——请按真实结果修订报告并重跑本阶段，或填写理由带责放行。"
+            : codes.includes("unverified_claim")
+              ? "报告给出了达标通过率，但系统没有真实执行记录（跳过 / 验不了均不算证据）。自述通过率不能作为达标依据——请补充真实执行记录后重跑本阶段，或填写理由带责放行。"
+              : "本阶段产出的结论值（评审判定 / 通过率）未达标，与缺章不同：形态齐备即可通过结构校验，但结论自己说了不合格。请修复问题后重跑本阶段，或填写理由带责放行。"
           : stale
             // 到这里说明「确认时自动重判」没有走通（重判失败 / 重判后仍未更新），
             // 所以文案要给的是「重试」与「带责放行」两条路，而不是再教一遍怎么点确定。
@@ -75,6 +86,18 @@ export function ReflectionExemptionDialog({
       footer={
         <>
           <Button size="sm" variant="ghost" onClick={onClose}>取消</Button>
+          {(refs || verdict) && onRerunWithFeedback && (
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => onRerunWithFeedback(exemption!.stageId)}
+              title={refs
+                ? "以 gate_fix 重跑本阶段：驳回意见与真实行号定位表已落库，重跑时自动注入提示词定向修订"
+                : "以 gate_fix 重跑本阶段：本轮结论值驳回意见已落库，重跑时自动注入提示词定向修订"}
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> 带反馈重跑
+            </Button>
+          )}
           <Button
             size="sm"
             variant="ok"
@@ -88,19 +111,19 @@ export function ReflectionExemptionDialog({
       }
     >
       {exemption && (
-        <div className="space-y-3">
-          <div className="rounded-lg border border-amber-300/60 bg-amber-50/60 p-3 space-y-1.5">
+        <div className="space-y-3 min-w-0">
+          <div className="rounded-lg border border-amber-300/60 bg-amber-50/60 p-3 space-y-1.5 min-w-0">
             <div className="flex items-center gap-1.5 text-[12px] font-bold text-amber-700">
-              <AlertTriangle className="h-3.5 w-3.5" />
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {refs
                 ? `核不到的代码引用（${exemption.items.length} 条）`
                 : verdict
                 ? `结论值判定（${exemption.items.length} 项）`
                 : stale ? "反思已过期项" : `未达标验收项（${exemption.items.length} 项）`}
             </div>
-            <ul className="space-y-1">
+            <ul className="space-y-1 min-w-0">
               {exemption.items.map((it, i) => (
-                <li key={i} className="text-[12px] leading-relaxed text-foreground/90">
+                <li key={i} className="text-[12px] leading-relaxed text-foreground/90 break-words [overflow-wrap:anywhere] min-w-0">
                   <XCircle className="h-3.5 w-3.5 inline text-rose-600 mr-1 align-middle" />
                   {it.criterion || it.text || "（条目缺失）"}
                   {it.comment && <span className="text-muted-foreground"> —— {it.comment}</span>}
@@ -110,13 +133,13 @@ export function ReflectionExemptionDialog({
             </ul>
           </div>
           {exemption.suggestions.length > 0 && (
-            <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-1">
+            <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-1 min-w-0">
               <div className="flex items-center gap-1.5 text-[12px] font-semibold text-muted-foreground">
-                <Sparkles className="h-3.5 w-3.5" /> 改进建议
+                <Sparkles className="h-3.5 w-3.5 shrink-0" /> 改进建议
               </div>
-              <ul className="space-y-0.5">
+              <ul className="space-y-0.5 min-w-0">
                 {exemption.suggestions.map((s, i) => (
-                  <li key={i} className="text-[12px] leading-relaxed text-muted-foreground">· {s}</li>
+                  <li key={i} className="text-[12px] leading-relaxed text-muted-foreground break-words [overflow-wrap:anywhere] min-w-0">· {s}</li>
                 ))}
               </ul>
             </div>

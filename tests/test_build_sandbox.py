@@ -138,6 +138,8 @@ def test_status_reports_pending_changes(tmp_path):
     item = st["sandboxes"][0]
     assert item["alive"] is True and item["dirty"] is True
     assert item["base_branch"] == "main" and item["commits_ahead"] == 0
+    # P0：前端据此展示「有未合入改动」与文件数
+    assert item["dirty_files"] == 1 and item["unapplied"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -242,3 +244,267 @@ def test_apply_rev_list_failure_preserves_sandbox(tmp_path):
     assert detail["status"] == "error" and "未销毁" in (detail["reason"] or "")
     assert build_sandbox.Path(meta["path"]).exists(), "副本必须保留"
     assert meta["branch"] in _git(repo, "branch", "--list"), "临时分支必须保留"
+
+
+# ===========================================================================
+# P0（2026-12-19）：不得静默丢弃未合入副本 + 状态可见
+# ===========================================================================
+
+def test_prepare_refuses_to_discard_unapplied_sandbox(tmp_path):
+    """上一轮副本还有未合入改动 → 重跑必须被拦住，改动原样保留（此前被静默 discard）。"""
+    repo = _repo(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    sb = build_sandbox.Path(meta["path"])
+    (sb / "feature.txt").write_text("built\n", encoding="utf-8")
+
+    with pytest.raises(build_sandbox.PendingSandboxError) as ei:
+        build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+
+    pending = ei.value.pending[0]
+    assert pending["codebase_id"] == "codebase:order"
+    assert pending["dirty"] is True
+    assert pending["path"] == meta["path"]
+    # 副本与未合入改动必须原样保留，原工程目录仍不受影响
+    assert (sb / "feature.txt").read_text(encoding="utf-8") == "built\n"
+    assert not (repo / "feature.txt").exists()
+    item = build_sandbox.status("requirements:r1")["sandboxes"][0]
+    assert item["unapplied"] is True and item["dirty_files"] == 1
+
+
+def test_prepare_rebuilds_after_explicit_discard(tmp_path):
+    """显式丢弃后即可重建；新副本是干净的，旧改动不残留。"""
+    repo = _repo(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    (build_sandbox.Path(meta["path"]) / "wip.txt").write_text("w\n", encoding="utf-8")
+
+    build_sandbox.discard_all("requirements:r1", "codebase:order")
+    res = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    meta2 = res["sandboxes"]["codebase:order"]
+    assert meta2["sandboxed"] is True
+    assert (build_sandbox.Path(meta2["path"]) / "app.txt").exists()
+    assert not (build_sandbox.Path(meta2["path"]) / "wip.txt").exists()
+
+
+def test_prepare_recreates_clean_unused_sandbox(tmp_path):
+    """没有改动的旧副本（干净且未领先基线）不需要人工干预，直接重建不算丢数据。"""
+    repo = _repo(tmp_path)
+    build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    res = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    meta = res["sandboxes"]["codebase:order"]
+    assert meta["sandboxed"] is True
+    assert (build_sandbox.Path(meta["path"]) / "app.txt").exists()
+    item = build_sandbox.status("requirements:r1")["sandboxes"][0]
+    assert item["dirty"] is False and item["commits_ahead"] == 0
+    assert item["unapplied"] is False
+
+
+def test_prepare_blocks_commits_ahead_even_if_clean(tmp_path):
+    """副本已提交到临时分支（工作区干净但领先基线）同样属于未合入改动，不能静默丢弃。"""
+    repo = _repo(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    sb = build_sandbox.Path(meta["path"])
+    (sb / "feature.txt").write_text("built\n", encoding="utf-8")
+    _git(sb, "add", ".")
+    _git(sb, "-c", "user.email=t@example.com", "-c", "user.name=tester",
+         "commit", "-qm", "wip")
+
+    with pytest.raises(build_sandbox.PendingSandboxError) as ei:
+        build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    p = ei.value.pending[0]
+    assert p["commits_ahead"] == 1 and p["dirty"] is False
+    assert (sb / "feature.txt").exists()
+
+
+def test_prepare_replace_flag_allows_explicit_override(tmp_path):
+    """只有调用方显式 replace=True（明确知道要放弃改动）才允许覆盖。"""
+    repo = _repo(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    (build_sandbox.Path(meta["path"]) / "wip.txt").write_text("w\n", encoding="utf-8")
+
+    res = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)], replace=True)
+    meta2 = res["sandboxes"]["codebase:order"]
+    assert meta2["sandboxed"] is True
+    assert not (build_sandbox.Path(meta2["path"]) / "wip.txt").exists()
+
+
+def test_orchestrator_pending_sandbox_raises_instead_of_degrade(tmp_path):
+    """有未合入副本时必须中止构建，绝不能降级成直接改真实工程目录。"""
+    repo = _repo(tmp_path)
+    cb = _cb(repo)
+    orch = make_orchestrator([cb])
+    out, _ = asyncio.run(orch._prepare_build_sandbox(REQ, [cb]))
+    sb = build_sandbox.Path(out[0]["local_path"])
+    (sb / "wip.txt").write_text("w\n", encoding="utf-8")
+
+    with pytest.raises(build_sandbox.PendingSandboxError):
+        asyncio.run(orch._prepare_build_sandbox(REQ, [cb]))
+    # 原检出一行不动：既没有被写，也没有被清空
+    assert _git(repo, "status", "--porcelain") == ""
+    assert not (repo / "wip.txt").exists()
+    assert (sb / "wip.txt").exists(), "未合入副本必须保留以便人工合入/丢弃"
+
+
+# ===========================================================================
+# P1（2026-12-19）：副本复用（干净且同基线）+ setup 结果落盘
+# ===========================================================================
+
+def _repo_ignoring(tmp_path, name="order"):
+    repo = _repo(tmp_path, name=name)
+    (repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-qm", "ignore node_modules")
+    return repo
+
+
+def test_prepare_reuses_clean_sandbox_and_keeps_installed_deps(tmp_path):
+    """干净且仍基于同一 HEAD 的副本直接复用：副本内装好的依赖（被 gitignore）不丢。"""
+    repo = _repo_ignoring(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    dep = build_sandbox.Path(meta["path"]) / "node_modules" / "pkg" / "index.js"
+    dep.parent.mkdir(parents=True)
+    dep.write_text("module.exports = 1\n", encoding="utf-8")
+
+    meta2 = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    assert meta2.get("reused") is True
+    assert meta2["path"] == meta["path"]
+    assert dep.exists(), "复用副本必须保留已安装的依赖"
+    assert meta2["created_at"] == meta["created_at"], "复用不重置创建时间"
+    # 原仓库不受影响
+    assert _git(repo, "status", "--porcelain") == ""
+    assert not (repo / "node_modules").exists()
+
+
+def test_prepare_rebuilds_when_base_head_moved(tmp_path):
+    """原仓库前进提交后旧副本基线过期：干净副本删了重建（不丢数据），不复用。"""
+    repo = _repo_ignoring(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    dep = build_sandbox.Path(meta["path"]) / "node_modules" / "x.js"
+    dep.parent.mkdir(parents=True)
+    dep.write_text("x\n", encoding="utf-8")
+    (repo / "next.txt").write_text("n\n", encoding="utf-8")
+    _git(repo, "add", "next.txt")
+    _git(repo, "commit", "-qm", "next")
+
+    meta2 = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    assert not meta2.get("reused")
+    assert meta2["base_head"] != meta["base_head"]
+    assert (build_sandbox.Path(meta2["path"]) / "next.txt").exists(), "重建副本应包含新基线提交"
+    assert not dep.exists(), "基线变化后重新准备依赖"
+
+
+def test_prepare_replace_forces_rebuild_even_if_clean(tmp_path):
+    repo = _repo_ignoring(tmp_path)
+    meta = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    dep = build_sandbox.Path(meta["path"]) / "node_modules" / "x.js"
+    dep.parent.mkdir(parents=True)
+    dep.write_text("x\n", encoding="utf-8")
+    meta2 = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)], replace=True)["sandboxes"]["codebase:order"]
+    assert not meta2.get("reused")
+    assert not dep.exists()
+
+
+def test_record_setup_persists_and_survives_reuse(tmp_path):
+    repo = _repo_ignoring(tmp_path)
+    build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])
+    build_sandbox.record_setup(
+        "requirements:r1", "codebase:order",
+        {"command": "npm ci", "ok": True, "exit_code": 0})
+    item = build_sandbox.status("requirements:r1")["sandboxes"][0]
+    assert item["setup"]["ok"] is True and item["setup"]["command"] == "npm ci"
+
+    meta2 = build_sandbox.prepare_for_build("requirements:r1", [_cb(repo)])["sandboxes"]["codebase:order"]
+    assert meta2.get("reused") is True
+    assert (meta2.get("setup") or {}).get("command") == "npm ci", "复用条目保留上次 setup 结果"
+
+    build_sandbox.discard_all("requirements:r1", "codebase:order")
+    assert build_sandbox.status("requirements:r1")["sandboxes"] == []
+
+
+# ===========================================================================
+# 2026-12-21：构建副本待处理 → 门禁拦截（blocked），不是「运行失败：上游阶段异常」
+# ===========================================================================
+
+def _gate_ctx(orch, *, stage_id="build", stage_mode="shell"):
+    from forge.stage_gates import GateContext
+    return GateContext(
+        orc=orch, requirement_id=REQ, stage_id=stage_id,
+        stage=orch.get_stage(stage_id), stage_mode=stage_mode,
+        shell_cli="codebuddy")
+
+
+def test_pending_for_build_reports_dirty_sandbox_only(tmp_path):
+    repo = _repo(tmp_path)
+    cb = _cb(repo)
+    build_sandbox.prepare_for_build("requirements:r1", [cb])
+    assert build_sandbox.pending_for_build("requirements:r1", [cb]) == []
+    meta = build_sandbox.load_manifest("requirements:r1")["sandboxes"]["codebase:order"]
+    (build_sandbox.Path(meta["path"]) / "wip.txt").write_text("w\n", encoding="utf-8")
+
+    pending = build_sandbox.pending_for_build("requirements:r1", [cb])
+    assert len(pending) == 1
+    assert pending[0]["codebase_id"] == "codebase:order"
+    assert pending[0]["name"] == "订单系统"
+    assert pending[0]["dirty"] is True
+    # 指定别的系统不误报；别的需求不串
+    assert build_sandbox.pending_for_build("requirements:r1", [cb], "codebase:other") == []
+    assert build_sandbox.pending_for_build("requirements:r2", [cb]) == []
+
+
+def test_gate_blocks_pending_sandbox_as_blocked_event(tmp_path):
+    from forge.gate_events import GATE_BLOCK_EVENT_TYPES
+    from forge.stage_gates import _build_sandbox_pending
+
+    repo = _repo(tmp_path)
+    cb = _cb(repo)
+    orch = make_orchestrator([cb])
+    out, _ = asyncio.run(orch._prepare_build_sandbox(REQ, [cb]))
+    sb = build_sandbox.Path(out[0]["local_path"])
+    (sb / "wip.txt").write_text("w\n", encoding="utf-8")
+
+    ev = asyncio.run(_build_sandbox_pending(_gate_ctx(orch)))
+    assert ev is not None
+    assert ev["type"] == "build_sandbox_pending"
+    assert ev["stage"] == "build"
+    assert ev["pending"][0]["name"] == "订单系统"
+    # 文案必须给出口（合入绑定分支 / 丢弃副本）并说明原目录未动
+    assert "合入绑定分支" in ev["message"] and "丢弃副本" in ev["message"]
+    # 归入拦截闭集：走 blocked（不进失败率分母），不是 failed
+    assert ev["type"] in GATE_BLOCK_EVENT_TYPES
+    # 原检出一行不动，未合入副本原样保留
+    assert _git(repo, "status", "--porcelain") == ""
+    assert (sb / "wip.txt").exists()
+
+
+def test_gate_skips_clean_self_mode_and_non_code_stage(tmp_path):
+    from forge.stage_gates import _build_sandbox_pending
+
+    repo = _repo(tmp_path)
+    cb = _cb(repo)
+    orch = make_orchestrator([cb])
+    # 干净副本（已被复用/无条件丢弃）→ 放行
+    out, _ = asyncio.run(orch._prepare_build_sandbox(REQ, [cb]))
+    assert asyncio.run(_build_sandbox_pending(_gate_ctx(orch))) is None
+    # 写脏后：自研模式不经副本、非写码阶段不建副本 → 都不拦；写码 + shell 才拦
+    (build_sandbox.Path(out[0]["local_path"]) / "wip.txt").write_text("w\n", encoding="utf-8")
+    assert asyncio.run(_build_sandbox_pending(_gate_ctx(orch, stage_mode="self"))) is None
+    assert asyncio.run(_build_sandbox_pending(
+        _gate_ctx(orch, stage_id="research"))) is None
+    assert asyncio.run(_build_sandbox_pending(_gate_ctx(orch))) is not None
+
+
+def test_commit_message_uses_requirement_name_and_short_id():
+    """commit 标题统一 `forge:<需求名>.<需求id>`，完整 record id / 触发方式进 body。"""
+    msg = build_sandbox.commit_message(
+        "requirements:40506214", "支付系统后台三方商家参数功能优化",
+        trigger="确认构建合入", stage_label="构建", name="t-payment", branch="yas-master-local")
+    subject, body = msg.split("\n\n", 1)
+    assert subject == "forge:支付系统后台三方商家参数功能优化.40506214"
+    assert "requirements:40506214" in body
+    assert "Trigger: 确认构建合入" in body
+    assert "Stage: 构建" in body
+    assert "Codebase: t-payment" in body
+    assert "Branch: yas-master-local" in body
+    # 需求名里的换行 / 空白不能破坏 git subject
+    msg2 = build_sandbox.commit_message("requirements:r1", "第一行\n第二行")
+    assert "\n" not in msg2.split("\n\n", 1)[0]
+

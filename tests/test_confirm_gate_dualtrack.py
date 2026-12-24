@@ -110,6 +110,17 @@ async def test_reflection_change_invalidates_fingerprint():
     assert gate_input_fingerprint(a, "v1") != gate_input_fingerprint(b, "v1")
 
 
+def test_human_confirmed_change_invalidates_fingerprint():
+    """指纹必须覆盖人工确认痕：模型预勾选条目确认后只追加 human_confirmed_items，
+    draft/confirmed/status 都不变——漏了它，节点判 pending 的旧结论会一直被判
+    「新鲜」，用户确认完仍无限 409（2026-12-22 构建阶段实测）。"""
+    a = {(STAGE, CB): {"status": "draft", "draft_content": "同",
+                       "human_confirmed_items": ["甲"]}}
+    b = {(STAGE, CB): {"status": "draft", "draft_content": "同",
+                       "human_confirmed_items": ["甲", "乙"]}}
+    assert gate_input_fingerprint(a, "v1") != gate_input_fingerprint(b, "v1")
+
+
 @pytest.mark.asyncio
 async def test_pending_override_skips_server_gate(seeded):
     """confirm_stage 传 pending_override={} → 跳过服务端判据（即便服务端判据会拦）。"""

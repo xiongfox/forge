@@ -6,7 +6,7 @@
 import { useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { Undo2, UserRound, Puzzle, Check, Info, RotateCcw, Scale, Sparkles,
-  Plus, FileText, Maximize2, Minimize2 } from "lucide-react";
+  Plus } from "lucide-react";
 import { Button, Badge, SkillPicker } from "./ui";
 import type { StageTemplateEntry, StageTemplatePhaseRoleView, RoleInfo,
   ProviderInfo, StageTemplateExecView } from "../lib/api";

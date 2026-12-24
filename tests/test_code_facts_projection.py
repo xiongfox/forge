@@ -160,6 +160,25 @@ def test_no_budget_keeps_all_items():
     assert "预算上限" not in out
 
 
+def test_budgeted_citable_cap_raised_without_changing_no_budget_path():
+    """P2-⑤：有预算时 ① 层条数上限/配额优先级提高，无预算路径保持旧上限（向后兼容）。
+
+    ① 层被截断会把模型推回凭命名规律编类名；提高有预算路径上限让相关真实类尽量进清单。
+    """
+    many = [_fact(f"F-{i}", f"m/src/main/java/com/x/M{i}Service.java", i + 1,
+                  f"M{i}Service") for i in range(120)]
+    budgeted = render_facts_projection(many, budget_chars=60000)
+    assert budgeted.count("[F-") > 80, "有预算时 ① 层应突破旧的 80 条上限"
+    assert "上下文预算上限" in budgeted or "已达" in budgeted or budgeted.count("[F-") == 120
+    # 无预算路径保持旧的 TIER_ITEM_CAP[TIER_CITABLE]=80，行为不变
+    unbudgeted = render_facts_projection(many, budget_chars=None)
+    assert unbudgeted.count("[F-") == 80
+    # 空层连标题都不输出（硬约束）
+    only_citable = render_facts_projection(many[:2], budget_chars=6000)
+    for head in ("仅证明文件存在", "跨系统契约锚点", "声明为新增"):
+        assert head not in only_citable
+
+
 # ---------------- 4. 摘除与回指 ----------------
 
 def test_strip_removes_whole_block():

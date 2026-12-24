@@ -13,7 +13,7 @@ POST /api/agent/node/heartbeat               心跳 + 续租
 """
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -74,9 +74,12 @@ class AgentClient:
             return None
 
     # ---- 四条通道 ----
-    async def heartbeat(self, capabilities: Dict[str, Any]) -> Dict[str, Any]:
-        out = await self._json("POST", "/api/agent/node/heartbeat",
-                               json={"capabilities": capabilities})
+    async def heartbeat(self, capabilities: Dict[str, Any],
+                        active_task_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"capabilities": capabilities}
+        if active_task_ids is not None:
+            payload["active_task_ids"] = list(active_task_ids)
+        out = await self._json("POST", "/api/agent/node/heartbeat", json=payload)
         return out or {"ok": True}
 
     async def cancel_ack(self, task_id: str) -> None:

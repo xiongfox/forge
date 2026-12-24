@@ -18,15 +18,19 @@ forge 定位为**内网/本机产研工作台**，默认配置面向可信环境
 
 - **认证**：`forge/auth.py` 使用 PBKDF2-SHA256（10 万次迭代）+ 随机盐 + 恒定时间比对；
   会话令牌为 `secrets.token_urlsafe(32)`，存 `sessions` 表，可注销。
-- **密钥**：供应商密钥通过 `.env` 的 `FORGE_LLM_KEY` 等环境变量注入，仓库只保留 `${VAR}` 占位；
-  `.env`（权限 600）已被 `.gitignore` 排除。**切勿**把密钥写入配置字面量或提交历史。
+- **密钥**：供应商密钥可直接在 LLM 配置页粘贴明文，也兼容 `${VAR}` 引用（通过 `.env`
+  的 `FORGE_LLM_KEY` 等环境变量注入，适合部署侧 secret 管理）。`.env`（权限 600）已被
+  `.gitignore` 排除。
   - 供应商配置的事实源是 `providers` 表；`config/providers.yaml` 只是首启种子 + 导出产物。
-    库里的 `api_key` 只接受空串或 `${VAR}` 引用字面量，API 传明文直接 400；
-    仓储层 `db_providers.save_provider()` 还有一道独立拦截（绕过服务层也写不进明文）。
+    `api_key` 可存明文或 `${VAR}` 引用：**LLM 配置页直接粘贴的明文密钥会原样存入
+    `providers` 表并即时生效**；读取接口只回脱敏值（`api_key_masked`），快照不下发密钥。
+    数据库 / 导出产物因此可能包含明文，**请妥善保护数据库备份与 `config/providers.yaml`，
+    不要把含真实密钥的文件提交到版本库**。早期版本自动生成的
+    `${FORGE_PROVIDER_KEY_<NAME>}` 引用仍可解析（`forge/secret_store.py` 保留用于清理旧行）。
   - 插值只有一份实现（`forge/env_expand.py`），后端与 LiteLLM 代理共用，避免两侧解析口径漂移；
-  - 变量未注入时启动阶段会打去重告警；「配了远程地址但密钥为空」的供应商会被点名
+    `${VAR}` 引用未注入时启动阶段会打去重告警；「配了远程地址但密钥为空」的供应商会被点名
     （`llm_client.audit_provider_credentials()`），本机免鉴权后端不误报；
-  - `tests/test_config_security.py` 守卫三件事：配置里不得出现 `sk-` 字面量、
+  - `tests/test_config_security.py` 守卫：代码 / 文档不得出现 `sk-` 字面量、
     引用的环境变量必须在 `.env.example` 声明、占位垃圾值（`xxxxx` / `test`）不得冒充可用配置。
   - **历史提示**：早期提交中曾出现密钥**截断前缀**（完整值从未入库），相关文档已脱敏为 `sk-****`；
     若你在复用该网关，请视为已泄露并轮换。

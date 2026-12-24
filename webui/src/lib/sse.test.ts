@@ -316,4 +316,31 @@ describe("connectStageRun · SSE 生命周期（A6）", () => {
     expect(streamUrls[1]).toContain("after_seq=2");
     expect(h.onChunk.mock.calls.map((c) => c[0]).join("")).toBe("ABC");
   });
+
+  it("build_sandbox_pending：派发到 onBuildSandboxPending 并视为终态（不当失败）", async () => {
+    const fetchMock = taskFetch({
+      stream: () => [{
+        type: "build_sandbox_pending",
+        message: "⛔ 构建副本待处理：上次构建的隔离副本中还有未合入的改动（支付系统）",
+        pending: [{ codebase_id: "codebase:pay", name: "支付系统", dirty: true }],
+      }],
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const onBuildSandboxPending = vi.fn();
+    const h = makeHandlers();
+
+    await connectStageRun({
+      stage: "build", requirementId: "r1",
+      handlers: { ...h, onBuildSandboxPending },
+    });
+
+    expect(onBuildSandboxPending).toHaveBeenCalledTimes(1);
+    expect(onBuildSandboxPending.mock.calls[0][0]).toContain("构建副本待处理");
+    expect(onBuildSandboxPending.mock.calls[0][1]).toEqual([
+      { codebase_id: "codebase:pay", name: "支付系统", dirty: true },
+    ]);
+    // 拦截即终态：不报运行失败、不再续订
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(([u]: any[]) => String(u).includes("/stream?")).length).toBe(1);
+  });
 });

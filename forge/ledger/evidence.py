@@ -17,6 +17,7 @@ OrderCreateReq.java`、`order-core/.../OrderRefundListener.java` 这类**仓库�
   - 判定不再依赖 found>0：写了核不到的引用即臆造，同条另有真路径不构成豁免。
 """
 
+import json
 import logging
 import os
 import re
@@ -211,6 +212,802 @@ def _resolve_file(rel: str, roots: List[Path]) -> Optional[Path]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 外部类（JDK / 第三方依赖 jar）：本地仓库里本就没有定义，不能按「类名不存在」判臆造
+# ---------------------------------------------------------------------------
+# 两层判据（唯一入口 `is_external_class`）：
+#   1) `_EXTERNAL_CLASS_NAMES`：JDK 与工程常见第三方库的类名（小写简单名）——评审 / 设计稿
+#      第一次提到 `Collections.emptyList()` / `StrUtil.isBlank()` 时仓库里未必用过，仍不能算编造；
+#   2) 源码 import 里出现过该简单名：类定义在依赖 jar / 内部框架里（`com.jy.framework.*`），
+#      本地没有同名 .java 文件是常态（`BeanCopyUtil` / `InjectNameUtil` 就是这种）。
+# 边界：只豁免「按类名提及、无仓库内路径」的引用；若给外部类编了仓库内路径 / 行号，
+# 路径与行号层仍按假路径处理——那才是真正可证伪的编造。
+_EXTERNAL_CLASS_NAMES = frozenset("""
+    # java.lang
+    string object integer long short byte boolean character double float number math system
+    thread runnable exception runtimeexception throwable error class enum void stringbuilder
+    stringbuffer charsequence iterable comparable cloneable process processbuilder override
+    deprecated suppresswarnings functionalinterface safevarargs nullpointerexception
+    illegalargumentexception illegalstateexception unsupportedoperationexception
+    classcastexception numberformatexception indexoutofboundsexception
+    arrayindexoutofboundsexception interruptedexception securityexception stacktraceelement
+    # java.util
+    collections arrays objects optional optionalint optionallong optionaldouble list arraylist
+    linkedlist vector stack map hashmap linkedhashmap treemap concurrenthashmap
+    concurrenthashset weakhashmap identityhashmap enummap set hashset linkedhashset treeset
+    sortedset navigableset queue deque arraydeque priorityqueue collection iterator
+    listiterator comparator uuid date calendar gregoriancalendar locale timezone currency timer
+    timertask random scanner properties stringtokenizer bitset base64
+    # java.util.concurrent / function / stream / regex
+    executorservice executors scheduledexecutorservice completablefuture future callable
+    countdownlatch cyclicbarrier semaphore timeunit blockingqueue arrayblockingqueue
+    linkedblockingqueue concurrentmap copyonwritearraylist copyonwritearrayset
+    threadlocalrandom atomicinteger atomiclong atomicboolean atomicreference reentrantlock lock
+    readwritelock condition function supplier consumer biconsumer predicate bipredicate
+    bifunction unaryoperator binaryoperator intfunction longfunction tointfunction
+    tolongfunction collectors stream intstream longstream doublestream pattern matcher
+    matchresult
+    # java.time / java.math
+    localdate localdatetime localtime instant duration period zoneid zoneoffset zoneddatetime
+    datetimeformatter dayofweek month bigdecimal biginteger roundingmode mathcontext
+    # java.io / java.nio / java.net / java.text / java.security / java.lang.reflect
+    path paths files standardopenoption bytebuffer charbuffer file inputstream outputstream
+    reader writer bufferedreader bufferedwriter inputstreamreader outputstreamwriter
+    fileinputstream fileoutputstream filereader filewriter printwriter printstream
+    bytearrayinputstream bytearrayoutputstream stringreader stringwriter ioexception
+    filenotfoundexception eofexception unsupportedencodingexception closeable serializable
+    charset standardcharsets url uri urisyntaxexception malformedurlexception urlencoder
+    urldecoder inetaddress httpurlconnection urlconnection socket serversocket socketexception
+    urls httpclient httprequest httpresponse simpledateformat dateformat decimalformat
+    numberformat parseexception messageformat collator messagedigest securerandom
+    nosuchalgorithmexception key keypair keyfactory privatekey publickey signature
+    invalidkeyexception signatureexception method field constructor
+    invocationtargetexception illegalaccessexception parameter modifier proxy invocationhandler
+    # javax / servlet / validation
+    httpservletrequest httpservletresponse servletrequest servletresponse servletcontext
+    notnull notblank notempty size min max valid validated email length range decimalmin
+    decimalmax asserttrue assertfalse positive positiveorzero negative negativeorzero future
+    past constraint constraintvalidator
+    # fastjson / jackson / gson
+    json jsonobject jsonarray serializerfeature typereference jsonfield objectmapper jsonnode
+    objectnode arraynode jsonserializer jsondeserializer jsonproperty jsonignore jsonformat
+    jsoninclude gson jsonelement jsonparser gsonbuilder jsonprimitive
+    # hutool
+    strutil beanutil collutil maputil listutil setutil dateutil objectutil jsonutil convert
+    idutil randomutil reflectutil classutil asserts validator numberutil fileutil ioutil
+    digestutil xmlutil regexutil urlutil htmlutil secureutil hexutil arrayutil iteratorutil
+    annotationutil fieldutil methodutil localdatetimeutil datepattern
+    # apache commons / guava
+    stringutils collectionutils objectutils numberutils arrayutils dateutils fileutils ioutils
+    randomstringutils digestutils pair triple stringescapeutils systemutils classutils
+    methodutils fieldutils constructorutils typeutils lists maps sets preconditions strings
+    joiner splitter charmatcher stopwatch moreobjects comparisonchain caseformat immutablelist
+    immutablemap immutableset
+    # spring / lombok / mybatis / logging / common web & mq
+    filecopyutils streamutils reflectionutils assertion antpathmatcher pathmatcher
+    applicationcontext autowired service component controller restcontroller repository
+    configuration bean value qualifier primary scope lazy requestmapping getmapping postmapping
+    putmapping deletemapping patchmapping requestbody responsebody requestparam pathvariable
+    requestheader cookievalue modelattribute transactional async enableasync scheduled
+    enablescheduling cacheable cacheevict cacheput enablecaching resttemplate webclient
+    httpheaders httpentity httpmethod httpstatus responseentity mediatype multivaluemap
+    linkedmultivaluemap uricomponentsbuilder feignclient requestline feignexception
+    requestinterceptor slf4j logger loggerfactory log logfactory log4j log4j2
+    getter setter data builder noargsconstructor allargsconstructor requiredargsconstructor
+    equalsandhashcode tostring accessors
+    sqlsession sqlsessionfactory sqlsessiontemplate basemapper ipage pages querywrapper
+    updatewrapper wrappers lambdaquerywrapper lambdaupdatewrapper idtype fieldfill tableschema
+    tableid tablefield tablename
+    rabbitTemplate amqptemplate queue exchange binding kafkatemplate kafkalistener
+    producerrecord consumerrecord consumerconfig producerconfig
+""".split())
+# 其他语言的 stdlib / 常见第三方库导出名（按原大小写书写，下面统一 lower 查表）。
+# 判据不按「当前仓库是什么语言」分库——同一份设计/审查稿可能同时提到 Python、TS、Go 的
+# 依赖（微服务仓库常见多语言），只要名字不是本仓库里真实存在的定义就按外部依赖放行。
+_OTHER_EXTERNAL_NAMES = frozenset("""
+    # python builtins / typing / exceptions
+    str int float bool bytes bytearray complex list dict set tuple frozenset object type range slice
+    property classmethod staticmethod super repr hash id len iter next abs all any sum min max sorted
+    reversed round pow divmod enumerate zip map filter callable isinstance issubclass hasattr getattr
+    setattr delattr format eval exec vars dir globals locals
+    exception baseexception valueerror typeerror keyerror indexerror runtimeerror attributeerror
+    importerror modulenotfounderror oserror ioerror filenotfounderror stopiteration zerodivisionerror
+    notimplementederror notimplemented assertionerror permissionerror timeouterror connectionerror
+    lookuperror nameerror unboundlocalerror memoryerror recursionerror overflowerror exceptiongroup
+    optional union any literal final classvar sequence mapping iterable iterator generator awaitable
+    coroutine asynciterator asyncgenerator
+    # python stdlib modules / classes
+    os sys re json math random datetime time collections itertools functools pathlib logging typing
+    dataclasses enum abc copy uuid hashlib base64 io string textwrap struct subprocess threading
+    multiprocessing asyncio queue socket ssl http urllib email smtplib csv configparser argparse
+    shutil tempfile glob fnmatch stat platform warnings traceback inspect importlib contextlib
+    operator decimal fractions statistics secrets hmac html xml unittest sqlite3
+    timedelta date timezone defaultdict counter ordereddict deque namedtuple partial lru_cache
+    stringio bytesio fileinput elementtree
+    # python common third-party packages
+    requests httpx aiohttp flask blueprint django fastapi starlette uvicorn pydantic sqlalchemy
+    sqlmodel sessionmaker declarativebase pymysql psycopg2 asyncpg pymongo redis celery kafka
+    confluent_kafka pika aio_pika grpc protobuf marshmallow tornado pytest pandas numpy scipy
+    matplotlib pyplot torch tensorflow keras sklearn cv2 pil image bs4 lxml openpyxl xlsxwriter
+    docx pptx jwt jose yaml ruamel pyyaml loguru dotenv attrs jinja2 werkzeug gunicorn gevent
+    eventlet websockets socketio openai anthropic langchain transformers faker
+    # python common exported classes / symbols
+    response jsonresponse request apirouter depends httpexception basemodel field fieldinfo
+    configdict rootmodel validator modelvalidator mapped relationship column integer boolean text
+    func select insert update delete and_ or_ dataframe series ndarray tensor dataset dataloader
+    optimizer layer
+    # js / ts globals & node builtins
+    console window document navigator location history screen alert confirm prompt settimeout
+    setinterval cleartimeout clearinterval requestanimationframe cancelanimationframe fetch
+    xmlhttprequest websocket eventsource localstorage sessionstorage indexeddb url urlsearchparams
+    headers request response formdata blob file filereader abortcontroller abortsignal textencoder
+    textdecoder crypto performance process global buffer promise object array string number boolean
+    symbol map set weakmap weakset regexp error typeerror rangeerror syntaxerror function proxy
+    reflect json math date intl bigint parseint parsefloat isnan isfinite eval require module exports
+    __dirname __filename fs path util events stream zlib child_process net tls dns assert querystring
+    readline worker_threads cluster vm repl timers
+    # js / ts common frameworks & libraries
+    react reactdom next vue vuxt reactrouter pinia redux zustand mobx axios lodash dayjs moment antd
+    element_plus elementui express koa fastify nestjs vitest jest mocha chai sinon webpack vite
+    rollup esbuild babel typescript eslint prettier tailwindcss classnames qs uuid nanoid bcrypt
+    jsonwebtoken cors helmet morgan body_parser cookie_parser socketio ws graphql apollo prisma
+    prismaclient mongoose sequelize typeorm rxjs immer zod yup chalk commander inquirer ora globby
+    cheerio puppeteer playwright jsdom tslib
+    # js / ts hooks & framework symbols
+    usestate useeffect usememo usecallback useref usecontext usereducer uselayouteffect
+    useimperativehandle usedebugvalue useid usetransition usedeferredvalue usesyncexternalstore
+    userouter useparams usesearchparams usepathname usenavigate uselocation usedispatch
+    useselector usestore useform usequery usemutation usetranslation usetheme usewindowsize
+    uselocalstorage nextrequest nextresponse nextconfig nextrouter nextlink nextimage ref computed
+    watch reactive readonly provide inject defineprops defineemits defineexpose onmounted onunmounted
+    # go builtins & stdlib packages
+    len cap make new append copy delete panic recover print println close complex real imag int int8
+    int16 int32 int64 uint uint8 uint16 uint32 uint64 uintptr float32 float64 complex64 complex128
+    byte rune iota nil fmt strings strconv errors io ioutil bufio bytes context sync atomic http
+    https csv sql driver database filepath regexp sort rand reflect runtime testing log slog flag
+    encoding hex sha1 sha256 md5 tls x509 rpc exec signal syscall unsafe embed slices maps cmp iter
+    # go common third-party packages / symbols
+    gin echo fiber mux chi gorm sqlx viper cobra pflag zap logrus zerolog testify squirrel sarama
+    confluent pulsar rabbitmq amqp gorilla casbin validator
+    # c# / .net
+    system task dictionary ienumerable iqueryable linq stringbuilder timespan guid int32 double
+    decimal nullable action httpclient httprequest httprequestmessage httpresponsemessage ilogger
+    iloggerfactory iconfiguration iserviceprovider cancellationtoken jsonconvert jobject jtoken
+    jsonproperty jsonignore jsonnamingpolicy jsonserializer jsonserializeroptions newtonsoft
+    datatable dataset sqlconnection sqlcommand entityframework dbcontext dbset concurrent generic
+    collections aspnetcore mvc
+    # rust std / common crates
+    std core alloc vec hashmap hashset option result box rc arc refcell cell mutex rwlock iterator
+    clone debug default partialeq eq hash ord send from into asref display macro println writeln
+    tokio serde serialize deserialize anyhow thiserror async_trait lazy_static chrono reqwest
+    # php / ruby / c / c++
+    pdo stdclass generator closure arrayobject splobjectstorage illuminate laravel carbon symfony
+    yaml logger kernel rails activerecord vector unordered_map unordered_set queue stack pair shared_ptr
+    unique_ptr weak_ptr ostream istream cout cerr endl printf malloc free memcpy memset strlen strcpy
+    strcmp size_t uint32_t int32_t int64_t uint64_t
+""".split())
+_EXTERNAL_CLASS_NAMES = frozenset(
+    x.lower() for x in (set(_EXTERNAL_CLASS_NAMES) | set(_OTHER_EXTERNAL_NAMES)))
+
+# ---------------------------------------------------------------------------
+# 依赖证据扫描：语言无关的「这个标识符是不是外部依赖」
+#
+# 只读绑定库自己的源码与包清单，不扫正文 / 注释里的猜测：
+#   - Java/Kotlin/Scala/Groovy：import a.b.C → 外部类名 C（static import 取大写段）；
+#   - Python：import a.b as c / from a.b import X as Y → 模块名 a、全模块路径、别名 c、
+#     X / Y；相对导入（.x）与仓库里已有同名模块的导入算本地，不进外部集合；
+#   - JS/TS：import X, { a as b } from 'pkg' / require / 动态 import → 包名、默认/命名/命名
+#     空间别名；相对路径与 @/ ~/ # 别名算本地；另读 package.json 依赖；
+#   - Go：import alias "path" → 包别名 / 路径末段；go.mod module 前缀下的导入算本地；
+#     go.mod require 的依赖也计入；
+#   - Rust：use std::collections::{HashMap, HashSet} → 根 crate / 别名；crate/self/super 算本地；
+#   - C#：using System.Text / using static ... → 命名空间段；PHP / Ruby / C/C++ 同理；
+#   - requirements*.txt / pyproject.toml / Cargo.toml → 声明过的依赖包名。
+# 同时收集 `defined`：仓库源码里真实定义的类型 / 函数名（Python 类埋在 snake_case 文件里、
+# TS 一个文件多个类、Go 一个包多个文件——只按文件名词干匹配会把这些本地符号误判成臆造）。
+# 缓存 root → {names, defined}，与 `_INDEX_CACHE` 同生命周期（`invalidate_bindings` 清理）。
+# ---------------------------------------------------------------------------
+_DEP_SKIP_DIRS = frozenset({
+    ".git", "node_modules", "bower_components", "vendor", "target", "build", "dist", "out",
+    ".idea", ".vscode", ".venv", "venv", "env", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".next", ".nuxt", ".tox", "site-packages", ".gradle", ".yarn", "coverage", ".cache", "obj",
+    "pods", ".eggs",
+})
+_DEP_SRC_EXTS = frozenset({
+    "java", "kt", "kts", "scala", "groovy",
+    "py", "pyi",
+    "ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte",
+    "go", "rs", "cs", "php", "rb",
+    "c", "cc", "cpp", "cxx", "h", "hpp",
+})
+_MAX_DEP_SCAN_BYTES = 1_048_576
+
+_JAVA_IMPORT_RE = re.compile(
+    r"^[ \t]*import[ \t]+(?:static[ \t]+)?([\w.*]+)(?:[ \t]+as[ \t]+(\w+))?", re.M)
+_JAVA_DEF_RE = re.compile(
+    r"\b(?:class|interface|enum|record|object|trait|typealias)[ \t]+([A-Za-z_]\w*)")
+_PY_FROM_RE = re.compile(
+    r"^[ \t]*from[ \t]+(\.*[\w.]*)[ \t]+import[ \t]*(?:\(([^)]*)\)|([^\n#]+))", re.M | re.S)
+_PY_IMPORT_RE = re.compile(r"^[ \t]*import[ \t]+([^\n#]+)", re.M)
+# 只收 class 定义进 defined：方法名（def create）不是「类/类型存在」的证据，否则虚构的
+# `Create` 类会被同名方法误放行；Python 函数名是 snake_case，本来也不会按类名引用。
+_PY_DEF_RE = re.compile(r"^[ \t]*class[ \t]+([A-Za-z_]\w*)", re.M)
+_JS_IMPORT_FROM_RE = re.compile(
+    r"\bimport[ \t]+(?:type[ \t]+)?([^;'\"()]{0,400}?)[ \t]+from[ \t]*['\"]([^'\"]+)['\"]",
+    re.S)
+_JS_IMPORT_BARE_RE = re.compile(r"\bimport[ \t]*['\"]([^'\"]+)['\"]")
+_JS_EXPORT_FROM_RE = re.compile(
+    r"\bexport[ \t]+(?:type[ \t]+)?(\{[^}]{0,400}\}|\*)[ \t]+from[ \t]*['\"]([^'\"]+)['\"]")
+_JS_REQUIRE_ASSIGN_RE = re.compile(
+    r"\b(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*|\{[^}]{0,300}\})[ \t]*=[ \t]*"
+    r"require\([ \t]*['\"]([^'\"]+)['\"][ \t]*\)")
+_JS_REQUIRE_BARE_RE = re.compile(r"\brequire\([ \t]*['\"]([^'\"]+)['\"][ \t]*\)")
+_JS_DYN_IMPORT_RE = re.compile(r"\bimport\([ \t]*['\"]([^'\"]+)['\"][ \t]*\)")
+_JS_DEF_RE = re.compile(
+    r"\b(?:export[ \t]+)?(?:default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?"
+    r"(?:class|interface|enum|namespace|type)[ \t]+([A-Za-z_$][\w$]*)"
+    r"|\b(?:export[ \t]+)?(?:async[ \t]+)?function[ \t]*\*?[ \t]*([A-Za-z_$][\w$]*)"
+    r"|\b(?:export[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][\w$]*)[ \t]*=")
+_GO_IMPORT_SINGLE_RE = re.compile(
+    r'^[ \t]*import[ \t]+(?:(?:[A-Za-z_]\w*|\.|_)[ \t]+)?"([^"]+)"', re.M)
+_GO_IMPORT_BLOCK_RE = re.compile(r"^[ \t]*import[ \t]*\(([^)]*)\)", re.M | re.S)
+_GO_IMPORT_SPEC_RE = re.compile(r'(?:([A-Za-z_]\w*|\.|_)[ \t]+)?"([^"]+)"')
+_GO_MODULE_RE = re.compile(r"^[ \t]*module[ \t]+(\S+)", re.M)
+_GO_DEF_RE = re.compile(r"^[ \t]*type[ \t]+([A-Za-z_]\w*)(?:[ \t]|$)", re.M)
+_RS_USE_RE = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use[ \t]+([^;]+);", re.M)
+_RS_EXTERN_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?extern[ \t]+crate[ \t]+(\w+)[ \t]*;", re.M)
+_RS_DEF_RE = re.compile(
+    r"^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?(?:struct|enum|trait|union|type|fn|mod|const|static)"
+    r"[ \t]+([A-Za-z_]\w*)", re.M)
+_CS_USING_RE = re.compile(
+    r"^[ \t]*(?:global[ \t]+)?using[ \t]+(?:static[ \t]+)?(?:([A-Za-z_]\w*)[ \t]*=[ \t]*)?"
+    r"([\w.]+)[ \t]*;", re.M)
+_CS_DEF_RE = re.compile(r"\b(?:class|interface|struct|enum|record)[ \t]+([A-Za-z_]\w*)")
+_PHP_USE_RE = re.compile(
+    r"^[ \t]*use[ \t]+(?:function[ \t]+|const[ \t]+)?([\w\\]+)[ \t]*(?:as[ \t]+(\w+))?[ \t]*;",
+    re.M)
+_PHP_DEF_RE = re.compile(
+    r"\b(?:class|interface|trait|enum|function)[ \t]+([A-Za-z_]\w*)")
+_RB_REQUIRE_RE = re.compile(
+    r"^[ \t]*require(?:_relative)?[ \t]*\(?[ \t]*['\"]([^'\"]+)['\"]", re.M)
+_RB_DEF_RE = re.compile(r"^[ \t]*(?:class|module|def)[ \t]+([A-Za-z_]\w*)", re.M)
+_C_INCLUDE_RE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*[<"]([^>"]+)[>"]', re.M)
+_C_DEF_RE = re.compile(r"\b(?:class|struct|enum|namespace|union)[ \t]+([A-Za-z_]\w*)")
+# 仓库源码里实际「按名使用」过的符号（`XxxUtil.doIt` / `new XxxHandler()`）：即使没有 import
+# （同包类、通配符导入、框架全局注入、Lombok 等），也证明这个名字在本仓库语境里是真实存在
+# 的依赖，不是产出模型编造的。用户代码里只存在于注释/字符串时命中概率很低。
+_REPO_QUALIFIED_HEAD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*)\s*(?:\.|::)")
+_REPO_NEW_RE = re.compile(r"\bnew[ \t]+([A-Z][A-Za-z0-9_]*)")
+
+# root(绝对路径) → {"names": 外部依赖名集合, "defined": 仓库内定义名集合}。与 `_INDEX_CACHE`
+# 同生命周期；`repo_imported_classes` / `repo_defined_names` 都从这里取。
+_IMPORT_CACHE: Dict[str, Dict[str, Set[str]]] = {}
+
+
+def _js_spec_root(spec: str) -> str:
+    """JS 模块说明符 → 外部包根名；相对路径 / `@/` 等本地别名返回空串。"""
+    s = (spec or "").strip()
+    if not s or s.startswith((".", "/", "@/", "~/", "#")):
+        return ""
+    if s.startswith("node:"):
+        s = s[5:]
+    # 子路径导入（lodash/get、next/server）只取包根；scoped 包保留 @scope/name
+    parts = s.split("/")
+    if s.startswith("@") and len(parts) >= 2:
+        return "/".join(parts[:2]).lower()
+    return parts[0].lower()
+
+
+def _js_clause_names(clause: str) -> Set[str]:
+    """`import X, { a as b } from` / `const { a } = require()` 的导入子句 → 本地别名。"""
+    out: Set[str] = set()
+    c = clause or ""
+    for m in re.finditer(r"\*\s+as\s+([A-Za-z_$][\w$]*)", c):
+        out.add(m.group(1).lower())
+    for m in re.finditer(r"\{([^}]*)\}", c):
+        for item in m.group(1).split(","):
+            item = item.strip()
+            if item.startswith("type "):
+                item = item[5:].strip()
+            mm = re.match(r"([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?", item)
+            if mm:
+                out.add(mm.group(1).lower())
+                if mm.group(2):
+                    out.add(mm.group(2).lower())
+    head = re.sub(r"\{[^}]*\}|\*\s+as\s+[\w$]+", " ", c)
+    for m in re.finditer(r"\b([A-Za-z_$][\w$]*)\b", head):
+        if m.group(1) not in ("type", "from", "as", "default"):
+            out.add(m.group(1).lower())
+    return out
+
+
+def _scan_python(text: str, py_local: Set[str]) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _PY_DEF_RE.finditer(text)}
+    for m in _PY_FROM_RE.finditer(text):
+        raw_mod = (m.group(1) or "").strip()
+        body = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        if not raw_mod or raw_mod.startswith(".") or raw_mod == "__future__":
+            continue        # 相对导入 / future：仓库内语义，不算外部依赖
+        root = raw_mod.split(".", 1)[0]
+        if root in py_local:
+            continue        # 仓库里已有同名模块/包：本地导入
+        names.add(root.lower())
+        names.add(raw_mod.lower())
+        body = re.sub(r"\\\s*\n", " ", body)
+        for raw in body.split(","):
+            raw = raw.split("#", 1)[0].strip().strip("()")
+            if not raw or raw == "*":
+                continue
+            mm = re.match(r"([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?", raw)
+            if mm:
+                names.add(mm.group(1).lower())
+                if mm.group(2):
+                    names.add(mm.group(2).lower())
+    for m in _PY_IMPORT_RE.finditer(text):
+        body = re.sub(r"\\\s*\n", " ", m.group(1) or "").split("#", 1)[0]
+        for raw in body.split(","):
+            raw = raw.strip()
+            if not raw:
+                continue
+            mm = re.match(r"([A-Za-z_][\w.]*)(?:\s+as\s+([A-Za-z_]\w*))?", raw)
+            if not mm:
+                continue
+            mod = mm.group(1)
+            if mod.split(".", 1)[0] in py_local:
+                continue
+            names.add(mod.lower())
+            names.add(mod.split(".", 1)[0].lower())
+            if mm.group(2):
+                names.add(mm.group(2).lower())
+    return names, defined
+
+
+def _scan_js(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined: Set[str] = set()
+    for m in _JS_DEF_RE.finditer(text):
+        for g in m.groups():
+            if g:
+                defined.add(g.lower())
+    for m in _JS_IMPORT_FROM_RE.finditer(text):
+        pkg = _js_spec_root(m.group(2) or "")
+        if not pkg:
+            continue
+        names.add(pkg)
+        names |= _js_clause_names(m.group(1) or "")
+    for m in _JS_IMPORT_BARE_RE.finditer(text):
+        pkg = _js_spec_root(m.group(1) or "")
+        if pkg:
+            names.add(pkg)
+    for m in _JS_EXPORT_FROM_RE.finditer(text):
+        pkg = _js_spec_root(m.group(2) or "")
+        if not pkg:
+            continue
+        names.add(pkg)
+        if (m.group(1) or "").startswith("{"):
+            names |= _js_clause_names(m.group(1) or "")
+    for m in _JS_REQUIRE_ASSIGN_RE.finditer(text):
+        pkg = _js_spec_root(m.group(2) or "")
+        if not pkg:
+            continue
+        names.add(pkg)
+        lhs = (m.group(1) or "").strip()
+        if lhs.startswith("{"):
+            names |= _js_clause_names(lhs)
+        elif re.fullmatch(r"[A-Za-z_$][\w$]*", lhs):
+            names.add(lhs.lower())
+    for rx in (_JS_REQUIRE_BARE_RE, _JS_DYN_IMPORT_RE):
+        for m in rx.finditer(text):
+            pkg = _js_spec_root(m.group(1) or "")
+            if pkg:
+                names.add(pkg)
+    return names, defined
+
+
+def _go_pkg_ident(path: str) -> str:
+    seg = (path or "").rstrip("/").rsplit("/", 1)[-1]
+    seg = re.sub(r"\.v\d+$", "", seg)
+    return seg.lower()
+
+
+def _scan_go(text: str, module: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined: Set[str] = set()
+    for m in _GO_DEF_RE.finditer(text):
+        for g in m.groups():
+            if g:
+                defined.add(g.lower())
+    specs = [(None, m.group(1)) for m in _GO_IMPORT_SINGLE_RE.finditer(text)]
+    for blk in _GO_IMPORT_BLOCK_RE.finditer(text):
+        specs += [(m.group(1), m.group(2))
+                  for m in _GO_IMPORT_SPEC_RE.finditer(blk.group(1) or "")]
+    for alias, path in specs:
+        if not path or path.startswith("."):
+            continue
+        if module and (path == module or path.startswith(module + "/")):
+            continue        # 本模块内的包：本地代码
+        names.add(path.lower())
+        if alias and alias not in (".", "_"):
+            names.add(alias.lower())
+        else:
+            ident = _go_pkg_ident(path)
+            if ident:
+                names.add(ident)
+        seg = path.rsplit("/", 1)[-1]
+        if seg:
+            names.add(seg.lower())
+    return names, defined
+
+
+def _scan_rust(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _RS_DEF_RE.finditer(text)}
+    for m in _RS_EXTERN_RE.finditer(text):
+        names.add(m.group(1).lower())
+    for m in _RS_USE_RE.finditer(text):
+        node = (m.group(1) or "").strip()
+        if not node or node.startswith(("crate::", "self::", "super::")):
+            continue
+        alias = ""
+        ma = re.search(r"\s+as\s+([A-Za-z_]\w*)$", node)
+        if ma:
+            alias = ma.group(1)
+            node = node[:ma.start()]
+        root = re.split(r"::|\{", node, 1)[0].strip()
+        if root:
+            names.add(root.lower())
+        for tok in re.findall(r"\b([A-Za-z_]\w*)\b", node):
+            if tok not in ("as", "crate", "self", "super", "use", "pub", "type"):
+                names.add(tok.lower())
+        if alias:
+            names.add(alias.lower())
+    return names, defined
+
+
+def _scan_csharp(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _CS_DEF_RE.finditer(text)}
+    for m in _CS_USING_RE.finditer(text):
+        alias, target = (m.group(1) or "").strip(), (m.group(2) or "").strip()
+        if not target:
+            continue
+        names.add(target.lower())
+        for seg in target.split("."):
+            names.add(seg.lower())
+        if alias:
+            names.add(alias.lower())
+    return names, defined
+
+
+def _scan_php(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _PHP_DEF_RE.finditer(text)}
+    for m in _PHP_USE_RE.finditer(text):
+        target = (m.group(1) or "").strip().replace("\\", ".")
+        if not target:
+            continue
+        names.add(target.lower())
+        names.add(target.rsplit(".", 1)[-1].lower())
+        if m.group(2):
+            names.add(m.group(2).lower())
+    return names, defined
+
+
+def _scan_ruby(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _RB_DEF_RE.finditer(text)}
+    for m in _RB_REQUIRE_RE.finditer(text):
+        path = (m.group(1) or "").strip()
+        if not path or path.startswith((".", "/")):
+            continue
+        names.add(path.lower())
+        names.add(path.rsplit("/", 1)[-1].lower())
+    return names, defined
+
+
+def _scan_cpp(text: str) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined = {m.group(1).lower() for m in _C_DEF_RE.finditer(text)}
+    for m in _C_INCLUDE_RE.finditer(text):
+        inc = (m.group(1) or "").strip()
+        if not inc or inc.startswith((".", "/")):
+            continue
+        base = inc.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if base:
+            names.add(base.lower())
+    return names, defined
+
+
+def _py_local_modules(files: List[Tuple[str, Path, str]]) -> Set[str]:
+    """仓库里已有的 Python 模块 / 包名（小写）：用来区分本地导入与外部依赖。"""
+    out: Set[str] = set()
+    for low_rel, _fp, ext in files:
+        if ext not in ("py", "pyi"):
+            continue
+        parts = low_rel.split("/")
+        for p in parts[:-1]:
+            out.add(p)
+        stem = parts[-1].rsplit(".", 1)[0]
+        out.add(stem)
+    return out
+
+
+def _manifest_names(files: List[Tuple[str, Path, str]], go_module: str) -> Set[str]:
+    """解析包清单（package.json / requirements*.txt / pyproject.toml / go.mod / Cargo.toml）。"""
+    out: Set[str] = set()
+
+    def add_pkg(raw: str) -> None:
+        pkg = (raw or "").strip().strip("',\"").split(";", 1)[0].split("[", 1)[0].strip().lower()
+        if not pkg or pkg.startswith(("-", ".", "#", "http:", "https:", "git+", "file:",
+                                      "workspace:", "node_modules/")):
+            return
+        out.add(pkg)
+        out.add(pkg.replace("-", "_"))
+        base = pkg.rsplit("/", 1)[-1]
+        if base and base != pkg:
+            out.add(base)
+
+    for low_rel, fp, ext in files:
+        base = low_rel.rsplit("/", 1)[-1]
+        if base == "package.json":
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for sec in ("dependencies", "devDependencies", "peerDependencies",
+                        "optionalDependencies"):
+                deps = data.get(sec)
+                if isinstance(deps, dict):
+                    for k in deps:
+                        pkg = _js_spec_root(str(k))
+                        if pkg:
+                            out.add(pkg)
+                            out.add(pkg.rsplit("/", 1)[-1])
+                            out.add(pkg.replace("-", "_"))
+        elif base.startswith("requirements") and base.endswith(".txt"):
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for raw in text.splitlines():
+                line = raw.strip()
+                if not line or line.startswith(("-", "#", ".")):
+                    continue
+                mm = re.match(r"([A-Za-z0-9][A-Za-z0-9_.\-]*)", line)
+                if mm:
+                    add_pkg(mm.group(1))
+        elif base == "pyproject.toml":
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            for m in re.finditer(
+                    r'^\s*["\']([A-Za-z][\w.-]*)(?:\[[^\]]*\])?'
+                    r'(?:[<>=!~;\s][^"\']*)?["\']', text, re.M):
+                add_pkg(m.group(1))
+            cur = ""
+            for raw in text.splitlines():
+                s = raw.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    cur = s.strip("[]")
+                    continue
+                if "dependencies" in cur:
+                    mm = re.match(r"([A-Za-z][\w.-]*)\s*=", s)
+                    if mm:
+                        add_pkg(mm.group(1))
+        elif base == "go.mod":
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            in_block = False
+            for raw in text.splitlines():
+                s = raw.strip()
+                if s.startswith("require ("):
+                    in_block = True
+                    continue
+                if in_block and s == ")":
+                    in_block = False
+                    continue
+                mm = None
+                if in_block:
+                    mm = re.match(r"(\S+)\s+v[\w.\-+]+", s)
+                elif s.startswith("require "):
+                    mm = re.match(r"require\s+(\S+)\s+v[\w.\-+]+", s)
+                if mm:
+                    pkg = mm.group(1)
+                    if go_module and (pkg == go_module or pkg.startswith(go_module + "/")):
+                        continue
+                    out.add(pkg.lower())
+                    out.add(_go_pkg_ident(pkg))
+        elif base == "Cargo.toml":
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            cur = ""
+            for raw in text.splitlines():
+                s = raw.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    cur = s.strip("[]").strip()
+                    continue
+                if cur.endswith("dependencies"):
+                    mm = re.match(r"([A-Za-z0-9_-]+)\s*=", s)
+                    if mm and mm.group(1) not in ("version", "features", "default-features",
+                                                  "optional", "path", "git", "package"):
+                        add_pkg(mm.group(1))
+    return out
+
+
+def _build_external_index(root: Path) -> Dict[str, Set[str]]:
+    """扫一个绑定库：返回 `{"names": 外部依赖名, "defined": 仓库内定义的类型/函数名}`。"""
+    names: Set[str] = set()
+    defined: Set[str] = set()
+    fmap = _file_map(root)
+    files: List[Tuple[str, Path, str]] = []
+    for low_rel, fp in fmap.items():
+        parts = low_rel.split("/")
+        if any(p in _DEP_SKIP_DIRS for p in parts[:-1]):
+            continue
+        ext = parts[-1].rsplit(".", 1)[-1] if "." in parts[-1] else ""
+        files.append((low_rel, fp, ext))
+
+    py_local = _py_local_modules(files)
+    go_module = ""
+    gomod_fp = fmap.get("go.mod")
+    if gomod_fp is not None:
+        try:
+            m = _GO_MODULE_RE.search(gomod_fp.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                go_module = m.group(1).strip()
+        except Exception:
+            go_module = ""
+    names |= _manifest_names(files, go_module)
+
+    for _low_rel, fp, ext in files:
+        if ext not in _DEP_SRC_EXTS:
+            continue
+        try:
+            if fp.stat().st_size > _MAX_DEP_SCAN_BYTES:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        for m in _REPO_QUALIFIED_HEAD_RE.finditer(text):
+            names.add(m.group(1).lower())
+        for m in _REPO_NEW_RE.finditer(text):
+            names.add(m.group(1).lower())
+        if ext in ("java", "kt", "kts", "scala", "groovy"):
+            for m in _JAVA_IMPORT_RE.finditer(text):
+                target = (m.group(1) or "").strip()
+                if not target or target.endswith(".*"):
+                    continue
+                for seg in target.split("."):
+                    if seg[:1].isupper():
+                        names.add(seg.lower())
+                if m.group(2):
+                    names.add(m.group(2).lower())     # `import a.b.C as D`（Kotlin）
+            defined |= {m.group(1).lower() for m in _JAVA_DEF_RE.finditer(text)}
+        elif ext in ("py", "pyi"):
+            n, d = _scan_python(text, py_local)
+            names |= n
+            defined |= d
+        elif ext in ("ts", "tsx", "js", "jsx", "mjs", "cjs", "vue", "svelte"):
+            n, d = _scan_js(text)
+            names |= n
+            defined |= d
+        elif ext == "go":
+            n, d = _scan_go(text, go_module)
+            names |= n
+            defined |= d
+        elif ext == "rs":
+            n, d = _scan_rust(text)
+            names |= n
+            defined |= d
+        elif ext == "cs":
+            n, d = _scan_csharp(text)
+            names |= n
+            defined |= d
+        elif ext == "php":
+            n, d = _scan_php(text)
+            names |= n
+            defined |= d
+        elif ext == "rb":
+            n, d = _scan_ruby(text)
+            names |= n
+            defined |= d
+        else:
+            n, d = _scan_cpp(text)
+            names |= n
+            defined |= d
+    return {"names": names, "defined": defined}
+
+
+def _external_index_for_roots(roots: Optional[List[Any]]) -> Tuple[Set[str], Set[str]]:
+    names: Set[str] = set()
+    defined: Set[str] = set()
+    for raw in roots or []:
+        # 兼容调用方直接传 bindings（形如 {"local_path": ...}）而不是 Path 列表
+        if isinstance(raw, dict):
+            raw = raw.get("local_path") or ""
+        if not raw:
+            continue
+        root = Path(str(raw))
+        key = str(root)
+        cached = _IMPORT_CACHE.get(key)
+        if cached is None:
+            try:
+                cached = _build_external_index(root)
+            except Exception:
+                cached = {"names": set(), "defined": set()}
+            _IMPORT_CACHE[key] = cached
+        names |= cached.get("names") or set()
+        defined |= cached.get("defined") or set()
+    return names, defined
+
+
+def repo_imported_classes(roots: Optional[List[Any]]) -> Set[str]:
+    """绑定库里 import / require / 包清单声明过的外部依赖名并集（兼容旧名）。
+
+    小写归一；含类名、模块名、别名、包名。按 root 缓存，随 `invalidate_bindings` 失效。
+    """
+    return _external_index_for_roots(roots)[0]
+
+
+def repo_defined_names(roots: Optional[List[Any]]) -> Set[str]:
+    """绑定库源码里真实定义的类型 / 函数名并集（小写），按 root 缓存。"""
+    return _external_index_for_roots(roots)[1]
+
+
+def _symbol_keys(symbol: str) -> List[str]:
+    """`Class.method` / `pkg.module.func` / `a->b` → 依次取前缀做查表键（小写）。
+
+    `os.path.join` → `["os", "os.path", "os.path.join"]`；`np.array` → `["np", "np.array"]`。
+    前缀都查，是因为依赖名可能是顶层包（`import os`）、子模块（`import os.path`）或别名
+    （`import numpy as np`）任意一种形态对应上的。
+    """
+    raw = str(symbol or "").strip().strip("`'\"()（）")
+    if not raw:
+        return []
+    raw = raw.replace("::", ".").replace("->", ".")
+    raw = re.sub(r"<[^>]*>", "", raw)
+    raw = re.sub(r"\(.*$", "", raw).strip()
+    parts = [p for p in re.split(r"[./\\#]+", raw) if p and p not in ("*",)]
+    keys: List[str] = []
+    for i in range(1, min(len(parts), 4) + 1):
+        k = ".".join(p.lower() for p in parts[:i])
+        if k not in keys:
+            keys.append(k)
+    return keys
+
+
+def is_external_symbol(symbol: str, roots: Optional[List[Path]] = None) -> bool:
+    """符号是否属于外部依赖（任意语言的 stdlib / 第三方包 / 内部框架 jar）。
+
+    唯一判据入口：
+      ① 内置表 `_EXTERNAL_CLASS_NAMES`（各语言常见 stdlib / 第三方导出名）；
+      ② 绑定库源码的依赖证据（import/require/using/use/包清单里的外部包名、模块名、别名）。
+    只用于「符号在本地仓库里找不到定义」时的免责；本地已有定义时调用方不会走到这里。
+    """
+    keys = _symbol_keys(symbol)
+    if not keys:
+        return False
+    if any(k in _EXTERNAL_CLASS_NAMES for k in keys):
+        return True
+    if not roots:
+        return False
+    names, _defined = _external_index_for_roots(roots)
+    return any(k in names for k in keys)
+
+
+def is_external_class(name: str, roots: Optional[List[Path]] = None) -> bool:
+    """兼容旧名：`is_external_symbol` 的别名（参数可以是类名 / `Class.method` / 模块函数）。"""
+    return is_external_symbol(name, roots)
+
+
 def verify_code_lines(evidence: List[str], bindings: List[Dict[str, Any]],
                       iface: str = "", require_lines: bool = True) -> Dict[str, Any]:
     """精确核验每条代码引用：`{checked, bad: [{token, reason}]}`。
@@ -348,6 +1145,56 @@ def _find_decl_line(lines: List[str], symbol: str) -> Optional[int]:
     return fallback
 
 
+_JAVA_NON_SYMBOL = {
+    "package", "import", "public", "private", "protected", "static", "final",
+    "class", "interface", "enum", "record", "extends", "implements", "return",
+    "new", "if", "else", "for", "while", "switch", "case", "break", "continue",
+    "try", "catch", "finally", "throw", "throws", "void", "int", "long",
+    "boolean", "double", "float", "byte", "short", "char", "String", "List",
+    "Map", "Set", "Object", "Integer", "Long", "Boolean", "true", "false", "null",
+    "super", "this",
+}
+
+
+def symbol_on_line(raw_line: str) -> str:
+    """从一行真实源码里取出**该行自己的**声明符号（字段 / 变量 / 方法名）。
+
+    用途：当候选引用的符号与行号对不上时（`TripleMchParamConfig.java:30(TripleMchParamConfig)`
+    而第 30 行是 `private String tripleMchId;`），把证据改写成该行真正有的符号，
+    而不是硬让模型去抄一个门禁必判「该行附近无此符号」的行号。只做确定性语法形态识别，
+    不猜业务语义；识别不到返回空串，调用方再回落到声明行定位。
+    """
+    code = str(raw_line or "").strip()
+    if not code or _COMMENT_LINE_RE.match(code):
+        return ""
+    # 去掉行尾注释（不碰字符串里的 // 就先粗切，够用于声明行识别）
+    code = re.split(r"//", code, 1)[0].strip().rstrip(";")
+    if not code:
+        return ""
+    # 类型声明：class / interface / enum / record Foo
+    m = re.search(r"\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)", code)
+    if m:
+        return m.group(1)
+    # 字段 / 局部变量：`private String tripleMchId`、`List<X> list = ...`、
+    # `ResponseModel taskCallBack(...)` 之类取「类型后、等号/分号前」的标识符。
+    decl = re.match(
+        r"^(?:(?:public|private|protected|static|final|transient|volatile|synchronized|abstract|native)\s+)*"
+        r"[\w$.<>\[\],\s?]+?\s+([A-Za-z_]\w*)\s*(?:=|;|,|$)", code)
+    if decl and decl.group(1) not in _JAVA_NON_SYMBOL:
+        return decl.group(1)
+    # 方法声明：`public ResponseModel taskCallBack(OrderCallBackDto dto)`
+    meth = re.match(
+        r"^(?:(?:public|private|protected|static|final|synchronized|abstract|native)\s+)*"
+        r"[\w$.<>\[\],\s?]+?\s+([A-Za-z_]\w*)\s*\(", code)
+    if meth and meth.group(1) not in _JAVA_NON_SYMBOL:
+        return meth.group(1)
+    # 变量赋值：`merchantParamConfigList = ...` / `params = ...`
+    assign = re.match(r"^(?:[\w$.<>\[\],\s?]+?\s+)?([a-z_][A-Za-z0-9_]*)\s*=", code)
+    if assign and assign.group(1) not in _JAVA_NON_SYMBOL:
+        return assign.group(1)
+    return ""
+
+
 def evidence_line(path: str, symbol: str, line: int) -> str:
     """把「定位到的真实行」渲染成**整行可复制**的证据串。
 
@@ -433,10 +1280,149 @@ def locate_ref_lines(text: str, bindings: List[Dict[str, Any]],
     return list(out.values())
 
 
+# 成员名在仓库里是否出现（P1-④）：按 (root, member) 缓存，随索引缓存同一生命周期。
+_MEMBER_SCAN_CACHE: Dict[str, bool] = {}
+_MEMBER_SRC_EXTS = frozenset({"java", "kt", "kts", "scala", "py", "ts", "tsx", "js",
+                              "jsx", "go", "rb", "php", "cs"})
+# 通用方法名：常由 Lombok / 框架代理 / 反射生成，或作为提示词动作词出现在注释/调用点；
+# 搜不到不硬判为臆造（P1-④ 误杀保护），仍只记 suspect。
+_GENERIC_MEMBERS = frozenset({
+    "get", "set", "is", "has", "handle", "process", "execute", "run", "call",
+    "create", "update", "delete", "save", "find", "list", "query", "select",
+    "insert", "build", "init", "main", "tostring", "equals", "hashcode",
+    "close", "open", "send", "receive", "start", "stop", "add", "remove",
+    "before", "after", "apply", "accept", "test", "accept",
+})
+_GENERIC_MEMBER_PREFIX_RE = re.compile(r"^(?:get|set|is|has|handle|on|do)[A-Z_:]")
+
+
+def is_generic_member(member: str) -> bool:
+    """通用方法名（get/set/handle 等）→ 成员级存在性判定放宽松，只记 suspect。"""
+    m = (member or "").strip()
+    if not m:
+        return True
+    return m.lower() in _GENERIC_MEMBERS or bool(_GENERIC_MEMBER_PREFIX_RE.match(m))
+
+
+# Lombok / 注解处理器会在编译期凭空生成成员（getter/setter/builder/构造器），
+# 或把接口方法映射到生成的 Impl——源码里 grep 不到不代表成员是臆造的（P1-④ 误杀保护）。
+_ANN_GENERATED_RE = re.compile(
+    r"@(?:Data|Getter|Setter|Builder|SuperBuilder|Value|Accessors|With|Wither|"
+    r"AllArgsConstructor|NoArgsConstructor|RequiredArgsConstructor|Delegate|Mapper)\b")
+_OWNER_OPEN_CACHE: Dict[str, str] = {}
+
+
+def member_owner_open(cls: str, roots: List[Path]) -> str:
+    """owner 类是否「成员归属开放」——返回原因文案，空串表示封闭（可证伪）。
+
+    两种情形下「源码里搜不到该成员」不能证明它是臆造，只能降级 suspect 并提示补行号：
+    1. 类/文件用了 Lombok 等注解处理器（@Data/@Builder/@Getter…），成员编译期才生成；
+    2. 类声明了继承（extends / implements / 隐式继承列表），父类或依赖 jar 里的成员在
+       本仓库源码中不可见。
+    只读 owner 同名文件（最多 4 个），按 `(root, cls)` 缓存，随索引缓存同一生命周期失效。
+    """
+    name = (cls or "").strip()
+    if not name:
+        return ""
+    pts = [Path(str(r)) for r in (roots or []) if r and Path(str(r)).is_dir()]
+    if not pts:
+        return ""
+    low = name.lower()
+    todo: List[Path] = []
+    for root in pts:
+        key = f"{root}|{low}"
+        if key in _OWNER_OPEN_CACHE:
+            if _OWNER_OPEN_CACHE[key]:
+                return _OWNER_OPEN_CACHE[key]
+            continue
+        todo.append(root)
+    if not todo:
+        return ""
+    esc = re.escape(name)
+    inh_re = re.compile(
+        r"\b(?:class|interface|record|enum)\s+" + esc + r"\b[^\n;{]*\b(?:extends|implements)\b"
+        r"|\bclass\s+" + esc + r"\s*\(", re.I)
+    kt_re = re.compile(r"\bclass\s+" + esc + r"\b[^\n{]*\s:\s*\w", re.I)
+    for root in todo:
+        reason = ""
+        fmap = _file_map(root)
+        cands = [fp for rel, fp in fmap.items()
+                 if rel.rsplit("/", 1)[-1].split(".", 1)[0] == low
+                 and rel.rsplit(".", 1)[-1] in _MEMBER_SRC_EXTS]
+        for fp in cands[:4]:
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            if _ANN_GENERATED_RE.search(text):
+                reason = "类使用了注解处理器（Lombok/MapStruct 等），成员可能由编译期生成"
+                break
+            if inh_re.search(text) or kt_re.search(text):
+                reason = "类声明了继承/实现，成员可能来自父类或依赖包（源码不可见）"
+                break
+        _OWNER_OPEN_CACHE[f"{root}|{low}"] = reason
+        if reason:
+            return reason
+    return ""
+
+
+def member_declared_in_repo(member: str, roots: List[Path],
+                            owner: str = "") -> bool:
+    """仓库源码里能否找到该成员名（回仓库 grep 的唯一入口，复用 `_find_decl_line`）。
+
+    只用于「类已核到、成员未在清单/行号上核验且无行号」的兜底判定（P1-④）：
+    真类 + 假方法（`OrderService.lackCommit()`）是最典型的杜撰形态，但无行号时旧实现
+    一律只记 suspect 放行。现在搜不到且不是通用词就计入 fabricated；搜到则照常放行。
+    先扫 owner 同名文件再扫其余源码，快速子串预筛后再交给 `_find_decl_line` 确认。
+    """
+    m = (member or "").strip()
+    if not m:
+        return False
+    pts = [Path(str(r)) for r in (roots or []) if r and Path(str(r)).is_dir()]
+    if not pts:
+        return False
+    low = m.lower()
+    todo: List[Path] = []
+    for root in pts:
+        key = f"{root}|{low}"
+        if key in _MEMBER_SCAN_CACHE:
+            if _MEMBER_SCAN_CACHE[key]:
+                return True
+            continue
+        todo.append(root)
+    if not todo:
+        return False
+    owner_stem = (owner or "").strip().lower()
+    for root in todo:
+        fmap = _file_map(root)
+        files = [(k, v) for k, v in fmap.items()
+                 if k.rsplit(".", 1)[-1] in _MEMBER_SRC_EXTS]
+        files.sort(key=lambda kv: 0 if (owner_stem and
+                                        Path(kv[0]).stem.lower() == owner_stem) else 1)
+        found = False
+        for _low_rel, fp in files:
+            try:
+                text = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            if m not in text:
+                continue
+            if _find_decl_line(text.splitlines(), m) is not None:
+                found = True
+                break
+        _MEMBER_SCAN_CACHE[f"{root}|{low}"] = found
+        if found:
+            return True
+    return False
+
+
 def reset_index_cache() -> None:
     """清空全部索引缓存（测试用）。生产路径请用 `invalidate_bindings`。"""
     _INDEX_CACHE.clear()
     _FILE_MAP_CACHE.clear()
+    _MEMBER_SCAN_CACHE.clear()
+    _OWNER_OPEN_CACHE.clear()
+    _IMPORT_CACHE.clear()
 
 
 def invalidate_bindings(bindings: Optional[List[Dict[str, Any]]] = None) -> int:
@@ -467,9 +1453,13 @@ def invalidate_bindings(bindings: Optional[List[Dict[str, Any]]] = None) -> int:
     n = 0
     for root in roots:
         key = str(root)
-        for cache in (_INDEX_CACHE, _FILE_MAP_CACHE):
+        for cache in (_INDEX_CACHE, _FILE_MAP_CACHE, _IMPORT_CACHE):
             if cache.pop(key, None) is not None:
                 n += 1
+        prefix = f"{key}|"
+        for cache in (_MEMBER_SCAN_CACHE, _OWNER_OPEN_CACHE):
+            for mk in [k for k in cache if k.startswith(prefix)]:
+                cache.pop(mk, None)
     _reset_code_fact_caches(roots)
     return n
 
@@ -533,6 +1523,10 @@ def verify_evidence(evidence: List[str],
             if stem:
                 stems.add(stem)
 
+    # 仓库源码里真实定义的类型 / 函数名（任意语言）：Python 类埋在 snake_case 文件、
+    # TS 一个文件多个类，只按文件名 stem 核会把它们误判成缺失。
+    defined = repo_defined_names(roots)
+
     missing: List[str] = []
     found = 0
     for ev in evidence or []:
@@ -554,8 +1548,10 @@ def verify_evidence(evidence: List[str],
             sym_low = sym.lower()
             if sym_low in verified_path_stems:
                 continue
-            if sym_low in stems:
+            if sym_low in stems or sym_low in defined:
                 found += 1
+            elif is_external_symbol(sym, roots):
+                pass                 # 外部类 / 依赖 jar 中的类：本地没有定义，不判缺失
             elif sym not in missing:
                 missing.append(sym)
     return {"checked": True, "missing": missing, "found": found}

@@ -136,6 +136,31 @@ export interface RunSummary {
   result_conflicts?: number | null;
 }
 
+// 构建隔离副本（git worktree）：阶段在副本里改码，确认前原工程目录不动。
+// unapplied=true 表示副本里还有未合入改动（工作区脏或领先基线提交）；前端据此提示并
+// 提供「合入绑定分支 / 丢弃副本」入口——合入只落盘，不等于本阶段验收通过。
+export interface BuildSandboxInfo {
+  codebase_id: string;
+  name: string;
+  path: string;
+  branch: string;
+  base_branch: string;
+  alive: boolean;
+  dirty: boolean;
+  dirty_files?: number;
+  commits_ahead: number;
+  unapplied?: boolean;
+  created_at?: string;
+  // 依赖准备（setup）结果：{command, ok, error?, exit_code?, reused?}；未配置为 null/undefined
+  setup?: {
+    command?: string;
+    ok?: boolean;
+    error?: string;
+    exit_code?: number;
+    reused?: boolean;
+  } | null;
+}
+
 export interface StageInfo {
   id: string;
   order: number;
@@ -189,10 +214,14 @@ export interface StageInfo {
   // stage_id === "build"——自定义写码阶段声明了 writes_code 就具备同一套能力。
   writes_code?: boolean;
   // 该阶段自身产出中的待确认项（含模型建议 / 是否需要用户输入），供看板内联确认入口。
-  // review 阶段另含「评审范围 4 要素」（scope_key 非空）：代码分支 / 本地代码库地址 /
-  // 代码时间范围 / 提交记录匹配关键字——与其它待确认项同构，建议值可直接采纳、
-  // 需输入项支持自定义，且未全部确认前不允许运行 / 确认本阶段。
+  // 注意：评审范围（review 前置条件）不再混入此列表，见 precondition。
   pending_items?: PendingItem[];
+  // 该阶段是否声明「评审范围」前置条件（sdlc.yaml: review_scope 声明式开关）。
+  // 前端据此渲染前置条件面板（不按 stage.id 硬编码）。
+  review_scope?: boolean;
+  // 评审范围前置条件快照（仅 review 且上游已确认时返回；否则 null）：
+  // state 状态机 + 生效范围 + 命中提交摘要，由卡片顶部前置条件面板承载并一次确认。
+  precondition?: ReviewScope | null;
   // 该阶段已确认项（- [x]），供看板「已确认事项」区渲染与重新确认入口
   confirmed_items?: PendingItem[];
   // 该阶段在 sdlc.yaml 中配置的静态默认 LLM（未配置则为 undefined，回退全局默认）
@@ -243,12 +272,15 @@ export interface StageInfo {
   // 构建阶段（执行器直接改码）检测到的「变更文件清单」：新增 / 修改 / 删除。
   // 仅 build 阶段在 shell 模式下写；有值时前端以「变更文件清单」替代全量构建文档展示，
   // 使构建产出于其它文档类阶段（调研/设计/评审）明显区分——构建只列涉及变更的文件名。
-  // 未检测（自研构建产出方案文档 / 旧数据）则为 undefined，前端回落为展示构建文档。
+  // 未检测（自研构建模型未实际写文件 / 旧数据）则为 undefined，前端回落为展示构建文档。
   changed_files?: {
     added: string[];
     modified: string[];
     deleted?: string[];
   };
+  // 构建隔离副本（仅写码阶段可能有）：不落库，随 /api/stages 由控制面读取本机 manifest
+  // 现算下发；未隔离 / 已合入 / 无副本时为 null / undefined，前端不渲染构建副本卡片。
+  build_sandbox?: BuildSandboxInfo | null;
   // 运行后「验收反思」：阶段产出草稿后、保存前，依据本阶段验收标准逐条评审的结构化结论。
   // 每次运行 / 重跑都会重新生成；未生成（反思失败 / 阶段未配置验收标准）为 undefined。
   reflection?: StageReflection;
@@ -260,9 +292,11 @@ export interface StageInfo {
     per_repo: {
       repo: string;
       command?: string | null;
-      // passed=null + inconclusive=true：副本缺依赖「验不了」，不是「未通过」
+      // passed=null + inconclusive=true：缺依赖/工具或 setup 未成功「验不了」，不是「未通过」
       passed?: boolean | null;
       inconclusive?: boolean;
+      // 环境预检缺失的工具链（inconclusive 时给出，便于用户照着装/配置 needs）
+      missing_tools?: string[];
       exit_code?: number;
       stdout_tail?: string;
       stderr_tail?: string;
@@ -280,9 +314,11 @@ export interface StageInfo {
     per_repo: {
       repo: string;
       command?: string | null;
-      // passed=null + inconclusive=true：副本缺依赖「验不了」，不是「未通过」
+      // passed=null + inconclusive=true：缺依赖/工具或 setup 未成功「验不了」，不是「未通过」
       passed?: boolean | null;
       inconclusive?: boolean;
+      // 环境预检缺失的工具链（inconclusive 时给出，便于用户照着装/配置 needs）
+      missing_tools?: string[];
       exit_code?: number;
       stdout_tail?: string;
       stderr_tail?: string;
@@ -435,7 +471,31 @@ export interface CodebaseBinding {
   // 系统负责人（协作人 user id 或展示名）；团队协作场景下每个代码库有各自负责人。
   // 前端胶囊系统条据此展示负责人头像、并作为 stale 通知归属。
   owner?: string;
+  // ---- 构建环境约定（P1，选填；留空走零配置自动探测）----
+  // setup：隔离副本内、构建前执行的依赖准备命令（如 npm ci --prefer-offline）
+  setup?: string;
+  // verify：编译/构建验证命令覆盖（如 ./mvnw -q -DskipTests compile）
+  verify?: string;
+  // needs：验证前预检的必需工具链（逗号分隔，如 "mvn, node"）
+  needs?: string;
   created_at?: string;
+}
+
+/** 构建环境约定的即时预览（GET .../codebases/env-preview，只读探测、不执行命令） */
+export interface BuildEnvPreview {
+  path: string;
+  path_exists: boolean;
+  /** 自动识别的工程类型（Maven / Gradle / Node / Go / Rust / Python / Makefile），空串=未识别 */
+  project: string;
+  /** 留空时将执行的自动识别验证命令；无法自动识别时为 null */
+  auto_verify: string | null;
+  auto_needs: string;
+  auto_missing_tools: string[];
+  /** 当前生效的验证命令：自定义 verify 优先，否则自动识别；都没有为空串 */
+  effective_verify: string;
+  source: "custom" | "auto" | "none";
+  /** 生效命令 + needs 在本机缺失的工具（缺工具 → 验证标「验不了」而非「未通过」） */
+  missing_tools: string[];
 }
 
 // ---- 跨系统交互契约台账（虚拟阶段 interaction_ledger）----
@@ -798,12 +858,18 @@ export interface ReviewScope {
   total_commit_count?: number;
   total_diff_chars?: number;      // 仅 collect 接口返回
   truncated?: boolean;
-  // 评审范围确认门禁：上游确认后，4 个要素（代码分支 / 本地代码库地址 / 代码时间范围 /
-  // 提交记录匹配关键字）须用户确认后方可运行评审。绑定变更导致签名不一致时自动回退为 false。
+  // 评审范围前置条件状态机（后端 review_scope_snapshot 单一判据源）：
+  // no_codebase 未绑定 / collect_failed 采集失败 / unconfirmed 待确认（含刚调参） /
+  // stale 已失效需重新确认 / tuning_error 自定义参数重采失败 / confirmed 已确认锁定
+  state?: "no_codebase" | "collect_failed" | "unconfirmed" | "stale" | "tuning_error" | "confirmed" | string;
   confirmed?: boolean;
-  confirmed_at?: string;
-  // 4 项待确认事项本身（多系统时每库 4 项）。带 confirmed 标记：运行门禁被拦时前端据此
-  // 说清「还差哪几项」，而不是甩一句「范围尚未确认」让人去找。
+  confirmed_at?: string | null;
+  // 确认失效原因（绑定变更 / 需求名变更 / 交互契约修订）
+  stale_reason?: string;
+  // 用户刚调整过参数、尚未重新确认（回到待确认态）
+  adjusted?: boolean;
+  scope_error?: string | null;    // 自定义评审范围参数无法生效时的原因
+  // 范围要素条目（供面板读取 scope_key / 建议值；不再渲染进待确认事项区）
   items?: ReviewScopeItem[];
 }
 
@@ -835,6 +901,9 @@ export interface ReviewFinding {
   fix_at?: string;
   fix_scope_ok?: boolean;
   fix_extra_files?: string[];
+  /** 发现中的 file / line 未通过代码事实校验（路径不存在或行号越界），禁止自动修复 */
+  unverified?: boolean;
+  unverified_reason?: string;
 }
 
 // 采纳修复流式事件（与后端 SSE 事件对齐）
@@ -1025,7 +1094,7 @@ export interface ExecutorModels {
   /** native 且未选模型时实际使用的默认模型（codebuddy 为 hy4flash-free） */
   default_model?: string;
   models: { id: string; label: string; source: string }[];
-  /** help / cli（枚举成功）· proxy（走 LiteLLM，不在这里选）· none（无法枚举） */
+  /** account（账号实际可用）/ help / cli（枚举成功）· proxy（走 LiteLLM，不在这里选）· none（无法枚举） */
   source: string;
   error: string;
   hint: string;
@@ -1033,6 +1102,8 @@ export interface ExecutorModels {
   auth?: {
     logged_in: boolean | null;
     probe?: string;
+    /** 哨兵探测报错里带的账号可用模型 ID 清单（codebuddy 已登录时有） */
+    account_models?: string[];
     guidance?: { command: string; hint: string; steps: string[]; text: string };
     error?: string;
   };

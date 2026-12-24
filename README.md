@@ -501,7 +501,7 @@ append_stage_revision(...)  →  stage_doc_revisions:{digest}_r0003   （不可�
 }
 ```
 
-`scope=confirm` 表示这是「能否确认」的完整结论（区别于运行前的上游门禁）；`input_fingerprint` 是产出 / 反思 / stale / 变更文件 + 配置的规范化哈希。老记录没有这两个字段 → 自动回落服务端现算。
+`scope=confirm` 表示这是「能否确认」的完整结论（区别于运行前的上游门禁）；`input_fingerprint` 是产出 / 反思 / stale / 变更文件 / 人工确认痕 + 配置的规范化哈希。老记录没有这两个字段 → 自动回落服务端现算。
 
 ### 8.4 其它表
 
@@ -575,8 +575,8 @@ append_stage_revision(...)  →  stage_doc_revisions:{digest}_r0003   （不可�
 
 ## 10. 安全与密钥
 
-- **供应商事实源是 `providers` 表**；`config/providers.yaml` 已降为首启种子 + 导出产物（`POST /api/providers/export`）。`api_key` 在库里只存 `${VAR}` 引用或空串，通过 API 传明文一律 **400**。
-- **密钥只走环境变量**：配置里的 `api_key` 只允许空串或 `${VAR}`；字面量由 `tests/test_config_security.py` 守卫（`sk-` 模式扫描、`.env.example` 声明一致性）。
+- **供应商事实源是 `providers` 表**；`config/providers.yaml` 已降为首启种子 + 导出产物（`POST /api/providers/export`）。**LLM 配置页可直接粘贴明文密钥**：`api_key` 原样存入 `providers` 表并即时生效（读取接口返回脱敏值 `${首4}****${尾4}`）；也兼容 `${VAR}` 引用，由服务端 `.env` / 部署环境在运行时插值。
+- **配置 / 导出**：`config/providers.yaml` 种子与导出产物保留 `api_key` 原值（明文或 `${VAR}` 引用）；含明文时注意文件权限、不要提交到版本库。`tests/test_config_security.py` 仍守卫代码 / 文档里不得出现 `sk-` 字面量、引用的环境变量必须在 `.env.example` 声明、占位垃圾值不得冒充可用配置。
 - **插值单一实现**：`forge/env_expand.py` 是唯一实现，代理侧（`litellm_config_builder`）与后端（`llm_client`）共用。变量未注入时打一条去重告警——否则「密钥为空」只会表现为上游 401。
 - **启动自检**：配了远程 `provider_url` 却解析出空密钥的供应商会被点名告警；本机免鉴权后端（如 Ollama）不误报。
 - **默认凭据必须改**：首次启动种子 `admin / admin123`，SurrealDB 默认 `root / root`；未改时每次启动都会告警。暴露到不可信网络前必须通过 `FORGE_ADMIN_PASSWORD` / `SURREAL_PASS` 改强口令。
@@ -629,7 +629,7 @@ cd webui && npx tsc --noEmit && npx vitest run
 | 守卫 | 防什么 |
 |---|---|
 | `test_architecture.py` | 分层方向、shim 引用、MRO 快照、运行态散落回 Mixin、转发层持有状态 |
-| `test_config_security.py` | 明文密钥、环境变量声明、插值单一来源 |
+| `test_config_security.py` | 代码/文档密钥字面量、环境变量声明、插值单一来源 |
 | `test_stage_context.py` | 并发 run 状态隔离、作用域回收 |
 | `test_gate_evaluate_kernel.py` | 门禁内核与 confirm 等价、只读、豁免分工 |
 | `test_confirm_gate_dualtrack.py` | 双轨消费：有效结论 / 四类回落 / 指纹敏感性 |

@@ -83,7 +83,9 @@ For each changed file or new file, analyze for:
 
 ## Output Format
 
-Save a new file to `.claude/code-reviews/[appropriate-name].md`
+Present the review directly in the current stage's output document (following the
+stage's required sections); do not create separate report files — forge persists
+stage deliverables in its own store.
 
 **Stats:**
 

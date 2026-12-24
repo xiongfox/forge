@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from .cli_executors import CliExecutor, get_executor, uses_gateway
+from .runners.common import _inherited_env
 from .executor_login import (
     login_guidance,
     looks_like_authenticated_probe,
@@ -58,6 +59,18 @@ _login_cache: Dict[str, Tuple[float, dict]] = {}
 
 # codebuddy help 里的模型清单段，可能跨行（终端宽度不同），用 DOTALL
 _HELP_MODELS_RE = re.compile(r"Currently supported:\s*\((.*?)\)", re.S)
+# 哨兵探测（无效模型）报错里的**账号实际可用清单**：
+#   400 model [__probe__] service info not found
+#   Currently supported models for your account:
+#     - hy4std
+#     - hy4flash-free
+#   ...
+# 这是服务端按账号返回的权威集合，比 --help 的内建候选（还会受本机产品缓存影响）
+# 可靠得多：用户能选的必须真是这个账号能跑的模型。
+_ACCOUNT_MODELS_RE = re.compile(
+    r"Currently supported models for your account:\s*\n((?:\s*[-*•]\s*\S+.*(?:\n|$))+)",
+    re.I,
+)
 
 
 def _dedupe_keep_order(items: List[dict]) -> List[dict]:
@@ -93,17 +106,42 @@ def _parse_help_models(text: str) -> List[str]:
     return out
 
 
+def _parse_account_models(text: str) -> List[str]:
+    """从哨兵模型报错里解析**账号实际可用**的模型 ID 清单。
+
+    只认 `Currently supported models for your account:` 后面的短横线列表，
+    不回落到 `--help` 的 `Currently supported: (...)`——两段语义不同：前者是
+    服务端按当前登录账号返回的可跑集合，后者只是产物内建候选（可能与账号不符）。
+    """
+    m = _ACCOUNT_MODELS_RE.search(text or "")
+    if not m:
+        return []
+    out: List[str] = []
+    for line in m.group(1).splitlines():
+        mid = line.strip().lstrip("-*•").strip().strip("\"'`")
+        # 只收单 token 模型 ID（`custom-local:custom/chat` 这类带冒号斜杠的照常收）
+        if mid and " " not in mid and mid not in out:
+            out.append(mid)
+    return out
+
+
 def _codebuddy_custom_models() -> List[dict]:
     """读 `~/.codebuddy/models.json` 里的自定义模型，补上展示名。
 
     help 文本已经包含 `custom-local:<id>`（CLI 自己会列），这里只是把 id 换成更好读的
-    中文名（「chat · 局域网」），并兜底 help 解析失败的情况。
+    中文名（「chat · 局域网」），并兜底清单解析失败的情况。
+
+    文件有两种历史形态：早期（以及测试夹具）是裸数组 `[{"id": ...}]`，当前 CLI 实际
+    写的是对象 `{"models": [{"id": ...}]}`——两种都要认，否则自定义模型只剩裸 ID、
+    没有中文展示名。
     """
     p = Path(os.path.expanduser("~/.codebuddy/models.json"))
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return []
+    if isinstance(data, dict):
+        data = data.get("models") or []
     if not isinstance(data, list):
         return []
     out: List[dict] = []
@@ -113,8 +151,10 @@ def _codebuddy_custom_models() -> List[dict]:
         mid = str(item.get("id") or "").strip()
         if not mid:
             continue
+        if not mid.startswith("custom-local:"):
+            mid = f"custom-local:{mid}"
         out.append({
-            "id": f"custom-local:{mid}",
+            "id": mid,
             "label": str(item.get("name") or mid),
             "source": "custom",
         })
@@ -122,18 +162,28 @@ def _codebuddy_custom_models() -> List[dict]:
 
 
 async def _run_probe(exe: str, args: List[str],
-                     timeout: float = _PROBE_TIMEOUT_SECONDS) -> Tuple[int, str, str]:
+                     timeout: float = _PROBE_TIMEOUT_SECONDS,
+                     env_extra: Optional[Dict[str, str]] = None) -> Tuple[int, str, str]:
     """跑一次只读探测子命令并取回文本输出。
 
-    刻意**完整继承父进程环境**（不像执行阶段那样走 CLI_ALLOWED_ENV 白名单）：探测要读
-    用户级登录态与配置（HOME 下的 ~/.codebuddy、~/.trae），把这些抹掉就永远只能拿到空清单。
-    风险可控——这里只跑 `--help` / `models`，不传任何业务提示词，也不经模型。
+    环境用 `_inherited_env()`（CLI_ALLOWED_ENV 白名单：PATH / HOME / USER / LANG /
+    XDG_* / NODE_* / SSL_* 等）——**不能全量继承父进程 env**：forge 若由 WorkBuddy /
+    CodeBuddy 宿主会话拉起，父进程带着 `CODEBUDDY_SANDBOX_BROKER_*`、`BASH_ENV`、
+    `CODEBUDDY_SESSION_ID` 等宿主沙箱变量；codebuddy CLI 一旦看到这些会尝试走宿主
+    broker IPC 鉴权（execution attempt 早已关闭 → 失败），直接报 Authentication
+    required，即使 `~/.codebuddy` 里用户已登录也被判成未登录（2026-12-18 实测：
+    同一二进制在前台终端 --help/哨兵模型正常，经该 env 探测 1s 即失败）。
+    白名单仍保留 HOME / XDG_*，用户级登录态与自定义模型照常可读。
+    风险可控——这里只跑 `--help` / `models` / 无效哨兵模型，不传任何业务提示词。
     """
+    env = _inherited_env()
+    if env_extra:
+        env.update({str(k): str(v) for k, v in env_extra.items()})
     proc = await asyncio.create_subprocess_exec(
         exe, *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=os.environ.copy(),
+        env=env,
     )
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -170,6 +220,9 @@ async def probe_executor_login(ex: CliExecutor, exe: Optional[str] = None,
         "probe": ex.auth_probe,
         "guidance": guidance,
         "error": "",
+        # 哨兵报错里带的账号可用模型清单（已登录时才有）：
+        # 模型下拉优先用它，避免把 --help 的过期候选当成可跑模型。
+        "account_models": [],
     }
     if ex.auth_probe != "login_probe" or uses_gateway(ex):
         return out
@@ -204,6 +257,7 @@ async def probe_executor_login(ex: CliExecutor, exe: Optional[str] = None,
         return out
     if looks_like_authenticated_probe(text):
         out["logged_in"] = True
+        out["account_models"] = _parse_account_models(text)
         _login_cache[key] = (asyncio.get_event_loop().time(), dict(out))
         return out
     # 输出两种特征都不像（CLI 版本变了 / 启动即崩）：不妄判未登录
@@ -211,14 +265,42 @@ async def probe_executor_login(ex: CliExecutor, exe: Optional[str] = None,
     return out
 
 
-async def _probe_codebuddy(ex: CliExecutor, exe: str) -> dict:
-    """`codebuddy --help` → 内建 + 自定义模型清单。"""
-    _rc, out, err = await _run_probe(exe, ["--help"])
-    ids = _parse_help_models(out) or _parse_help_models(err)
+async def _probe_codebuddy(ex: CliExecutor, exe: str,
+                           auth: Optional[dict] = None) -> dict:
+    """优先取账号实际可用模型；未登录 / 取不到时回落到 `--help` 候选。
+
+    模型下拉要回答的是「这个账号现在能跑哪些模型」：
+      - 已登录：哨兵探测的报错里带 `Currently supported models for your account:`
+        清单，这是服务端按账号返回的权威集合（source=account）；
+      - 未登录 / 输出变更解析不到：回落到 `--help` 的内建候选（source=help）。
+        注意 `--help` 的清单会被本机产品缓存影响（同一二进制在不同 env 下可能吐出
+        新旧两套清单），所以这里显式禁用产品缓存取 CLI 自带的那套当前候选。
+    自定义模型（~/.codebuddy/models.json）始终并入：它们只在本机生效，且带中文展示名。
+    """
+    account: List[str] = []
+    if auth and auth.get("logged_in") and auth.get("account_models"):
+        account = [str(x) for x in auth["account_models"] if str(x).strip()]
     # 自定义模型放前面：用户自己接的模型通常是首选，且 models.json 里有中文展示名
-    # （「chat · 局域网」），去重时保留它会话更可读；help 里的同名项仅作兜底。
+    # （「chat · 局域网」），去重时保留它会话更可读；服务端清单里的同名项仅作兜底。
     models = _codebuddy_custom_models()
-    models.extend({"id": mid, "label": mid, "source": "builtin"} for mid in ids)
+    if account:
+        source = "account"
+        models.extend({"id": mid, "label": mid, "source": "account"} for mid in account)
+        error = ""
+    else:
+        try:
+            _rc, out, err = await _run_probe(
+                exe, ["--help"],
+                env_extra={"CODEBUDDY_DISABLE_PRODUCT_CACHE": "1"},
+            )
+            ids = _parse_help_models(out) or _parse_help_models(err)
+        except asyncio.TimeoutError:
+            raise
+        except Exception:
+            ids = []
+        source = "help"
+        models.extend({"id": mid, "label": mid, "source": "builtin"} for mid in ids)
+        error = "" if (models or ids) else "未能从 --help 解析出模型清单（版本差异？）"
     # 账号实际可用的模型可能不在 help 里（2026-12-17 实测：账号支持 hy4flash-free，
     # help 却列着账号拒绝的 hy4-preview）。默认模型必须可见，否则用户选了别的模型后
     # 再想切回来，下拉里找不到它，只能删掉选择——那就绕过了「显式选模型」的语义。
@@ -226,14 +308,13 @@ async def _probe_codebuddy(ex: CliExecutor, exe: str) -> dict:
     if default_model and not any(m.get("id") == default_model for m in models):
         models.insert(0, {"id": default_model, "label": default_model, "source": "default"})
     models = _dedupe_keep_order(models)
-    return {
-        "models": models,
-        "source": "help",
-        "error": "" if models else "未能从 --help 解析出模型清单（版本差异？）",
-    }
+    if not models and account:
+        error = "账号未返回可用模型清单"
+    return {"models": models, "source": source, "error": error}
 
 
-async def _probe_trae(ex: CliExecutor, exe: str) -> dict:
+async def _probe_trae(ex: CliExecutor, exe: str,
+                      auth: Optional[dict] = None) -> dict:
     """`traecli models --json` → 账号可用模型清单（未登录为空）。"""
     _rc, out, err = await _run_probe(exe, ["models", "--json"])
     text = (out or "").strip()
@@ -281,7 +362,9 @@ async def list_executor_models(cli: str, refresh: bool = False) -> dict:
       executor / installed / executable / supports_model_selection / models / source / error / hint
 
     `source` 取值：
-      help / cli —— 从 CLI 自身枚举得到（可信、会随登录态变化）
+      account    —— 从哨兵探测的账号可用清单解析得到（服务端权威，随账号变化）
+      help       —— 未登录 / 取不到账号清单时，从 CLI `--help` 枚举的内建候选
+      cli        —— 从专用子命令拿结构化清单（trae 的 `models --json`）
       proxy      —— 该执行器走 LiteLLM，模型不在这里选（前端应展示供应商/别名下拉）
       none       —— 无法枚举（dsh 无此参数），此时 models 为空
     """
@@ -329,11 +412,17 @@ async def list_executor_models(cli: str, refresh: bool = False) -> dict:
         if hit and now - hit[0] < _CACHE_TTL_SECONDS:
             return dict(hit[1])
 
+    # 登录态探测要在模型探测之前：它同时带回「账号实际可用模型清单」（codebuddy），
+    # 模型探测直接消费这份结果，不重复 fork 哨兵进程。
+    auth: Optional[dict] = None
+    if ex.auth_probe != "none":
+        auth = await probe_executor_login(ex, exe, refresh=refresh)
+
     probe = {"help": _probe_codebuddy, "cli": _probe_trae}.get(ex.models_probe)
     if probe is None:
         return base
     try:
-        result = await probe(ex, exe)
+        result = await probe(ex, exe, auth)
     except asyncio.TimeoutError:
         result = {"models": [], "source": ex.models_probe,
                   "error": f"探测超时（>{int(_PROBE_TIMEOUT_SECONDS)}s）"}
@@ -346,9 +435,13 @@ async def list_executor_models(cli: str, refresh: bool = False) -> dict:
         base["hint"] = "没有取到模型清单，留空即用该 CLI 的默认模型"
     # 本机登录态：探测方式由执行器描述符声明（codebuddy 的免费模型依赖终端 /login）。
     # 未登录时前端据此展示「未登录 + 登录步骤」，而不是等跑完只拿到一句看不懂的报错。
-    if ex.auth_probe != "none":
-        base["auth"] = await probe_executor_login(ex, exe, refresh=refresh)
-    _cache[key] = (asyncio.get_event_loop().time(), dict(base))
+    if auth is not None:
+        base["auth"] = auth
+    # 明确判否（未登录）的结果不进 300s 清单缓存：与 probe_executor_login 只缓存
+    # 「已登录」正向结果同口径。否则用户终端登录后刷新页面仍读到旧的未登录状态
+    # （要等 5 分钟缓存过期或手动 ↻ 才能恢复），表现为「明明登录了还报未登录」。
+    if not (auth and auth.get("logged_in") is False):
+        _cache[key] = (asyncio.get_event_loop().time(), dict(base))
     return base
 
 

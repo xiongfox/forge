@@ -79,38 +79,39 @@ describe("useStageRun · 评审范围门禁", () => {
     expect(push.mock.calls.some(([, k]) => k === "err")).toBe(false);
   });
 
-  it("现取仍未确认：说清还差哪几项、去哪确认，并重刷阶段总览让它们出现", async () => {
+  it("现取仍未确认：指明去卡片顶部「评审范围」面板确认，并重刷阶段总览", async () => {
     const connect = vi.fn().mockResolvedValue(undefined);
     const push = vi.fn();
     const refreshStages = vi.fn().mockResolvedValue([]);
-    h.getReviewScope.mockResolvedValue({ ok: true, confirmed: false, items: SCOPE_ITEMS });
+    h.getReviewScope.mockResolvedValue({ ok: true, confirmed: false, state: "unconfirmed", items: SCOPE_ITEMS });
     const { result } = renderHook(() => useStageRun(makeDeps({ connectStageRun: connect, push, refreshStages })));
 
     await act(async () => { await result.current.handleRun("review"); });
 
     expect(connect).not.toHaveBeenCalled();             // 拦住，不空跑
     const err = push.mock.calls.find(([, k]) => k === "err");
-    expect(err?.[0]).toContain("4 项待确认");
-    expect(err?.[0]).toContain("代码分支（订单系统）");   // 差哪几项：逐项点名
-    expect(err?.[0]).toContain("待确认事项");             // 去哪确认：指出入口
+    expect(err?.[0]).toContain("评审范围尚未确认");
+    expect(err?.[0]).toContain("评审范围");               // 去哪确认：指向卡片顶部前置条件面板
+    expect(err?.[0]).toContain("确认此范围");
     expect(refreshStages).toHaveBeenCalledWith("r1", "cb1");
   });
 
-  it("只剩部分未确认时只点名剩余的，不把已确认的算进去", async () => {
+  it("范围已失效（stale）：提示里带失效原因，引导重新确认", async () => {
     const push = vi.fn();
     h.getReviewScope.mockResolvedValue({
       ok: true,
       confirmed: false,
-      items: [{ ...SCOPE_ITEMS[0], confirmed: true }, SCOPE_ITEMS[3]],
+      state: "stale",
+      stale_reason: "代码库绑定已变更",
+      items: SCOPE_ITEMS,
     });
     const { result } = renderHook(() => useStageRun(makeDeps({ push })));
 
     await act(async () => { await result.current.handleRun("review"); });
 
     const err = push.mock.calls.find(([, k]) => k === "err");
-    expect(err?.[0]).toContain("尚有 1 项待确认");
-    expect(err?.[0]).toContain("提交记录匹配关键字");
-    expect(err?.[0]).not.toContain("代码分支");
+    expect(err?.[0]).toContain("代码库绑定已变更");
+    expect(err?.[0]).toContain("确认此范围");
   });
 
   it("现取失败时回落缓存：缓存已确认则照常运行（后端门禁兜底，不因一次网络抖动卡死）", async () => {

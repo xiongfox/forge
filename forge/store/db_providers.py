@@ -7,11 +7,12 @@
 做成随快照下发的元数据，节点不再读本机的模型字段；本轮把服务端侧的事实源也搬进库，
 `providers.yaml` 降为「首启种子 + 导出产物」（与 `agents.yaml` / `roles` 同款）。
 
-## 为什么 api_key 只存引用
+## api_key 存储策略
 
-库可能被备份、被审计导出、被多客户端读取，存明文密钥等于把密钥扩散到 DB 层。
-因此本仓储在写入口就拦住明文：`api_key` 只能是空串或 `${VAR}` 引用字面量，
-实际值仍由 `forge/env_expand.py` 在服务端内存里解析（唯一实现）。
+`api_key` 可以原样存明文（LLM 配置页直接粘贴即可生效），也兼容 `${VAR}` 引用
+（由 `forge/env_expand.py` 在服务端运行时插值，适合部署侧 secret 注入）。
+读取接口只回脱敏值；明文与引用都不做落库拦截（2026-12-22 起放宽），唯一校验是
+不能包含换行符（避免 YAML 导出 / 单行展示被破坏）。
 
 ## 为什么 default_provider 单独一张表
 
@@ -33,15 +34,14 @@ PROVIDER_FIELDS = (
     "provider_url", "default_model", "small_fast_model",
     "model_aliases", "models",
     "max_tokens", "timeout", "context_limit", "max_output_tokens",
-    "proxy_num_retries", "api_key",
+    "proxy_num_retries", "think", "api_key",
     "created_at", "updated_at", "updated_by",
 )
 
 # 供应商内部名会拼进 record id：字母数字下划线，≤64 字符（与 llm_client.add_provider 一致）。
 _PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
-# api_key 只允许空串或 `${VAR}` / `${VAR:-default}` 引用字面量。
-_API_KEY_REF_RE = re.compile(r"^\$\{[^{}]+\}$")
+# api_key：原样存明文或 `${VAR}` 引用；只拦换行符（防破坏单行导出 / 展示）。
 
 
 class ProvidersRepoMixin:
@@ -76,14 +76,15 @@ class ProvidersRepoMixin:
         """整体覆盖写一个供应商。
 
         UPSERT 一句话完成新建与更新（避免「先查再决定 CREATE/UPDATE」之间的竞态）。
-        字段走闭集白名单；`api_key` 在落库前再拦一次明文（防御深度：即便绕过服务层
-        直接调仓储，也不会把密钥写进 DB）。
+        字段走闭集白名单；`api_key` 允许明文或 `${VAR}` 引用，仅拒绝换行符。
         """
         rid = self.provider_rid(name)
         patch = {k: v for k, v in (data or {}).items() if k in PROVIDER_FIELDS}
         key = patch.get("api_key", "")
-        if key and not _API_KEY_REF_RE.match(str(key).strip()):
-            raise ValueError("api_key 只能为空串或 ${VAR} 引用字面量，禁止写入明文密钥")
+        if key is not None and ("\n" in str(key) or "\r" in str(key)):
+            raise ValueError("api_key 不能包含换行符")
+        if "api_key" in patch and patch["api_key"] is None:
+            patch["api_key"] = ""
         patch["name"] = rid.split(":", 1)[1]
         await self._q("UPSERT $rid CONTENT $data",
                       {"rid": self._rid_obj(rid), "data": patch})

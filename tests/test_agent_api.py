@@ -25,6 +25,7 @@ class FakeDB:
         self.created_tasks = []
         self.gates = {}
         self.locks = {}
+        self.heartbeat_calls = []
 
     async def get_requirement(self, rid):
         return {"id": REQ, "collaborators": ["users:m"]} if rid == REQ else None
@@ -58,7 +59,8 @@ class FakeDB:
         if node_id in self.nodes and capabilities is not None:
             self.nodes[node_id]["capabilities"] = capabilities
 
-    async def renew_agent_lease(self, node_id, seconds):
+    async def renew_agent_lease(self, node_id, seconds, active_task_ids=None):
+        self.heartbeat_calls.append(("lease", node_id, active_task_ids))
         return 0
 
     async def expire_agent_tasks(self):
@@ -152,7 +154,9 @@ class FakeDB:
         return [dict(v) for k, v in self.locks.items()
                 if requirement_id is None or k[0] == requirement_id]
 
-    async def renew_requirement_locks_for_node(self, node_id, ttl_seconds=1800):
+    async def renew_requirement_locks_for_node(self, node_id, ttl_seconds=1800,
+                                               active_task_ids=None):
+        self.heartbeat_calls.append(("locks", node_id, active_task_ids))
         return 0
 
     async def expire_requirement_locks(self, grace_seconds=0):
@@ -237,6 +241,25 @@ async def test_heartbeat_touches_capabilities(wired):
     await agent_api.api_node_heartbeat(
         _req(node_token=out["node_token"]), {"capabilities": {"cli": ["claude"]}})
     assert wired.nodes[out["node_id"]]["capabilities"] == {"cli": ["claude"]}
+    # 旧节点未上报清单时保持全量续租（向后兼容）
+    assert wired.heartbeat_calls == [("lease", out["node_id"], None),
+                                     ("locks", out["node_id"], None)]
+
+
+async def test_heartbeat_forwards_active_task_ids(wired):
+    """节点上报活跃任务清单（含启动时的空清单）→ 租约与需求锁同口径透传。"""
+    out = await agent_api.api_register_node(_req(ADMIN), {"label": "机器 A"})
+    await agent_api.api_node_heartbeat(
+        _req(node_token=out["node_token"]),
+        {"capabilities": {}, "active_task_ids": ["t_alive"]})
+    await agent_api.api_node_heartbeat(
+        _req(node_token=out["node_token"]), {"capabilities": {}, "active_task_ids": []})
+    assert wired.heartbeat_calls == [
+        ("lease", out["node_id"], ["t_alive"]),
+        ("locks", out["node_id"], ["t_alive"]),
+        ("lease", out["node_id"], []),
+        ("locks", out["node_id"], []),
+    ]
 
 
 # ---------------------------------------------------------------------------

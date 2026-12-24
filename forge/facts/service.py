@@ -29,6 +29,7 @@ from .common import (
     extract_gap_rows,
     extract_new_decls,
     extract_refs,
+    fact_identity,
     now_iso,
 )
 from .render import render_facts_projection
@@ -425,8 +426,13 @@ class CodeFactsService:
 
         async with self.lock_for(requirement_id):
             st = await self.get_state(requirement_id) or empty_state()
-            before = {str(f.get("key") or "") for f in live_facts(st.get("facts") or [])
-                      if (f or {}).get("tier") == TIER_CITABLE}
+            # 失效判定按**行号无关同一性**比较：构建合入后符号挪行是常态，含行号的
+            # key 比较会把「符号还在、只是挪了位置」误报成失去可引用条目
+            # （签名不变、可引用数不变也照标脏，2026-12-22 实测误标 plan/design/build）。
+            # 报数仍按事实条数：同一符号的多条锚点（类声明 + 文档引用行）删文件时都算失去。
+            before_facts = [f for f in live_facts(st.get("facts") or [])
+                            if (f or {}).get("tier") == TIER_CITABLE]
+            before = {fact_identity(str(f.get("key") or "")) for f in before_facts}
             refs: Dict[str, List[str]] = {str(k): list(v or [])
                                           for k, v in (st.get("build_paths") or {}).items()}
             for sys_id, d in touched.items():
@@ -448,17 +454,22 @@ class CodeFactsService:
         # 重算放在锁外、写库之后：`derive` 自己取同一把锁，嵌套会自死锁。
         res = await self.derive(requirement_id, force=True, scope=sorted(touched))
         after_state = await self.get_state(requirement_id) or {}
-        after = {str(f.get("key") or "") for f in live_facts(after_state.get("facts") or [])
+        after = {fact_identity(str(f.get("key") or ""))
+                 for f in live_facts(after_state.get("facts") or [])
                  if (f or {}).get("tier") == TIER_CITABLE}
-        lost = sorted(before - after)
+        lost = sorted({str(f.get("key") or "") for f in before_facts
+                       if fact_identity(str(f.get("key") or "")) not in after})
         stale = sorted({k.split("|", 1)[0] for k in lost if "|" in k})
         marked = 0
         if lost and callable(self._mark_stale):
             try:
                 # `policy="facts"`：标脏范围按**清单参与模式**筛阶段，不按台账模式。
                 # 沿用台账口径会出现「台账关了、代码引用失效却没人被标脏」的静默漏传。
+                # source 必须用专用值 `code_facts`：它不是「上游阶段产出变更」，而是
+                # 「构建合入后清单失去可引用条目」——借阶段 id 当 source 会被前端
+                # 渲染成「上游（Build · 构建）已变更」，让用户以为依赖接错了（2026-12-22 实测）。
                 marked = int(await self._resolve(self._mark_stale, requirement_id,
-                                                 stale, "build", policy="facts") or 0)
+                                                 stale, "code_facts", policy="facts") or 0)
             except Exception as e:      # 传导失败不影响清单本身（判据已落库）
                 logger.warning(f"[facts] 构建后失效传导失败（req={requirement_id}）: {e}")
         logger.info(f"[facts] 构建后清单对齐（req={requirement_id}）：参与系统 "

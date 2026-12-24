@@ -45,7 +45,8 @@ from .stage_research import StageResearchMixin
 from .pending import StagePendingMixin
 from .stage_sections import validate_required_sections, extract_section_block
 from .stage_review import StageReviewMixin
-from .runners import StageRunnersMixin
+from .runners import StageRunnersMixin, format_test_evidence
+from .runners.runners_verify import defer_objective_verify_to_phase
 from .stage_reflection import StageReflectionMixin
 from .ledger import StageLedgerMixin
 from .facts import CodeFactsMixin
@@ -292,7 +293,10 @@ class StageOrchestrator(
             if not bc or not bc.get("checked"):
                 continue
             for r in bc.get("per_repo", []):
-                if r.get("skipped"):
+                # skipped（无可探测命令）/ inconclusive（验不了：缺依赖或缺工具）都不是
+                # 通过/未通过的结论，不进反思客观证据——否则评审员会把「验不了」当未通过
+                # 强制判 met=false（红线 6；与前端 StageCard 的过滤口径一致）。
+                if r.get("skipped") or r.get("inconclusive"):
                     continue
                 detail = (r.get("output_tail") or r.get("error") or "")[:1500]
                 outs.append({
@@ -432,14 +436,16 @@ class StageOrchestrator(
         #     写 ctx.run.test_check（随后随草稿持久化）。为让「落库前处理」在一处可见，
         #     纳入本链；它不改变 full，故不计入正文改写数。
         if stage.get("objective_verify") is True:
-            try:
-                valid = await self._list_valid_codebases(
-                    requirement_id, codebase_id=codebase_id)
-                self.ctx.run.test_check[codebase_id or ""] = await asyncio.to_thread(
-                    self._run_test_verification_sync, valid)
-            except Exception as e:
-                logger.warning(f"测试验证执行失败（非致命）: {e}")
-                self.ctx.run.test_check[codebase_id or ""] = {"checked": False, "per_repo": []}
+            cb_key = codebase_id or ""
+            # 预跑（run_stage 执行提示词前）已写槽位：不再重跑，避免同一轮测试跑两遍
+            # （且重跑可能因环境波动给出与已注入证据不一致的结论）。
+            if cb_key not in self.ctx.run.test_check:
+                eff = await self.effective_pipeline(requirement_id)
+                from .runners.runners_verify import parse_plan_test_commands
+                _plan_cmds = parse_plan_test_commands(full or "")
+                await self._run_test_verify_now(
+                    requirement_id, eff, codebase_id,
+                    plan_commands=_plan_cmds or None)
             steps.append({"name": "测试客观验证", "changed": False})
 
         # 2) 待确认/已确认分离（幂等）：把误写在「待确认事项」下的 - [x] 迁到「已确认事项」
@@ -556,6 +562,16 @@ class StageOrchestrator(
                          "都要原样保留（接口文件写方法名，DTO / 实体写类名）。")
             lines.append("若某个符号不在表里（说明该文件没有这个方法），就不要为它编行号——"
                          "只写接口类名并标「方法签名待代码核对」。")
+        # 代码引用门禁的逐条修复建议（`cites` 给的真符号 / 真行号）：每条标了「应为 证据：…」。
+        # 这类意见没有「「iface」→ path」句式（token 本身就是 path:line），上面两条定位通道
+        # 不会命中；必须显式说明「整串替换」，否则模型只看到报错措辞又会凭印象改行号。
+        if any("应为 证据：" in x for x in issues):
+            lines.append("")
+            lines.append("# 代码引用修复对照（**整串替换，不要自己改行号或括号内符号**）")
+            lines.append("上文中标有「应为 证据：<相对路径>:<行号>(<符号>)」的条目，"
+                         "请把正文里对应的旧引用整串替换成所给证据串；"
+                         "仍找不到真引用（如类名在仓库中不存在）就删掉该名字或改成不带类名的描述，"
+                         "不要换个猜的路径/行号再试一次。")
         prev = (prev_draft or "").strip()
         if prev:
             if len(prev) > max_prev:
@@ -588,6 +604,108 @@ class StageOrchestrator(
         except Exception as e:
             logger.warning(f"代理探活失败: {e}")
             return False
+
+    async def _run_test_verify_now(self, requirement_id: str, eff: Dict[str, Any],
+                                   codebase_id: Optional[str],
+                                   plan_commands: Optional[List[Dict[str, Any]]] = None
+                                   ) -> Dict[str, Any]:
+        """跑一次测试客观验证（范围按 build 变更收窄 + 计划命令优先）。
+
+        预跑与「子阶段产出计划后重跑」共用这一处，返回已验证结果字典；异常一律
+        降级为 `{checked: False, per_repo: []}`（非致命，不影响阶段运行）。
+        """
+        cb_key = codebase_id or ""
+        try:
+            valid = await self._list_valid_codebases(
+                requirement_id, codebase_id=codebase_id)
+            _scope = await self._test_verify_scope(requirement_id, eff, codebase_id)
+            if _scope is not None:
+                _narrowed = [cb for cb in valid if (
+                    cb.get("name") or Path(str(cb.get("local_path") or "")).name
+                ) in _scope]
+                if _narrowed:
+                    valid = _narrowed
+            if plan_commands:
+                res = await asyncio.to_thread(
+                    self._run_test_verification_sync, valid, plan_commands)
+            else:
+                res = await asyncio.to_thread(self._run_test_verification_sync, valid)
+            self.ctx.run.test_check[cb_key] = res
+            return res
+        except Exception as e:
+            logger.warning(f"测试验证执行失败（非致命）: {e}")
+            self.ctx.run.test_check[cb_key] = {"checked": False, "per_repo": []}
+            return self.ctx.run.test_check[cb_key]
+
+    async def _verify_refresh_from_plan(self, requirement_id: str, stage: Dict[str, Any],
+                                        codebase_id: Optional[str],
+                                        phase_ctx: Dict[str, str]) -> str:
+        """子阶段产出《自动化测试计划》后，按计划里的「自动化执行命令」重跑客观验证。
+
+        建议 4（计划 / 执行对齐）：计划声明了「该怎么跑测试」（可能是 UI 自动化、自定义脚本），
+        预跑阶段的零配置探测大概率跑不到这些命令。这里在消费证据的子阶段（提示词引用
+        `{test_evidence}` 的那个）渲染前，从上游子阶段正文抽命令并重跑，返回新证据文本。
+
+        计划未给出命令 / 命令全跑不出结论时，回落到已有证据（不覆盖、不报错）。
+        """
+        from .runners.runners_verify import parse_plan_test_commands
+        cmds: List[Dict[str, Any]] = []
+        for txt in (phase_ctx or {}).values():
+            found = parse_plan_test_commands(txt or "")
+            if found:
+                cmds = found
+                break
+        eff = await self.effective_pipeline(requirement_id)
+        if not cmds:
+            # 计划没给命令（或抽不到）：若预跑槽位为空，回落零配置探测跑一次，
+            # 不因为「计划没写」就把整个阶段降级成未执行（预跑已跑过则直接复用）。
+            if (codebase_id or "") in self.ctx.run.test_check:
+                return format_test_evidence(
+                    self.ctx.run.test_check.get(codebase_id or ""))
+            res = await self._run_test_verify_now(requirement_id, eff, codebase_id)
+            return format_test_evidence(res)
+        res = await self._run_test_verify_now(
+            requirement_id, eff, codebase_id, plan_commands=cmds)
+        return format_test_evidence(res)
+
+    async def _test_verify_scope(self, requirement_id: str, eff: Dict[str, Any],
+                                 codebase_id: Optional[str]) -> Optional[set]:
+        """测试客观验证的范围收窄：未选中单一系统时，只跑 build 阶段实际改到的仓库。
+
+        未选中系统时把全部绑定库都跑一遍，会把「本次需求没碰过的库」里的陈旧测试结果
+        一并当成本次证据（红了误拦、绿了虚高）。命中集合来自写码阶段状态里
+        `changed_files.per_repo`（git 真实检测结果，checked=True 才算）。
+
+        返回命中的仓库名集合；返回 None 表示不收窄（选中了单一系统 / 找不到写码阶段 /
+        没有 checked 的变更记录 / 探测失败），调用方按原范围跑。
+        """
+        if codebase_id:
+            return None
+        try:
+            code_stages = {
+                sid for sid, sdef in ((eff or {}).get("stages") or {}).items()
+                if isinstance(sdef, dict) and self.stage_writes_code(sdef)
+            }
+            if not code_stages:
+                return None
+            states = await self.state.list_states(requirement_id) or {}
+            hit: set = set()
+            found = False
+            for (sid, _cb), rec in states.items():
+                if sid not in code_stages or not isinstance(rec, dict):
+                    continue
+                changed = rec.get("changed_files")
+                if not isinstance(changed, dict) or not changed.get("checked"):
+                    continue
+                found = True
+                for row in changed.get("per_repo") or []:
+                    if isinstance(row, dict) and row.get("repo") and (
+                            row.get("added") or row.get("modified") or row.get("deleted")):
+                        hit.add(str(row["repo"]))
+            return hit if (found and hit) else None
+        except Exception as e:
+            logger.warning(f"测试验证范围收窄失败（按全量绑定跑）: {e}")
+            return None
 
     async def _finalize_stage_draft(self, c: FinalizeContext) -> AsyncIterator[dict]:
         """收尾段：草稿落库 → 落库后处理 → 反思自动修复。
@@ -913,13 +1031,57 @@ class StageOrchestrator(
             elif ev.get("degraded_reason"):
                 degraded_reason = ev.get("degraded_reason")
         try:
+            # ---- 测试客观验证（objective_verify）前移：必须在任何子阶段提示词渲染之前完成 ----
+            # 旧时序把它放在 _apply_post_run_transforms（子阶段都写完之后），导致《测试执行报告》
+            # 永远拿不到真实执行记录，只能写「未执行」，而门禁又只读报告文本 → 真跑通也会被拦。
+            # 这里先跑一次、写 ctx.run.test_check，并格式化为 test_evidence 注入提示词；
+            # 后续 post_run_transforms 的 1b 步发现槽位已有结果就不再重跑。
+            #
+            # 例外（建议 4）：计划命令只能由前序子阶段产出（如 test_architect 写《自动化测试计划》）。
+            # 这种形态下预跑探测命令只会白跑一遍（随后按计划命令重跑、结果还可能互相矛盾），
+            # 故推迟到消费 `{test_evidence}` 的子阶段执行（由 `_verify_refresh_from_plan` 完成）。
+            test_evidence = ""
+            if stage.get("objective_verify") is True:
+                cb_key = codebase_id or ""
+                deferred = defer_objective_verify_to_phase(stage)
+                if deferred:
+                    yield {"type": "notice",
+                           "text": "\n🔧 自动化测试验证将在《自动化测试计划》产出后按其「自动化执行命令」执行…\n"}
+                else:
+                    yield {"type": "notice",
+                           "text": "\n🔧 正在对各绑定代码库执行自动化测试验证（探测测试命令并实跑）…\n"}
+                if not deferred:
+                    try:
+                        res = await self._run_test_verify_now(requirement_id, eff, codebase_id)
+                        for r in res.get("per_repo", []):
+                            if r.get("skipped"):
+                                yield {"type": "notice",
+                                       "text": f"  · {r['repo']}: 跳过（{r['skipped']}）\n"}
+                                continue
+                            if r.get("inconclusive"):
+                                status = "⚠️ 验不了（缺工具/依赖，非未通过）"
+                            elif r.get("passed") is True:
+                                status = "✅ 通过"
+                            elif r.get("passed") is False:
+                                status = "❌ 未通过"
+                            else:
+                                status = "⚠️ 结果不明"
+                            yield {"type": "notice",
+                                   "text": f"  · {r['repo']}: {status}（命令：{r.get('command')}）\n"}
+                    except Exception as e:
+                        logger.warning(f"测试验证执行失败（非致命）: {e}")
+                        self.ctx.run.test_check[cb_key] = {"checked": False, "per_repo": []}
+                test_evidence = format_test_evidence(self.ctx.run.test_check.get(cb_key))
+            # 仅当确有客观证据时才缀上该 kwarg：测试桩（_fake_run_doc 等）签名未必
+            # 接受新参数，无条件传会让与本改动无关的用例失败。
+            evidence_kw: Dict[str, Any] = {"test_evidence": test_evidence} if test_evidence else {}
             if stage_mode == "shell":
                 # 执行器：借用外部 CLI（claude）的执行能力执行本阶段
                 buf = []
                 async for chunk in self._run_shell_stage(
                     stage, requirement_id, provider, model, stage_shell_cli,
                     code_changes=code_changes, codebase_id=codebase_id,
-                    fix_feedback=fix_feedback
+                    fix_feedback=fix_feedback, **evidence_kw
                 ):
                     # 区分事件（dict，如 notice/thought/usage）与正文（str）：
                     # 正文进草稿 buf；usage 事件由 _acc_usage 累加（token/cost 落库通道，
@@ -942,7 +1104,7 @@ class StageOrchestrator(
                 buf = []
                 async for ev in self._run_doc(stage, requirement_id, stage_provider, stage_model,
                                               code_changes=code_changes, codebase_id=codebase_id,
-                                              fix_feedback=fix_feedback):
+                                              fix_feedback=fix_feedback, **evidence_kw):
                     et = ev.get("type", "content")
                     if et == "content":
                         buf.append(ev["text"])
@@ -967,7 +1129,7 @@ class StageOrchestrator(
                 buf = []
                 async for ev in self._run_multi_doc(stage, requirement_id, stage_provider, stage_model,
                                                     code_changes=code_changes, codebase_id=codebase_id,
-                                                    fix_feedback=fix_feedback):
+                                                    fix_feedback=fix_feedback, **evidence_kw):
                     et = ev.get("type", "content")
                     if et == "content":
                         buf.append(ev["text"])
@@ -986,11 +1148,12 @@ class StageOrchestrator(
                         yield self._render_run_chunk(ev)
                 full = self.strip_narration("".join(buf))
             elif kind == "claude_code":
-                # 自研构建：forge 自带 LLM 产出「构建方案」文档（不实际改码）；
-                # 若要 Claude Code 直接改码，请在定制入口把执行模式切到「执行器」。
+                # 自研构建：forge 自带 LLM 通过工具循环直接修改代码库（与 shell 构建同构：
+                # 隔离副本 + 变更检测 + 构建验证），并在最后输出《构建变更说明》文档。
                 buf = []
                 async for ev in self._run_build_self(stage, requirement_id, stage_provider, stage_model,
                                                      code_changes=code_changes,
+                                                     codebase_id=codebase_id,
                                                      fix_feedback=fix_feedback):
                     et = ev.get("type", "content")
                     if et == "content":
@@ -1084,9 +1247,18 @@ class StageOrchestrator(
                     # 构建 / 测试等客观验证的结果作为硬证据喂给反思（仅对应阶段有值，其余阶段为空）。
                     # 例如构建/编译失败、或自动化测试未通过时，反思必须把对应的验收标准判定为未满足。
                     verifications = self._objective_verifications_for_reflection(codebase_id)
+                    # 构建阶段：把系统 git 检测到的真实落盘文件清单作为事实证据喂给反思。
+                    # 否则反思只能读到正文自述与历史确认项，会把「已完成代码落地」一律当
+                    # 自声明判未满足（2026-12-18 build 复盘误判）。
+                    change_evidence = self._change_evidence_from_changes(
+                        (self.ctx.run.build_changes or {}).get(codebase_id or ""))
+                    _refl_kwargs = {"verifications": verifications}
+                    # 仅在确有 git 证据时传新参数：保持对测试替身 / 旧调用签名的兼容
+                    if change_evidence:
+                        _refl_kwargs["change_evidence"] = change_evidence
                     async for ev in self._reflect_on_acceptance(
                             stage, requirement_id, full, acceptance,
-                            stage_provider, stage_model, verifications=verifications):
+                            stage_provider, stage_model, **_refl_kwargs):
                         et = ev.get("type", "content")
                         if et == "content":
                             # 反思 Markdown：仅进控制台实时展示，不计入草稿 full

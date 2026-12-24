@@ -10,7 +10,11 @@ from typing import (
     Optional,
     Tuple,
 )
-from ..stage_constants import _PENDING_SECTION_RE
+from ..stage_constants import (
+    _PENDING_SECTION_RE,
+    is_confirmed_heading,
+    is_pending_heading,
+)
 
 from .common import (
     _EXCLUDE_HEADING_RE,
@@ -85,9 +89,10 @@ _NEGATED_GAP_RE = re.compile(r"(无|不存在|没有|零)[^，。;；、]{0,4}(�
 _SCOPE_ESCAPE_WORDS = ("未验证", "待对端调研确认", "待确认")
 
 # 这些章节里提对端系统 + 缺口词是合理的：交互章必须写对端交互，待确认/已确认章是对既往
-# 结论的镜像，不参与「越界判定」扫描。
+# 结论的镜像，不参与「越界判定」扫描。确认类章节走 is_pending_heading / is_confirmed_heading
+# （剥括注 + 整名比对），不再把关键词拼进正则——否则正文小节括注里带「待确认事项」会被整章跳过。
 _SCOPE_SKIP_HEADING_RE = re.compile(
-    _STRICT_INTERACTION_HEADING_RE.pattern + r"|跨系统交互清单|待确认事项|已确认事项")
+    _STRICT_INTERACTION_HEADING_RE.pattern + r"|跨系统交互清单")
 
 
 def _snippet(line: str, peers: List[str], width: int = 56) -> str:
@@ -130,7 +135,8 @@ def _scope_verdict_lines(text: str,
             # 只用「交互章 + 待确认/已确认章」做豁免。**不能**复用 _EXCLUDE_HEADING_RE：
             # 它含「可行性|结论|影响范围」等词，会把最需要检查的「可行性结论」「业务影响
             # 范围」两章整体跳过（实测漏检：结论句里的「缺口主要集中在订单系统侧」没被报）。
-            skip = bool(_SCOPE_SKIP_HEADING_RE.search(title))
+            skip = (bool(_SCOPE_SKIP_HEADING_RE.search(title))
+                    or is_pending_heading(title) or is_confirmed_heading(title))
             continue
         if skip:
             continue

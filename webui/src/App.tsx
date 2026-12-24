@@ -15,7 +15,8 @@ import { LockBanner } from "./components/LockBanner";
 import { StageOverrideDialog } from "./components/StageOverrideDialog";
 import { SystemCapsuleBar, type SystemStatus } from "./components/SystemCapsuleBar";
 import { CreateRequirementDialog } from "./components/CreateRequirementDialog";
-import { RequirementEditDialog } from "./components/RequirementEditDialog";
+import { RequirementConfigDialog } from "./components/RequirementConfigDialog";
+import { RequirementContentWorkspace } from "./components/RequirementContentWorkspace";
 import { UserManagementDialog } from "./components/UserManagementDialog";
 import { Login } from "./components/Login";
 import { FullscreenReaderDialog } from "./components/dialogs/FullscreenReaderDialog";
@@ -410,7 +411,8 @@ function AppInner() {
     editDialogId, setEditDialogId, editDialogReq,
     reqMgmtOpen, reqMgmtBusy, resetTargetId,
     handleEditRequirement,
-    saveRequirementById,
+    saveRequirementContent,
+    saveRequirementConfig,
     applyDocUpload,
     handleCreated,
     handleResetClick,
@@ -444,9 +446,46 @@ function AppInner() {
     const target = id ?? selectedId;
     if (!target) return;
     setEditCodebasesExpanded(true);
+    setContentEditId(null); // 配置弹窗与内容编辑视图互斥：开配置就退出主区编辑
     setEditDialogId(target);
     if (target !== selectedId) loadRequirement(target);
   }, [selectedId, setEditDialogId, loadRequirement]);
+
+  // 内容编辑视图目标：非空即主区切为编辑器（侧栏列表与右侧节点保留）。
+  // 与配置弹窗互斥——同一时刻只有一个编辑入口激活，避免两处表单互相覆盖。
+  const [contentEditId, setContentEditId] = useState<string | null>(null);
+  const contentEditReq = contentEditId ? requirements.find((r) => r.id === contentEditId) ?? null : null;
+
+  // 侧栏「编辑内容」：先按 id 拉全量回填（列表不返回正文），再切主区进编辑视图。
+  // 目标可来自任意卡片（与当前选中需求不同）——同时载入看板，避免编辑 A 却是 B 的上下文。
+  const openContentEdit = useCallback((id: string) => {
+    void api.getRequirement(id)
+      .then((full) => setRequirements((prev) => prev.map((m) => (m.id === id ? { ...m, ...full } : m))))
+      .catch(() => { /* 拉取失败仍进入编辑（列表记录兜底） */ });
+    if (id !== selectedId) loadRequirement(id);
+    setEditDialogId(null); // 退出配置弹窗
+    setEditCodebasesExpanded(false);
+    setContentEditId(id);
+  }, [selectedId, loadRequirement, setRequirements, setEditDialogId]);
+
+  // 侧栏「需求配置」：打开轻量配置弹窗（代码库区块默认收起）。
+  const openConfig = useCallback((id: string) => {
+    setEditCodebasesExpanded(false);
+    setContentEditId(null);
+    handleEditRequirement(id);
+  }, [handleEditRequirement]);
+
+  // 文档导入即时落盘（内容编辑视图与配置弹窗共用）：FormData 文件名必须是 .md
+  // （原始 docx/pdf 早已在浏览器侧转换完毕）。按目标 id 上传，不依赖当前选中需求。
+  const uploadDocFor = useCallback(async (id: string, markdown: string, sourceName: string, name: string) => {
+    const res = await api.uploadRequirementDoc(
+      id,
+      new Blob([markdown], { type: "text/markdown" }),
+      `${name || "需求文档"}.md`,
+    );
+    await applyDocUpload(id, res);
+    push(`已从 ${sourceName} 导入需求文档，相关阶段已标记需重新运行`, "ok");
+  }, [applyDocUpload, push]);
   // 侧栏「放大预览」入口：作用于该卡片对应的需求（保留 id 透传）
   const openCodebases = useCallback((id: string) => openCodebaseEdit(id), [openCodebaseEdit]);
   // 运行门禁引导（useStageRun）：无参即作用于当前选中需求
@@ -455,6 +494,26 @@ function AppInner() {
   // 一键采纳「评审范围 4 要素」的建议值（review 卡片上的入口，多系统时 N×4 项）。
   // 确认后必须把**两份**状态一起刷新：阶段总览（待确认项 / 运行门禁）与 reviewScope
   // （运行前门禁的判据）。只刷一份会重新制造「卡片已清空、点运行仍说范围未确认」的死循环。
+  // 编辑单个评审范围参数（时间窗 / 匹配关键字）：保存即确认该项并刷新两份状态
+  // （阶段总览的确认门禁 + reviewScope 面板的生效值展示），与 handleConfirmReviewScope 同口径。
+  const handleEditScopeItem = useCallback(async (scopeKey: string, value: string, itemText: string) => {
+    if (!selectedId) return;
+    try {
+      await api.editReviewScopeItem(selectedId, scopeKey, value, itemText, currentCodebaseId);
+      const scope = executionAvailable
+        ? await api.getReviewScope(selectedId, currentCodebaseId).catch(() => null)
+        : null;
+      setReviewScope(scope);
+      try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不否认已保存 */ }
+      push(value.trim()
+        ? "评审范围参数已更新，并回到「待确认」：请在评审卡片顶部点「确认此范围」后才生效"
+        : "已清除自定义值，回到自动建议值（需重新确认评审范围）", "ok");
+    } catch (e) {
+      push("保存评审范围失败：" + (e as Error).message, "err");
+      throw e;   // 卡片据此保留编辑态，用户可直接改
+    }
+  }, [selectedId, currentCodebaseId, setReviewScope, refreshStages, push]);
+
   const handleConfirmReviewScope = useCallback(async () => {
     if (!selectedId) return;
     try {
@@ -464,7 +523,7 @@ function AppInner() {
         : null;
       setReviewScope(scope);
       try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不否认已确认 */ }
-      push("已按建议值采纳评审范围，现在可以运行评审了", "ok");
+      push("评审范围已确认并锁定，现在可以运行评审了", "ok");
     } catch (e) {
       push("确认评审范围失败：" + (e as Error).message, "err");
     }
@@ -879,11 +938,8 @@ function AppInner() {
           pendingId={pendingSelectId}
           onSelect={handleSelectRequirement}
           onNew={() => setCreateOpen(true)}
-          onEdit={(id) => {
-            // 普通「编辑」入口保持代码库区块收起，避免上一次从「关联代码库」入口打开的状态残留
-            setEditCodebasesExpanded(false);
-            handleEditRequirement(id);
-          }}
+          onEdit={openContentEdit}
+          onConfigure={openConfig}
           onReset={handleResetClick}
           onCustomizePipeline={openPipelineCustomize}
           onOpenCodebases={openCodebases}
@@ -934,7 +990,20 @@ function AppInner() {
             />
           )}
 
-          {selectedId && selectedRequirement && (
+          {/* 内容编辑视图：占主区中间栏，侧栏列表与右侧节点保留。
+              与看板互斥——编辑正文时不再渲染阶段看板，避免两块写作区同屏争抢注意力。 */}
+          {contentEditReq && (
+            <RequirementContentWorkspace
+              requirement={contentEditReq}
+              onBack={() => setContentEditId(null)}
+              onSaveFields={saveRequirementContent}
+              onUploadDoc={(id, markdown, sourceName) =>
+                uploadDocFor(id, markdown, sourceName, contentEditReq.name)}
+              onOpenConfig={() => openConfig(contentEditReq.id)}
+            />
+          )}
+
+          {!contentEditReq && selectedId && selectedRequirement && (
             <>
               {/* 环节/系统工具条：压成**单行**，按语义分三段（环节 | 系统 | 视图）。
                   此前是 flex-wrap 单行塞不下就折成两行：上一环节在最左、下一环节在最右，
@@ -1126,6 +1195,7 @@ function AppInner() {
                     reviewScope={reviewScope}
                     reviewScopeLoading={scopeLoading}
                     onConfirmReviewScope={handleConfirmReviewScope}
+                    onEditScopeItem={handleEditScopeItem}
                     onBindCodebase={() => openCodebaseEdit()}
                     requirementId={selectedId}
                     requirementName={selectedRequirement?.name}
@@ -1216,7 +1286,7 @@ function AppInner() {
         references={selectedRequirement?.references}
       />
 
-      {/* 关联代码库已并入下方 RequirementEditDialog，不再有独立弹窗 */}
+      {/* 关联代码库并入「需求配置」弹窗（下方 RequirementConfigDialog），不再有独立弹窗 */}
 
       {/* 跨系统交互契约台账（需求级虚拟阶段）：条目表 + 逐条确认 + 重新归并 */}
       <InteractionLedgerDialog
@@ -1285,6 +1355,7 @@ function AppInner() {
         onReasonChange={(v) => setExemption((p) => (p ? { ...p, reason: v } : p))}
         onConfirm={confirmWithExemption}
         onReReflect={(sid) => { setExemption(null); handleReReflect(sid); }}
+        onRerunWithFeedback={(sid) => { setExemption(null); handleRun(sid, "gate_fix"); }}
       />
 
       {/* 缺章自愈环：确认被章节契约拦下、且失败项均为纯缺章时，提供一键自动补章入口 */}
@@ -1390,26 +1461,15 @@ function AppInner() {
         }}
       />
 
-      <RequirementEditDialog
-        requirement={editDialogReq}
+      <RequirementConfigDialog
+        requirement={contentEditId ? null : editDialogReq}
         users={users}
         initialCodebasesExpanded={editCodebasesExpanded}
         onClose={closeEditDialog}
-        onSave={saveRequirementById}
+        onSaveFields={saveRequirementConfig}
         onCloseRequirement={closeRequirement}
         onReopenRequirement={reopenRequirement}
         onArchiveRequirement={archiveRequirement}
-        onUploadDoc={async (id, markdown, sourceName) => {
-          // 与 CodebasePanel 一致：文档导入即时落盘，不等「保存修改」。
-          // FormData 文件名必须是 .md（原始 docx/pdf 早已在浏览器侧转换完毕）。
-          const res = await api.uploadRequirementDoc(
-            id,
-            new Blob([markdown], { type: "text/markdown" }),
-            `${editDialogReq?.name || "需求文档"}.md`,
-          );
-          await applyDocUpload(id, res);
-          push(`已从 ${sourceName} 导入需求文档，相关阶段已标记需重新运行`, "ok");
-        }}
         onCodebasesChanged={async (id) => {
           setCbBadgeKey((k) => k + 1); // 侧栏「📦 N」徽标即时反映新绑定
           await refreshMeta();

@@ -21,7 +21,7 @@ import asyncio
 import logging
 import time
 from datetime import datetime
-from typing import Dict, Any, Optional, AsyncIterator
+from typing import Dict, Optional, AsyncIterator
 
 from .requirement_lock import RequirementLocked, lock_message  # noqa: F401 - 历史测试经此模块导入
 from .gate_events import GATE_BLOCK_EVENT_TYPES  # noqa: F401 - 拦截事件闭集唯一源
@@ -521,7 +521,10 @@ class StageRunManager:
                             session._mark("blocked")
                             await self._record_run(
                                 session, status="blocked", outcome="blocked",
-                                blocked_type=etype, finished_at=datetime.now().isoformat(),
+                                blocked_type=etype,
+                                reason_detail=str(ev.get("message") or ev.get("text")
+                                                  or "")[:300] or None,
+                                finished_at=datetime.now().isoformat(),
                                 **{k: v for k, v in planned.items()})
                             return
                     else:

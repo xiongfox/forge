@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ExecutorModels } from "../../lib/api";
 import { PLAN_SELECT_CLASS } from "./modelPlanSelect";
 
@@ -26,16 +26,47 @@ export function CliModelSelect({
   meta?: ExecutorModels;
   /** 选中执行器时懒加载清单（内部按 id 去重，可安全重复调用） */
   onLoad: (cli: string) => void;
-  /** 绕过后端缓存重新探测（换账号登录 / 改了自定义模型后） */
-  onRefresh?: (cli: string) => void;
+  /** 绕过后端缓存重新探测（换账号登录 / 改了自定义模型后）。返回探测结果时用于回显结果 */
+  onRefresh?: (cli: string) => void | Promise<ExecutorModels | null | void>;
   onChange: (model: string) => void;
   ariaLabel?: string;
 }) {
-  // 选中执行器即拉清单。onLoad 在 useProviders 里是 useCallback 稳定引用，
-  // 不会因为父组件重渲染而反复请求；后端还有 300s 缓存 + in-flight 合并兜底。
+  // 选中执行器即拉清单。用 ref 持有 onLoad：父组件（StageCard）传的是内联箭头函数，
+  // 每次渲染都是新引用，直接放进依赖会让 effect 跟着父组件重渲染反复触发请求。
+  const onLoadRef = useRef(onLoad);
+  onLoadRef.current = onLoad;
   useEffect(() => {
-    if (cli) onLoad(cli);
-  }, [cli, onLoad]);
+    if (cli) onLoadRef.current(cli);
+  }, [cli]);
+
+  // 重新探测必须有进行中/结果反馈：探测要 fork 一次 CLI（约 6~10s），
+  // 无反馈时点了 ↻ 看起来像「没触发」；同时进行中/成功失败都以本地状态显式告知。
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshNote, setRefreshNote] = useState("");
+  const refreshingRef = useRef(false);
+  const handleRefresh = async () => {
+    if (!onRefresh || refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    setRefreshNote("");
+    try {
+      const res = await onRefresh(cli);
+      // 只有拿到真实探测结果才回显结论；返回 undefined 的只读调用方不编结果
+      if (res && typeof res === "object") {
+        const logged = (res as ExecutorModels).auth?.logged_in;
+        if (logged === true) setRefreshNote("已重新探测：登录态正常");
+        else if (logged === false) setRefreshNote("已重新探测：仍未检测到登录态");
+        else setRefreshNote("已重新探测");
+      } else if (res === null) {
+        setRefreshNote("重新探测失败，请重试");
+      }
+    } catch {
+      setRefreshNote("重新探测失败，请重试");
+    } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
+  };
 
   const loading = !meta;
   const canSelect = !!meta?.supports_model_selection;
@@ -58,7 +89,8 @@ export function CliModelSelect({
     loginBlocked ? guidance?.text : "",
     loginBlocked ? "登录后在终端完成授权，再点 ↻ 重新探测；登录态保存在本机，forge 不代持凭据" : "",
     hint,
-    meta?.source === "help" ? "清单来自该 CLI 的 --help（随登录态变化）" : "",
+    meta?.source === "account" ? "清单来自该 CLI 当前账号实际可用的模型（随登录账号变化）" : "",
+    meta?.source === "help" ? "清单来自该 CLI 的 --help 候选（未登录时如此，可能不等于账号实际可用）" : "",
     meta?.source === "cli" ? "清单来自该 CLI 的 models 命令" : "",
     onRefresh ? "点击 ↻ 重新探测" : "",
   ].filter(Boolean).join("；");
@@ -108,16 +140,25 @@ export function CliModelSelect({
         </span>
       )}
       {onRefresh && (
-        <button
-          type="button"
-          disabled={disabled || loading}
-          onClick={() => onRefresh(cli)}
-          className="rounded px-1 text-[11px] text-fg-3 hover:text-fg-1 disabled:opacity-40"
-          title="重新探测模型清单（换账号登录后使用）"
-          aria-label="刷新模型清单"
-        >
-          ↻
-        </button>
+        <>
+          <button
+            type="button"
+            // 只有外部写入中（如模型方案保存中）或本次探测进行中才禁用；
+            // 不再依赖 `loading = !meta`：首次探测失败/超时后 meta 永远缺失，
+            // 旧条件会让 ↻ 永久置灰，用户明知已登录也无入口重新探测（2026-12-18 实测）。
+            disabled={disabled || refreshing}
+            aria-busy={refreshing || undefined}
+            onClick={() => void handleRefresh()}
+            className="rounded px-1 text-[11px] text-fg-3 hover:text-fg-1 disabled:opacity-40"
+            title="重新探测模型清单（换账号登录后使用）"
+            aria-label="刷新模型清单"
+          >
+            {refreshing ? "探测中…" : "↻"}
+          </button>
+          {refreshNote && (
+            <span className="text-[11px] text-fg-2" aria-live="polite">{refreshNote}</span>
+          )}
+        </>
       )}
     </>
   );

@@ -50,3 +50,5 @@ def test_list_stages_no_requirement_serializes_without_500(client):
         assert "reflection_stalled" in st
         assert "fix_mode" in st
         assert "confirm_exemptions" in st
+        # P0：写码阶段附带的构建副本状态字段（无 requirement_id 时为 None，不能缺键）
+        assert "build_sandbox" in st and st["build_sandbox"] is None

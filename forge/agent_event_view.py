@@ -48,6 +48,10 @@ def to_browser_event(ev: Dict[str, Any]) -> Dict[str, Any]:
             out["stage"] = data.get("stage") or ""
         elif etype == "binding_untrusted":
             out["bindings"] = data.get("bindings") or []
+        elif etype == "build_sandbox_pending":
+            # 待处理的构建副本（系统名 / 路径 / 脏文件数 / 领先提交数）：前端据此把
+            # 提示里的「处理构建副本」按钮与卡片上的副本面板对上
+            out["pending"] = data.get("pending") or []
         elif etype == "executor_login_required":
             # 登录引导结构化字段：前端可逐条展示步骤 / 命令；message 已是完整多行引导
             out["executor"] = data.get("executor") or ""

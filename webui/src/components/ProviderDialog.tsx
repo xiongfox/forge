@@ -9,7 +9,7 @@ import { cn } from "../lib/utils";
 // litellm_config.yaml 维护）；本页维护每个供应商的「供应商名称 / 类型 / 供应商地址（真实后端，
 // 元数据/路由参考）+ 密钥 + 模型（清单中点击任一模型即设为默认模型）+ 上下文窗口 / 输出上限」。
 // 窗口大小会被两条预检直接使用：自研路径的 prompt 体量校验、执行器路径的 CLI 固有开销 + 输出预留。
-// 留空 = 不配置（不启用预检 / 走默认值）；写回 providers.yaml 后热生效，无需重启。
+// 窗口预算留空 = 未配置（上下文窗口不启用预检 / 输出上限走代码默认值，见 BUDGET_HINT）；写回 providers.yaml 后热生效，无需重启。
 // 顶部「已配置供应商」列表支持查看 / 切换 / 新增 / 删除（执行器后端 claude_cli 不算供应商，不在此列）。
 // 内部名（yaml 键）不在界面暴露：新增时由供应商名称自动派生，编辑时沿用既有键。
 type FormState = {
@@ -52,6 +52,12 @@ const parseBudget = (s: string): number | null => {
   const n = Number(v);
   return n > 0 && n <= 10_000_000 ? n : null;
 };
+// 空值语义单一口径（提示 / 占位 / 报错共用，避免「不限制」「不配置」「用默认值」互相打架）：
+//   上下文窗口留空 = 不启用提示词体量预检（即不限制提示词体量）；
+//   输出上限留空   = 用代码默认值（自研路径 max_tokens、执行器路径 max_output_tokens）。
+// 两者留空都可直接保存；把已填值清空则提交 0 让后端删除该字段。
+const BUDGET_ERR = "窗口大小 / 输出上限必须是正整数（tokens）；留空即恢复未配置（不启用预检 / 用默认值），可直接保存";
+const BUDGET_HINT = "上下文窗口留空 = 不启用提示词体量预检（不限制）；输出上限留空 = 用默认值。两者留空均可保存；执行器路径还会另扣 CLI 固有开销。";
 const budgetSame = (form: string, detail?: number | null) =>
   parseBudget(form) === (detail ?? 0);
 // 表格里把 262144 显示成 256k，比一串数字好扫读
@@ -249,7 +255,7 @@ export function ProviderDialog({
       const context_limit = parseBudget(form.context_limit);
       const max_tokens = parseBudget(form.max_tokens);
       if (context_limit === null || max_tokens === null) {
-        setFormErr("窗口大小 / 输出上限必须是正整数（tokens），留空表示不配置");
+        setFormErr(BUDGET_ERR);
         return;
       }
       // 内部名（yaml 键）由供应商名称自动派生，不在界面暴露
@@ -278,7 +284,7 @@ export function ProviderDialog({
       const context_limit = parseBudget(form.context_limit);
       const max_tokens = parseBudget(form.max_tokens);
       if (context_limit === null || max_tokens === null) {
-        setErr("窗口大小 / 输出上限必须是正整数（tokens），留空表示不配置");
+        setErr(BUDGET_ERR);
         return;
       }
       const patch: Record<string, unknown> = {};
@@ -593,7 +599,7 @@ export function ProviderDialog({
             <Input
               value={form.api_key}
               onChange={(e) => setF("api_key", e.target.value)}
-              placeholder="本地模型可留空"
+              placeholder="直接粘贴密钥（保存到供应商配置，读取脱敏）；本地模型可留空，也支持 ${VAR} 引用"
               className="h-8 flex-1 text-[12px] font-mono"
             />
           </Field>
@@ -704,7 +710,7 @@ export function ProviderDialog({
                 placeholder={
                   detail.api_key_masked
                     ? `已配置 ${detail.api_key_masked}（留空保持不变）`
-                    : "未配置，输入密钥（明文写入 providers.yaml）"
+                    : "直接粘贴密钥（保存到供应商配置，读取脱敏）；也支持 ${VAR} 引用"
                 }
                 className="h-8 w-full pl-8 pr-8 text-[12px] font-mono"
               />
@@ -761,7 +767,13 @@ export function ProviderDialog({
             <span className="text-[11px] text-muted-foreground flex-1">
               保存后立即写回 providers.yaml 并热生效，无需重启服务。
             </span>
-            <Button size="sm" variant="primary" onClick={submit} disabled={busy || !dirty}>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={submit}
+              disabled={busy || !dirty}
+              title={!dirty ? "没有改动，无需保存（窗口预算留空即不启用预检，可直接保存其它改动）" : undefined}
+            >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
               保存
             </Button>
@@ -821,7 +833,7 @@ function ExecutorBudgetSection({
     const context_limit = parseBudget(d.context_limit);
     const max_output_tokens = parseBudget(d.max_output_tokens);
     if (context_limit === null || max_output_tokens === null) {
-      setErr((prev) => ({ ...prev, [p.name]: "窗口大小 / 输出上限必须是正整数（tokens），留空表示不配置" }));
+      setErr((prev) => ({ ...prev, [p.name]: BUDGET_ERR }));
       return;
     }
     const patch: Record<string, number> = {};
@@ -874,6 +886,7 @@ function ExecutorBudgetSection({
                   variant="primary"
                   onClick={() => save(p)}
                   disabled={busy === p.name || !dirty(p)}
+                  title={!dirty(p) ? "没有改动，无需保存（预算留空即恢复未配置）" : undefined}
                 >
                   {busy === p.name ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                   保存预算
@@ -888,7 +901,7 @@ function ExecutorBudgetSection({
 }
 
 // 上下文预算：窗口大小 + 输出上限。两者共同决定提示词还剩多少空间，故放在同一组。
-// 留空 = 不在 providers.yaml 写该字段（自研路径不启用预检 / 用代码默认值）。
+// 空值语义统一见 BUDGET_HINT / BUDGET_ERR：留空 = 不写该字段（窗口不启用预检 / 输出走默认值），可直接保存。
 function BudgetFields({
   contextLimit, maxTokens, onContextLimit, onMaxTokens,
   contextPlaceholder = "如 262144；留空 = 不启用预检",
@@ -931,7 +944,7 @@ function BudgetFields({
         <p className="text-[11px] text-muted-foreground leading-tight">
           {left !== null
             ? `提示词可用约 ${left.toLocaleString()} tokens（窗口 − 输出上限）`
-            : "窗口用于提示词体量预检；留空表示不限制。执行器路径还会另扣 CLI 固有开销。"}
+            : BUDGET_HINT}
         </p>
       </div>
     </div>

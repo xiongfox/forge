@@ -8,6 +8,8 @@
    的约定。给它 ID 等于允许产出写「证据：新增文件:1」来自证既有性。
 3. 预算按层配额，但 **① 层优先吃满**：先按各自配额渲染，②③④ 没用完的额度
    回头补给 ①。② 层少几条只是少点提示，① 层被挤掉才会把模型推回自己编行号。
+   有预算路径（P2-⑤）进一步把 ① 的初始配额从 60% 提到 75%、条数上限从 80 提到
+   160，让需求相关的真实类尽量塞进可引用层；无预算（budget=None）路径保持原样。
 """
 
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,8 +30,14 @@ from .common import (
 from .store import live_facts
 
 # 各层字符配额（占本块总预算的比例；④ 的余量留给 ①）
+# 无预算（budget=None）路径保持旧常量不变，保证向后兼容。
 TIER_BUDGET_RATIO = {TIER_CITABLE: 0.60, TIER_EXISTS: 0.15,
                      TIER_CONTRACT: 0.10, TIER_NEW: 0.05}
+# 有预算路径的 ① 层优先级（P2-⑤）：压缩 ②③④ 的初始配额给可引用层，同时放宽条数上限，
+# 让需求相关的真实类尽量进 ① 层——① 层被挤掉会把模型推回自己编行号/编类名。
+BUDGET_TIER_BUDGET_RATIO = {TIER_CITABLE: 0.75, TIER_EXISTS: 0.10,
+                            TIER_CONTRACT: 0.10, TIER_NEW: 0.05}
+BUDGET_CITABLE_ITEM_CAP = 160
 # 无预算上限（窗口足够大）时各层条数上限：清单本身也要有界
 TIER_ITEM_CAP = {TIER_CITABLE: 80, TIER_EXISTS: 40, TIER_CONTRACT: 30, TIER_NEW: 12}
 TIER_HEAD = {
@@ -80,9 +88,14 @@ def render_facts_projection(facts: List[Dict[str, Any]],
                            cap, item_cap)
 
     blocks: Dict[str, Tuple[List[str], int]] = {}
-    caps = ({t: None for t in TIER_SEQUENCE} if budget is None
-            else {t: int(budget * TIER_BUDGET_RATIO[t]) for t in TIER_SEQUENCE})
     item_caps = dict(TIER_ITEM_CAP)
+    if budget is None:
+        # 无预算路径：配额/上限与旧版完全一致（向后兼容）
+        caps = {t: None for t in TIER_SEQUENCE}
+    else:
+        # 有预算路径：① 层拿更大初始配额与更高条数上限（P2-⑤），②③④ 相应让出配额
+        caps = {t: int(budget * BUDGET_TIER_BUDGET_RATIO[t]) for t in TIER_SEQUENCE}
+        item_caps[TIER_CITABLE] = BUDGET_CITABLE_ITEM_CAP
     spent = 0
     for tier in TIER_SEQUENCE:
         blocks[tier] = _render(tier, caps[tier], item_caps[tier])
@@ -251,4 +264,5 @@ def fact_ref_ids(text: str) -> List[str]:
 
 
 __all__ = ["render_facts_projection", "strip_facts_projection", "fact_ref_ids",
-           "TIER_BUDGET_RATIO", "TIER_ITEM_CAP", "TIER_HEAD"]
+           "TIER_BUDGET_RATIO", "BUDGET_TIER_BUDGET_RATIO",
+           "TIER_ITEM_CAP", "BUDGET_CITABLE_ITEM_CAP", "TIER_HEAD"]

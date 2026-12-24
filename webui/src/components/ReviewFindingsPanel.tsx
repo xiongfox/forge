@@ -65,6 +65,12 @@ export function ReviewFindingsPanel(props: {
               <span className="inline-flex items-center rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] font-bold text-muted-foreground">{f.category}</span>
               {f.file && <code className="text-[11px] text-brand truncate max-w-[60%]" title={f.file}>{f.file}</code>}
               {f.line && <span className="text-[11px] text-muted-foreground">{f.line}</span>}
+              {f.unverified && (
+                <span
+                  className="inline-flex items-center rounded-full border border-warn-line bg-warn-soft px-2 py-0.5 text-[11px] font-bold text-warn-text"
+                  title={f.unverified_reason || "文件路径或行号未通过代码事实校验"}
+                >未通过事实校验</span>
+              )}
             </div>
             <div className="text-[13px] leading-6 text-foreground/90"><span className="font-bold text-foreground/70">问题：</span>{f.description}</div>
             {f.impact && <div className="text-[12px] leading-6 text-muted-foreground"><span className="font-bold">影响：</span>{f.impact}</div>}
@@ -112,14 +118,21 @@ export function ReviewFindingsPanel(props: {
                   <CheckCircle2 className="h-3.5 w-3.5" /> 已修复
                 </span>
               ) : failed ? (
-                <Button size="sm" variant="primary" onClick={() => onAdopt(f)} disabled={otherFixing || keepBusy}>重试修复</Button>
+                <Button size="sm" variant="primary" onClick={() => onAdopt(f)}
+                        disabled={otherFixing || keepBusy || !!f.unverified}
+                        title={f.unverified ? (f.unverified_reason || "路径 / 行号未通过事实校验，禁止自动修复") : undefined}>
+                  重试修复
+                </Button>
               ) : isFixing ? (
                 <Button size="sm" variant="primary" disabled>
                   <Loader2 className="h-3.5 w-3.5 animate-spin" /> 修复中…
                 </Button>
               ) : (
-                <Button size="sm" variant="primary" onClick={() => onAdopt(f)} disabled={otherFixing || keepBusy}
-                        title={otherFixing ? "已有发现正在修复，请等待完成（逐条采纳）" : "采纳该建议并严格范围受限地修复代码"}>
+                <Button size="sm" variant="primary" onClick={() => onAdopt(f)}
+                        disabled={otherFixing || keepBusy || !!f.unverified}
+                        title={f.unverified ? (f.unverified_reason || "路径 / 行号未通过事实校验，禁止自动修复")
+                          : otherFixing ? "已有发现正在修复，请等待完成（逐条采纳）"
+                            : "采纳该建议并严格范围受限地修复代码"}>
                   <Wrench className="h-3.5 w-3.5" /> 采纳修复
                 </Button>
               )}

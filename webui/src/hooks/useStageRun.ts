@@ -302,23 +302,21 @@ export function useStageRun(deps: StageRunDeps) {
         push("评审需要先绑定代码库：请在「编辑需求 · 关联代码库」中绑定本需求的 git 仓库（含本地路径与分支）", "err");
         return;
       }
-      // 评审范围确认门禁：上游确认后，4 个范围要素（多系统时每库 4 项）须逐项确认。
-      // 拦下时必须说清**还差哪几项、去哪确认**，并把阶段总览重刷一遍——否则用户看到的
-      // 是一句无法执行的提示（历史事故：自定义流程没有 build 阶段时，这 4 项在看板上
-      // 从不出现，用户被永久拦在评审之外）。
+      // 自定义范围参数重采失败：明确告知原因，绝不让用户「以为改了范围、实际按旧范围跑」
+      if (scope.scope_error) {
+        push("评审范围无法生效：" + scope.scope_error + "——请调整审查范围参数后重试", "err");
+        try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不阻断提示 */ }
+        return;
+      }
+      // 评审范围确认门禁：范围是 review 的前置条件，须在卡片顶部「评审范围」面板
+      // 点「确认此范围」后放行；调参后会回到「待确认」，必须重新确认。
       if (!scope.confirmed) {
-        const left = (scope.items || []).filter((it) => !it.confirmed);
-        if (left.length) {
-          const names = left.slice(0, 4).map((it) => it.text).join("、");
-          push(
-            `评审范围尚有 ${left.length} 项待确认：${names}${left.length > 4 ? "…" : ""}` +
-            "——请在本页评审卡片的「待确认事项」区逐项确认（建议值可一键采纳），确认后再运行评审",
-            "err",
-          );
-        } else {
-          push("评审范围尚未确认：请先在评审卡片的「待确认事项」区确认本次评审范围，再运行评审", "err");
-        }
-        // 重刷阶段总览：让那几项待确认事项立刻出现在卡片上（否则用户只有提示、没有入口）
+        const stale = scope.stale_reason ? `（${scope.stale_reason}）` : "";
+        push(
+          `评审范围尚未确认${stale}——请在评审卡片顶部的「评审范围」面板核对生效范围后点「确认此范围」，再运行评审`,
+          "err",
+        );
+        // 重刷阶段总览：让阶段卡片立即刷新（范围状态在前置条件面板上）
         try { await refreshStages(selectedId, currentCodebaseId); } catch { /* 刷新失败不阻断提示 */ }
         return;
       }
@@ -418,6 +416,9 @@ export function useStageRun(deps: StageRunDeps) {
     // 代码可信门禁：绑定分支 ≠ 本地检出。这是「结论看起来跟真的一样」的失真源头，
     // 提示里必须同时给两条出路：切分支，或改绑定（分支名写错时后者才是对的）。
     onBindingUntrusted: (m) => { push(m, "err"); },
+    // 构建副本待处理（未执行即拦截，不是运行失败）：提示去卡片「构建副本」区域
+    // 合入绑定分支或丢弃副本；卡片上的拦截留痕由运行结束后刷新带出（含「处理构建副本」按钮）
+    onBuildSandboxPending: (m) => { push(m, "err"); },
     // 后端门禁兜底：评审范围未确认（签名已失效 / 前端状态滞后）→ 提示先确认
     onReviewScopeUnconfirmed: (m) => {
       push(m, "err");

@@ -205,6 +205,21 @@ export function useStageActions(deps: StageActionsDeps) {
   const staleKey = (stageId: string) =>
     `${selectedId || ""}::${currentCodebaseId || ""}::${stageId}`;
 
+  // 确认响应里「不拦但必须看见」的结论值提示：有条件通过（conclusion=warn）走 items，
+  // 非阻塞告警（warnings，如 unverified_claim 默认档）逐条提示——两者都不能静默吞掉。
+  const pushVerdictNotices = (verdict?: {
+    conclusion?: string; items?: { text?: string }[]; warnings?: string[];
+  }) => {
+    if (!verdict) return;
+    if (verdict.conclusion === "warn") {
+      push("已确认（有条件通过）：" + (verdict.items?.[0]?.text
+        || "条件清单见评审报告，请在测试前完成限期修复"), "info");
+    }
+    for (const w of verdict.warnings || []) {
+      if (w) push("结论值告警：" + w, "info");
+    }
+  };
+
   // 门禁指引：上游 / 本阶段尚有未确认事项时，不在当前阶段卡片展示他阶段（或冗余的）
   // 事项清单——按「每阶段只展示自己的待确认 / 已确认事项」原则，仅提示「哪个阶段、
   // 几项」并自动定位到该阶段卡片，用户在其自己的事项卡片上逐项确认。
@@ -247,11 +262,9 @@ export function useStageActions(deps: StageActionsDeps) {
       if (next) setViewingStage(next.id);
       push("已确认：" + stageId, "ok");
       // 「有条件通过」不拦确认，但条件必须回到界面上——否则它只是一句被忽略的话。
-      const verdict = res?.verdict as { conclusion?: string; items?: { text?: string }[] } | undefined;
-      if (verdict?.conclusion === "warn") {
-        push("已确认（有条件通过）：" + (verdict.items?.[0]?.text
-          || "条件清单见评审报告，请在测试前完成限期修复"), "info");
-      }
+      // `warnings`（如 unverified_claim 非阻塞档告警）同理：确认已放行，提醒不能静默吞掉。
+      pushVerdictNotices(res?.verdict as
+        { conclusion?: string; items?: { text?: string }[]; warnings?: string[] } | undefined);
     } catch (e) {
       // 后端同款门禁（409）：前端总览数据可能滞后于后端实际状态，以后端校验为准
       const err = e as GateError;
@@ -360,7 +373,8 @@ export function useStageActions(deps: StageActionsDeps) {
           kind: "verdict",
           verdictCodes: err.detail?.verdict_codes || [],
           items: (err.detail?.items || []).map((i: { text?: string }) => ({ text: i.text })),
-          suggestions: [],
+          // 非阻塞告警随 409 一起回传（如 pass_rate_low 阻塞 + unverified_claim 告警并存）
+          suggestions: err.detail?.verdict_warnings || [],
           reason: "",
         });
         return;
@@ -409,6 +423,10 @@ export function useStageActions(deps: StageActionsDeps) {
               ? `本次判定覆盖率 ${Math.round(coverage * 100)}%`
                 + `（清单内可抄 ${counts.listed ?? 0} 条、核到 ${counts.fresh_true ?? 0} 条`
                 + `、杜撰 ${counts.fabricated ?? 0} 条）`
+              : "",
+            (counts.external ?? 0) > 0
+              ? `外部依赖引用 ${counts.external ?? 0} 条（各语言标准库 / 第三方包，或仓库 `
+                + `import/require 过的内部框架，本地仓库无定义，已按不判处理）`
               : "",
             citeCounts.no_line || citeCounts.no_path
               ? `形态不全：缺行号 ${citeCounts.no_line ?? 0} 条、缺路径 ${citeCounts.no_path ?? 0} 条`

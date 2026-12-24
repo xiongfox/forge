@@ -1,4 +1,5 @@
 """forge · stages API 路由（从 server.py 拆分，端点契约不变）"""
+import asyncio
 import logging
 from typing import Optional, List, Dict, Any
 
@@ -17,7 +18,6 @@ from ..stage_config import (
     REFLECTION_STALLED_KEY, FIX_MODE_KEY, CONFIRM_EXEMPTIONS_KEY, SECTION_FILL_KEY,
     HUMAN_CONFIRMED_ITEMS_KEY, REVIEWER_OVERRIDE_KEYS,
 )
-from ..code_review import REVIEW_STAGE_ID
 from ..review.scope import review_scope_visible
 from ..pending_text import separate_confirmed
 from ..stage_store import _sys_suffix
@@ -70,6 +70,9 @@ def _stale_reason(stale_from, orch) -> Optional[str]:
                 "建议重新运行并再次确认。")
     if stale_from == LEDGER_STAGE_ID:
         return ("跨系统交互契约台账已修订（对端接口契约变更），本阶段产出基于旧契约生成，"
+                "建议重新运行并再次确认。")
+    if stale_from == "code_facts":
+        return ("代码事实清单已更新（构建合入后部分可引用条目失效），本阶段产出基于旧清单生成，"
                 "建议重新运行并再次确认。")
     # 自定义阶段不在 orch.stages（catalog），经 get_stage 走实例缓存拿展示名
     try:
@@ -178,6 +181,18 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
     # 最近一次运行结果（失败信息落地）：随阶段总览同响应下发，不新增请求。
     # 失败 / 中断 / 被拦截的痕迹必须**常驻**在卡片上，不能只靠 3 秒 toast。
     recent_runs = await _recent_runs_by_stage(requirement_id, codebase_id) if requirement_id else {}
+    # 构建隔离副本状态（P0）：只给写码阶段附带，前端在构建卡片上展示副本路径 / 未合入改动
+    # 并提供合入/丢弃入口。读不到（非本机 / 未隔离）一律当无副本，不影响阶段总览。
+    sandbox_by_cb: Dict[str, Dict[str, Any]] = {}
+    if requirement_id:
+        try:
+            from ..build_sandbox import status as _sandbox_status
+            _sb = await asyncio.to_thread(_sandbox_status, requirement_id)
+            for _it in (_sb.get("sandboxes") or []):
+                if isinstance(_it, dict):
+                    sandbox_by_cb[str(_it.get("codebase_id") or "")] = _it
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"读取构建隔离副本状态失败（阶段总览忽略）: {e}")
     # 需求级覆盖（每需求 × 每阶段），用于返回生效的 provider/model/acceptance
     out = []
     for sid in eff_order:
@@ -237,38 +252,31 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
                     st_state.get(HUMAN_CONFIRMED_ITEMS_KEY),
                 ) if requirement_id else []
             )
+        # 已确认事项 = 文档已确认条目减去仍待人工确认的条目（与 pending_items 互斥；
+        # 单一判据源仍是 derive_pending_items，模型自述已确认不会在绿色区冒充人工闭环）。
         content_confirmed = (
-            orchestrator.extract_confirmed_items(
-                (st_state.get("draft_content") or st_state.get("confirmed_content") or "")
+            orchestrator.derive_confirmed_items(
+                (st_state.get("draft_content") or st_state.get("confirmed_content") or ""),
+                content_items,
             ) if requirement_id else []
         )
-        # review 阶段：把「评审范围 4 要素」作为本阶段自身的待确认事项注入，与其它阶段的
-        # 待确认事项完全同构（text / suggestion / impact / needs_input / input_hint），
-        # 前端用同一套 PendingItemCard 渲染（建议值可直接采纳，需输入项支持自定义）。
-        # 范围事项不在阶段产出文档里，是独立事实源（由代码库绑定自动解析）。
-        # 关键约束：上游全部确认之后才生成 / 展示这些待确认事项——评审是对上游产出的代码做
-        # 审查，上游未确认前不应暴露「评审范围确认」入口（用户诉求：代码审查的待确认事项应在
-        # 构建环节确认之后生成）。
-        #
-        # 判据是「上游门禁已放行」，**不是**写的 `build 已确认`（2026-11-17 修）。旧判据
-        # `build_status == "confirmed"` 在自定义流程里会死锁：`f50f55f4` 的流水线只有
-        # research → review（没有 build），`build_status` 永远是 None → 4 个范围事项永不注入
-        # → 看板上没有任何地方能确认它们；而运行门禁（前端 handleRun + 后端 run_stage）照样
-        # 要求「4 项已确认」→ 用户点「运行」只会得到「评审范围尚未确认」，且无处可确认。
-        # 用 gate["missing"] 表达同一诉求（默认流程里 review 的上游就是 build，两者等价），
-        # 且在「停用 build / 无 build 的自定义流程」下自然放开。
-        scope_items: List[Dict[str, Any]] = []
-        if (requirement_id and sid == REVIEW_STAGE_ID
+        # review 阶段前置条件：评审范围是独立事实源（由代码库绑定自动解析），
+        # 不是阶段产出里的待确认事项——**不**注入 pending_items / confirmed_items，
+        # 而是作为独立的 `precondition`（状态机 + 生效范围 + 命中摘要）随阶段返回，
+        # 由卡片顶部的「前置条件 · 评审范围」面板承载并一次确认。
+        # 上游已确认（门禁放行）之后才解析：上游未定时不暴露范围确认入口。
+        scope_precondition: Optional[Dict[str, Any]] = None
+        if (requirement_id and st.get("review_scope") is True
                 and review_scope_visible(gate.get("missing"))):
             try:
-                scope_items = await orchestrator.review_scope_stage_items(
+                scope_precondition = await orchestrator.review_scope_snapshot(
                     requirement_id, codebase_id=codebase_id)
             except Exception as e:
-                logger.warning(f"解析评审范围待确认事项失败: {e}")
-        if scope_items:
-            scope_texts = {it["text"] for it in scope_items}
-            content_items = [it for it in content_items if it["text"] not in scope_texts]
-            content_confirmed = [it for it in content_confirmed if it["text"] not in scope_texts]
+                logger.warning(f"解析评审范围前置条件失败: {e}")
+        writes_code_eff = orchestrator.stage_writes_code(st)
+        _sb_key = st_state.get("codebase_id") or codebase_id or ""
+        _sb_item = sandbox_by_cb.get(str(_sb_key)) if _sb_key else (
+            next(iter(sandbox_by_cb.values())) if len(sandbox_by_cb) == 1 else None)
         out.append({
             "id": sid,
             "order": (overrides.get(sid) or {}).get("order", st.get("order")),
@@ -348,16 +356,20 @@ async def list_stages(request: Request, requirement_id: Optional[str] = Query(No
             # 是否为写码阶段（sdlc.yaml: writes_code，与后端 stage_writes_code 同一判据）：
             # 前端的变更清单 / 客观验证面板、上游门禁提示与确认按钮禁用逻辑一律以它为准，
             # 不再硬编码 stage_id === "build"——自定义写码阶段同样具备这些能力（红线 3）。
-            "writes_code": orchestrator.stage_writes_code(st),
-            # 待确认事项 = 产出文档中的 - [ ] 项 +（review）评审范围 4 要素中未确认的
-            "pending_items": content_items + [it for it in scope_items if not it.get("confirmed")],
-            # 已确认事项 = 产出文档中的 - [x] 项 +（review）已确认的评审范围 4 要素。
-            # 评审范围要素由代码库绑定自动解析，且其「确认动作」发生在评审阶段——它们是
-            # 评审阶段自己的待确认事项；但仅在**上游已确认**后才注入（见上方 review_scope_visible
-            # 判定），按「每阶段只展示本阶段待确认 / 已确认事项」原则，在评审阶段的标准事项区
-            # 正常展示（不单独用状态卡片呈现）。上游未确认时此处 scope_items 为空，评审卡片不
-            # 暴露评审范围确认入口，运行 / 确认门禁因而也不会被这些事项拦截。
-            "confirmed_items": content_confirmed + [it for it in scope_items if it.get("confirmed")],
+            "writes_code": writes_code_eff,
+            # 构建隔离副本状态（仅写码阶段可能有）：路径 / 分支 / 未合入改动数。
+            # 主工程目录在确认前不会被改动；前端据此展示「构建副本」卡片与合入/丢弃入口。
+            "build_sandbox": _sb_item if writes_code_eff else None,
+            # 本阶段是否声明了评审范围前置条件（sdlc.yaml: review_scope，声明式开关；
+            # 前端据此渲染前置条件面板，不按阶段 id 硬编码）
+            "review_scope": st.get("review_scope") is True,
+            # review 前置条件快照：state（no_codebase / collect_failed / unconfirmed /
+            # stale / tuning_error / confirmed）+ 生效范围 + 命中提交摘要；其他阶段为 null
+            "precondition": scope_precondition,
+            # 待确认事项 = 产出文档中的 - [ ] 项（评审范围不再混入，见 precondition）
+            "pending_items": content_items,
+            # 已确认事项 = 产出文档中的 - [x] 项
+            "confirmed_items": content_confirmed,
             # 构建阶段（执行器直接改码）检测到的变更文件清单（新增 / 修改 / 删除）：
             # 有值时前端以「变更文件清单」替代全量构建文档展示，使构建产出于文档类阶段明显区分。
             "changed_files": st_state.get("changed_files"),

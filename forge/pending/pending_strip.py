@@ -6,11 +6,11 @@ import re
 from typing import List
 from ..stage_constants import (
     _PENDING_SECTION_RE,
-    _PENDING_HEADING_RE,
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
     _PENDING_TODO_RE,
-    _CONFIRMED_HEADING_RE,
+    is_pending_heading,
+    is_confirmed_heading,
 )
 
 from .pending_common import (
@@ -63,8 +63,8 @@ class PendingStripMixin:
         replaced_any = False
         while i < n:
             m = _PENDING_SECTION_RE.match(lines[i])
-            if m and (_PENDING_HEADING_RE.search(m.group(2).strip())
-                      or _CONFIRMED_HEADING_RE.search(m.group(2).strip())):
+            if m and (is_pending_heading(m.group(2).strip())
+                      or is_confirmed_heading(m.group(2).strip())):
                 level = len(m.group(1))
                 # 章节范围 [i, end)：到下一个同级或更高级标题为止
                 end = n
@@ -278,8 +278,8 @@ class PendingStripMixin:
         sec_level = 0
         for ln in lines:
             m = _PENDING_SECTION_RE.match(ln)
-            if m and (_PENDING_HEADING_RE.search(m.group(2).strip())
-                      or _CONFIRMED_HEADING_RE.search(m.group(2).strip())):
+            if m and (is_pending_heading(m.group(2).strip())
+                      or is_confirmed_heading(m.group(2).strip())):
                 in_sec = True
                 sec_level = len(m.group(1))
                 continue
@@ -305,7 +305,7 @@ class PendingStripMixin:
         sections: List[tuple] = []
         for i, ln in enumerate(lines):
             m = _PENDING_SECTION_RE.match(ln)
-            if m and _PENDING_HEADING_RE.search(m.group(2).strip()):
+            if m and is_pending_heading(m.group(2).strip()):
                 level = len(m.group(1))
                 end = n
                 for j in range(i + 1, n):

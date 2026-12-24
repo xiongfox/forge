@@ -34,6 +34,7 @@ class ReflectionRunMixin:
         provider: str = None,
         model: str = None,
         verifications: List[Dict[str, Any]] = None,
+        change_evidence: List[Dict[str, Any]] = None,
     ) -> AsyncIterator[dict]:
         """依据本阶段验收标准对 `full` 产出发起一次反思检查。
 
@@ -59,7 +60,7 @@ class ReflectionRunMixin:
             data = await self._run_reflection_llm(
                 stage, requirement_id, full, acceptance,
                 provider=provider, model=model, verifications=verifications,
-                events=events)
+                change_evidence=change_evidence, events=events)
         except Exception as e:
             logger.warning(f"验收反思调用失败（非致命，不影响草稿保存）: {e}", exc_info=True)
             yield {"type": "notice", "text": f"\n⚠️ 验收反思执行失败（不影响产出保存）：{e}\n"}
@@ -221,6 +222,7 @@ class ReflectionRunMixin:
         provider: str = None,
         model: str = None,
         verifications: List[Dict[str, Any]] = None,
+        change_evidence: List[Dict[str, Any]] = None,
         focus_criteria: List[str] = None,
         decision_note: str = "",
         events: List[dict] = None,
@@ -246,7 +248,7 @@ class ReflectionRunMixin:
         prompt = self._build_reflection_prompt(
             stage, full, acceptance, verifications, codebase_count=cb_count,
             focus_criteria=focus_criteria, decision_note=decision_note,
-            human_items=human_items)
+            human_items=human_items, change_evidence=change_evidence)
         strict = True
         try:
             strict = self.reflection_strict_evidence()
@@ -463,6 +465,8 @@ class ReflectionRunMixin:
             fresh = await self._run_reflection_llm(
                 stage_def, requirement_id, content, acceptance,
                 provider=provider, model=model, verifications=None,
+                change_evidence=self._change_evidence_from_changes(
+                    st.get("changed_files")),
                 focus_criteria=focus, decision_note=note)
             fresh_items = [i for i in (fresh.get("items") or []) if isinstance(i, dict)]
             if not fresh_items:

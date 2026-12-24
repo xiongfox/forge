@@ -75,6 +75,23 @@ export const requirementApi = {
     return (await r.json()).requirement as Requirement;
   },
 
+  // 只更新配置字段（协作人 / 生命周期属性），不触碰标题、正文与引用。
+  // 用于「需求配置」独立入口：内容编辑走主区视图、配置走轻量弹窗，两个视图各自只提交
+  // 自己负责的字段，避免任一视图把对方未保存的改动误清空。后端 PUT 对未传字段原样保留，
+  // 且「仅改协作人/引用不标 stale」——所以这里不需要、也不应传 title/content。
+  updateRequirementFields: async (
+    requirementId: string,
+    patch: { collaborators?: string[]; owner?: string; priority?: string; due?: string },
+  ) => {
+    const r = await fetch(`/api/requirements/${encodeURIComponent(requirementId)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!r.ok) throw new Error(await errDetail(r, `更新需求配置失败 ${r.status}`));
+    return (await r.json()).requirement as Requirement;
+  },
+
   // 只更新生命周期字段（status / closed_reason 等），不触碰标题与正文。
   // 用于「关闭 / 重开需求」这类不涉及内容编辑的动作，避免误清空标题正文。
   setRequirementStatus: async (

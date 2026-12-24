@@ -139,6 +139,46 @@ describe("LLM 配置弹窗的窗口预算字段", () => {
     expect(save).not.toHaveBeenCalled();
     expect(screen.getByText(/窗口大小 \/ 输出上限必须是正整数/)).toBeInTheDocument();
   });
+
+  it("窗口预算空值口径统一：提示区分窗口与输出上限，不再笼统说「留空表示不限制」", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    const win = (await screen.findByPlaceholderText("如 262144；留空 = 不启用预检")) as HTMLInputElement;
+    fireEvent.change(win, { target: { value: "" } });
+    expect(screen.getByText(/上下文窗口留空 = 不启用提示词体量预检（不限制）；输出上限留空 = 用默认值/)).toBeInTheDocument();
+    expect(screen.queryByText(/留空表示不限制/)).toBeNull();
+  });
+
+  it("窗口预算未改动且保存按钮禁用时，提示原因是「没有改动」而非「不能留空」", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    vi.spyOn(api, "getProvider").mockResolvedValue(detail as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    await screen.findByPlaceholderText("如 262144；留空 = 不启用预检");
+    expect(screen.getByRole("button", { name: "保存" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "保存" })).toHaveAttribute(
+      "title", expect.stringContaining("没有改动，无需保存")
+    );
+  });
+
+  it("新增供应商时窗口预算留空 → 可保存且不传预算字段", async () => {
+    vi.spyOn(api, "getLitellmStatus").mockResolvedValue({ online: true, models_count: 1, error: "" });
+    const add = vi.spyOn(api, "addProvider").mockResolvedValue({ ok: true } as any);
+    render(<ProviderDialog providers={[info as any]} current="vllm" onSaved={vi.fn()} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "新增供应商" }));
+    fireEvent.change(screen.getByPlaceholderText("如 DeepSeek / 本地 Ollama"), { target: { value: "新供应商" } });
+    fireEvent.change(screen.getByPlaceholderText("多个用逗号 / 换行分隔"), { target: { value: "m1" } });
+    fireEvent.click(screen.getByRole("button", { name: "新增" }));
+    expect(add).toHaveBeenCalledWith(expect.objectContaining({
+      name: "provider", label: "新供应商", default_model: "m1", models: ["m1"],
+    }));
+    expect(add.mock.calls[0][0]).not.toHaveProperty("context_limit");
+    expect(add.mock.calls[0][0]).not.toHaveProperty("max_tokens");
+    expect(screen.queryByText(/窗口大小 \/ 输出上限必须是正整数/)).toBeNull();
+  });
 });
 
 // 执行器后端（claude_cli）预算区块：此前它的 context_limit / max_output_tokens

@@ -265,6 +265,31 @@ describe("useStageActions · 确认 409 的分流", () => {
     expect(arg.suggestions.join("\n")).toContain("60%");
   });
 
+  it("有外部依赖引用（各语言 stdlib / 第三方包）时提示条数，且不计入杜撰", async () => {
+    const deps = harness();
+    vi.mocked(api.confirm).mockRejectedValue(gateError({
+      message: "阶段确认被拦截：代码引用完整性",
+      blocked_by: "code_fact_alignment",
+      refs: [
+        { token: "GhostService.java:1", path: "GhostService.java", line: 1,
+          reason: "路径在绑定的代码库中不存在" },
+      ],
+      counts: { listed: 4, fresh_true: 12, fabricated: 1, suspect: 0, external: 5 },
+      coverage: 0.2353,
+      truncated: 0,
+      items: [{ text: "GhostService.java:1：路径在绑定的代码库中不存在" }],
+    }));
+    const { result } = renderHook(() => useStageActions(deps));
+
+    await act(async () => { await result.current.handleConfirm("review"); });
+
+    const arg = vi.mocked(deps.setExemption).mock.calls[0]?.[0];
+    const text = arg.suggestions.join("\n");
+    expect(text).toContain("杜撰 1 条");
+    expect(text).toContain("外部依赖引用 5 条");
+    expect(text).not.toContain("杜撰 5 条");
+  });
+
   it("refs 放行走 accept_refs：不发 exempt_reason / accept_verdict", async () => {
     // 直接以「弹窗已打开」的形态挂载：exemption 是 App 持有的受控状态，
     // 渲染后再改 deps 不会进闭包（handleConfirm 那步上一个用例已单独验过）。

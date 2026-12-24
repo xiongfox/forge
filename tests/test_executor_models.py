@@ -16,7 +16,9 @@ import stat
 import pytest
 
 from forge.executor_models import (
+    _codebuddy_custom_models,
     _dedupe_keep_order,
+    _parse_account_models,
     _parse_help_models,
     invalidate_cache,
     list_executor_models,
@@ -80,6 +82,47 @@ def test_parse_help_models_handles_wrapped_text():
 
 def test_parse_help_models_returns_empty_without_segment():
     assert _parse_help_models("Options:\n  --model <m>  Use the model\n") == []
+
+
+def test_parse_account_models_reads_sentinel_bullet_list():
+    """哨兵报错里的账号清单是权威可跑集合（刻意不回落到 --help 的括号候选）。"""
+    text = (
+        "400 model [__probe__] service info not found (req-1)\n"
+        "Currently supported models for your account:\n"
+        "  - hy4std\n"
+        "  - hy4flash-free\n"
+        "  - custom-local:custom/chat\n"
+        "Please use --model <model_id> to specify a valid model.\n"
+    )
+    assert _parse_account_models(text) == [
+        "hy4std", "hy4flash-free", "custom-local:custom/chat",
+    ]
+    # help 的括号候选不是账号清单，不得混淆
+    assert _parse_account_models(_HELP_LIKE) == []
+
+
+def test_codebuddy_custom_models_accepts_object_and_list_shapes(monkeypatch, tmp_path):
+    """真实 models.json 是 {"models": [...]}（历史上出现过裸数组），两种都要认。"""
+    home = tmp_path / "home"
+    cb = home / ".codebuddy"
+    cb.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    cb.joinpath("models.json").write_text(json.dumps({
+        "models": [
+            {"id": "custom/chat", "name": "chat · 局域网"},
+            {"id": "custom/other"},
+            {"name": "缺 id 的脏项"},
+        ],
+    }), encoding="utf-8")
+    got = _codebuddy_custom_models()
+    assert got == [
+        {"id": "custom-local:custom/chat", "label": "chat · 局域网", "source": "custom"},
+        {"id": "custom-local:custom/other", "label": "custom-local:custom/other", "source": "custom"},
+    ]
+    # 裸数组形态向后兼容
+    cb.joinpath("models.json").write_text(
+        json.dumps([{"id": "custom/chat", "name": "chat · 局域网"}]), encoding="utf-8")
+    assert _codebuddy_custom_models()[0]["label"] == "chat · 局域网"
 
 
 def test_dedupe_keeps_first_occurrence_order():
@@ -181,6 +224,73 @@ def test_codebuddy_probe_includes_default_model_missing_from_help(monkeypatch, t
     assert r["models"][ids.index("hy4flash-free")]["source"] == "default"
     assert ids.index("hy4flash-free") < ids.index("fast-model")
     assert "账号实际可用模型" in r["hint"]
+
+
+def test_codebuddy_probe_prefers_account_models_when_logged_in(monkeypatch, tmp_path):
+    """已登录时优先取账号实际可用模型（source=account），不被过期 --help 候选污染。"""
+    home = tmp_path / "home"
+    (home / ".codebuddy").mkdir(parents=True)
+    (home / ".codebuddy" / "models.json").write_text(json.dumps({
+        "models": [{"id": "custom/chat", "name": "chat · 局域网"}],
+    }), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+
+    sentinel = (
+        "400 model [__probe__] service info not found (req-1)\n"
+        "Currently supported models for your account:\n"
+        "  - hy4std\n"
+        "  - hy4flash-free\n"
+        "  - custom-local:custom/chat\n"
+    )
+    calls = tmp_path / "calls.txt"
+    body = (
+        "import sys, pathlib\n"
+        f"p = pathlib.Path({str(calls)!r})\n"
+        "with p.open('a') as f: f.write(('help' if '--help' in sys.argv else 'sentinel') + '\\n')\n"
+        "if '--help' in sys.argv:\n"
+        f"    print({_HELP_LIKE!r})\n"
+        "else:\n"
+        f"    sys.stderr.write({sentinel!r})\n"
+    )
+    stub = _write_stub(tmp_path, "codebuddy", body)
+    monkeypatch.setenv("FORGE_CLI_CODEBUDDY_BIN", stub)
+
+    r = asyncio.run(list_executor_models("codebuddy"))
+    assert r["source"] == "account"
+    assert r["auth"]["logged_in"] is True
+    assert r["auth"]["account_models"] == ["hy4std", "hy4flash-free", "custom-local:custom/chat"]
+    ids = [m["id"] for m in r["models"]]
+    # 账号清单在，help 里的旧候选（fast-model）不得混入
+    assert "fast-model" not in ids
+    assert {"hy4std", "hy4flash-free"} <= set(ids)
+    # 自定义模型带中文展示名，且与账号清单里的同名项去重
+    assert ids.count("custom-local:custom/chat") == 1
+    assert r["models"][ids.index("custom-local:custom/chat")]["label"] == "chat · 局域网"
+    # 账号清单已覆盖默认模型：默认项不重复插入
+    assert ids.count("hy4flash-free") == 1
+    # 已登录时不跑 --help（省一次 fork）
+    assert calls.read_text().splitlines().count("help") == 0
+
+
+def test_codebuddy_probe_falls_back_to_help_when_not_logged_in(monkeypatch, tmp_path):
+    """未登录时仍展示 --help 候选，且来源如实标 help。"""
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    not_logged = "Authentication required. Please use /login command to sign in"
+    body = (
+        "import sys\n"
+        "if '--help' in sys.argv:\n"
+        f"    print({_HELP_LIKE!r})\n"
+        "else:\n"
+        f"    sys.stderr.write({not_logged!r})\n"
+    )
+    stub = _write_stub(tmp_path, "codebuddy", body)
+    monkeypatch.setenv("FORGE_CLI_CODEBUDDY_BIN", stub)
+
+    r = asyncio.run(list_executor_models("codebuddy"))
+    assert r["auth"]["logged_in"] is False
+    assert r["source"] == "help"
+    ids = [m["id"] for m in r["models"]]
+    assert "fast-model" in ids and "hy4flash-free" in ids
 
 
 def test_probe_is_cached_until_refresh(monkeypatch, tmp_path):

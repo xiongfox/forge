@@ -85,7 +85,6 @@ __all__ = [
     "_PROJECTION_HEADING_RE",
     "_PROJECTION_TAIL_ANCHOR",
     "_HEADING_RE",
-    "_CHECKLIST_SECTION_RE",
     "_LEDGER_LIST_ITEM_RE",
     "_LEGACY_ID_RE",
     "_split_top",
@@ -316,8 +315,6 @@ _PROJECTION_HEADING_RE = re.compile(r"^#\s*跨系统交互契约台账（已确�
 _PROJECTION_TAIL_ANCHOR = "以上契约已与对端系统对齐，直接采用"
 
 _HEADING_RE = re.compile(r"^#{1,6}\s")
-
-_CHECKLIST_SECTION_RE = re.compile(r"待确认事项|已确认事项|已确认决策")
 
 _LEDGER_LIST_ITEM_RE = re.compile(r"^\s*[-*]\s*(\[[ xX]\])?")
 

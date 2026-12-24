@@ -14,6 +14,7 @@
    （正文见 `forge.stage_runners._PENDING_FORMAT_GUIDE`），本测试保证不会回潮。
 """
 
+import re
 from pathlib import Path
 
 import pytest
@@ -296,8 +297,8 @@ def test_persona_keeps_professional_discipline():
 def test_research_has_semantic_equivalence_gate():
     """research 的「已实现」判定必须先过业务语义等价门禁。
 
-    真实事故：需求「雅斯三方履约改造」（出站推配送单给鲸品云）被判「已实现」，
-    理由是命中历史「鲸品云渠道订单同步」（入站拉取）的 jpy 包 + 同步五件套。
+    真实事故：需求「三方履约改造」（出站推配送单给外部三方平台）被判「已实现」，
+    理由是命中历史「三方渠道订单同步」（入站拉取）的同名包 + 同步五件套。
     根因是判定规则只看「同名模块 + 链路齐全」，不核对业务动作方向是否等价。
     此处锁定三条防线，防止后续瘦身时误删。
     """
@@ -316,7 +317,7 @@ def test_research_has_semantic_equivalence_gate():
 def test_research_acceptance_cannot_override_semantic_gate():
     """验收标准 / 章节指引不得在 prompt 尾部另立「已实现优先」强规则。
 
-    真实事故（雅斯三方履约改造）：语义门禁写在 prompt 正文，但 sdlc.yaml 的
+    真实事故（三方履约改造需求）：语义门禁写在 prompt 正文，但 sdlc.yaml 的
     acceptance 被 runner 追加到 prompt 尾部，内容却是「代码已实现主体功能必须
     判定为已实现」，与门禁冲突且位置更靠后。模型据此把历史入站同步链路当成
     本次出站履约需求的实现，重启重跑结果不变。
@@ -360,3 +361,50 @@ def test_research_requires_business_flow_diagram():
     assert "业务流转图" in t, "research 提示词未要求业务流转图"
     assert "【硬约束】同时必须产出一张《业务流转图》" in t, "业务流转图须标为硬约束"
     assert "不绘制代码结构图" in t, "须明确排除代码结构/时序图，避免与设计阶段重复"
+
+
+def test_phase_placeholders_are_in_declared_needs():
+    """提示词里的 `{phase.X}` 必须落在对应子阶段的**直接** needs 内。
+
+    `run_phase_graph` 只把 `node["needs"]` 的产出注入 `phase` 上下文；若声明
+    `needs: []` 却引用 `{phase.X}`，渲染器原样保留占位符，下游永远拿不到上游结论。
+    review 阶段曾真实踩坑：business_reviewer 声明并发却要求「汇总静态审查结果」。
+    """
+    from forge.runners.phase_graph import normalize_phases
+
+    bad = []
+    for stage in STAGES:
+        phases = stage.get("phases") or []
+        if not phases:
+            continue
+        nodes = {n["role"]: n for n in normalize_phases(phases)}
+        for ph in phases:
+            refs = set(re.findall(r"\{phase\.([A-Za-z0-9_]+)\}",
+                                  ph.get("prompt") or ""))
+            for ref in sorted(refs):
+                if ref not in nodes[ph["role"]]["needs"]:
+                    bad.append(f"{stage['id']}.{ph['role']} → {ref}")
+    assert not bad, "子阶段引用了未在 needs 声明的前置产出: " + "；".join(bad)
+
+
+def test_review_and_test_skills_are_actionable_methodology():
+    """审查 / 测试阶段挂的技能不得留占位命令，也不得要求另写 .claude/ 报告文件。
+
+    占位模板会让模型照抄 `<your test command>` 这类不可兑现指令；要求把报告写到
+    `.claude/...` 与 forge「阶段产出落库」机制冲突，还会制造第二份正文。
+    """
+    bad = []
+    for stage in STAGES:
+        if stage["id"] not in ("review", "test"):
+            continue
+        for sk in stage.get("skills") or []:
+            p = ROOT / "config" / "skills" / sk / "SKILL.md"
+            if not p.is_file():
+                bad.append(f"{stage['id']} 技能目录缺失：{sk}")
+                continue
+            text = p.read_text(encoding="utf-8")
+            if re.search(r"<your [^>]+ command>|REPLACE:", text, re.I):
+                bad.append(f"{sk} 仍含未定制的命令占位符")
+            if re.search(r"(?:Save|Write)[^\n]*\.claude/", text, re.I):
+                bad.append(f"{sk} 仍要求把报告写到 .claude/ 独立文件")
+    assert not bad, "；".join(bad)

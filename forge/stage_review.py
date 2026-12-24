@@ -37,6 +37,8 @@ class StageReviewMixin:
             ledger_review_signature=getattr(self, "ledger_review_signature", None),
             finding_fix_prompt=getattr(self, "_finding_fix_prompt", None),
             capture_scope_diff=getattr(self, "_capture_scope_diff", None),
+            snapshot_scope_baseline=getattr(self, "_snapshot_scope_baseline", None),
+            verify_finding_ref=getattr(self, "_verify_finding_ref", None),
             parse_findings_json=getattr(self, "_parse_findings_json", None),
         )
 
@@ -59,8 +61,9 @@ class StageReviewMixin:
             requirement_id, collecteds, codebase_id)
 
     def _apply_confirmed_scope_overrides(self, collecteds: list,
-                                         scope_state: dict) -> list:
-        return self._review_service().apply_confirmed_scope_overrides(collecteds, scope_state)
+                                         scope_state: dict, with_diff: bool = True) -> list:
+        return self._review_service().apply_confirmed_scope_overrides(
+            collecteds, scope_state, with_diff=with_diff)
 
     # ---- 评审发现抽取 + 逐条范围受限修复 ----
     async def extract_static_findings(self, review_content: str) -> list:
@@ -75,8 +78,9 @@ class StageReviewMixin:
         return ReviewService.finding_fix_prompt(finding, ws_file, link_mapping)
 
     @staticmethod
-    def _capture_scope_diff(link_mapping: dict, finding_file: str) -> dict:
-        return ReviewService.capture_scope_diff(link_mapping, finding_file)
+    def _capture_scope_diff(link_mapping: dict, finding_file: str,
+                            baseline: dict = None) -> dict:
+        return ReviewService.capture_scope_diff(link_mapping, finding_file, baseline)
 
     async def run_finding_fix(self, requirement_id: str, finding: dict):
         async for ev in self._review_service().run_finding_fix(requirement_id, finding):
@@ -88,3 +92,19 @@ class StageReviewMixin:
                                         codebase_id: str = None) -> dict:
         return await self._review_service().confirm_review_scope_item(
             requirement_id, scope_key, item_text, confirmation_input, codebase_id)
+
+    async def review_scope_snapshot(self, requirement_id: str,
+                                    codebase_id: str = None) -> dict:
+        return await self._review_service().review_scope_snapshot(
+            requirement_id, codebase_id)
+
+    async def edit_review_scope_item(self, requirement_id: str, scope_key: str,
+                                     item_text: str, value: str = "",
+                                     codebase_id: str = None) -> dict:
+        return await self._review_service().edit_review_scope_item(
+            requirement_id, scope_key, item_text, value, codebase_id)
+
+    async def confirm_all_review_scope(self, requirement_id: str,
+                                       codebase_id: str = None) -> dict:
+        return await self._review_service().confirm_all_review_scope(
+            requirement_id, codebase_id)

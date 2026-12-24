@@ -81,6 +81,8 @@ describe("MarkdownView 待确认事项交互", () => {
 
   it("「确认此项」按钮可点击并回传事项原文", () => {
     const { onAdopt } = setup();
+    // 已确认区默认折叠：先展开才看得到「重新确认」入口
+    fireEvent.click(screen.getByRole("button", { name: /已确认事项/ }));
     const confirmBtns = screen.getAllByRole("button", { name: /确认此项|重新确认|确认并提交/ });
     // 待确认 2 项 + 已确认 2 项（重新确认）
     expect(confirmBtns.length).toBeGreaterThanOrEqual(4);
@@ -88,6 +90,31 @@ describe("MarkdownView 待确认事项交互", () => {
     expect((first as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(first);
     expect(onAdopt).toHaveBeenCalledWith("控制器实际路径需确认", undefined);
+  });
+
+  it("已确认事项默认折叠，待确认区仍默认展开（占屏收敛）", () => {
+    setup();
+    const toggle = screen.getByRole("button", { name: /已确认事项/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle.textContent).toContain("已确认（2 项）");
+    // 已确认卡片与决策意见均未渲染
+    expect(screen.queryByText("不新增 API 端点")).toBeNull();
+    expect(screen.queryByText("沿用现有端点")).toBeNull();
+    // 待确认区照常展开
+    expect(screen.getAllByRole("button", { name: "采纳" })).toHaveLength(2);
+  });
+
+  it("点击标题行展开已确认事项，再点收起，重新确认入口随折叠隐藏", () => {
+    setup();
+    const toggle = screen.getByRole("button", { name: /已确认事项/ });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("不新增 API 端点")).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /重新确认|确认并提交/ }).length)
+      .toBeGreaterThanOrEqual(2);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("不新增 API 端点")).toBeNull();
   });
 
   it("只读场景（未传 onAdoptPending）：按钮禁用 / 不渲染", () => {
@@ -136,5 +163,21 @@ describe("MarkdownView 待确认事项交互", () => {
     expect(screen.queryByText("仍待确认（2 项）")).toBeNull();
     expect(screen.queryByText("无")).toBeNull();
     expect(screen.queryByRole("button", { name: /确认此项/ })).toBeNull();
+  });
+
+  it("模型自述已确认条目不会因已确认区回落文档解析而重复显示（2026-12-23 截图回归）", () => {
+    // 后端已把无人工痕的条目从 confirmed_items 剔除（返回空数组）；旧实现回落文档解析
+    // 又把它画回绿色「已确认」区，于是同一条同时出现在「需人工复核」与「已确认」。
+    const doc = ("## 待确认事项\n\n- [ ] 决策甲\n\n"
+      + "## 已确认事项\n\n- [x] 决策丙\n  - 决策意见：按现状实现\n");
+    const pending: PendingItem[] = [
+      { text: "决策甲" },
+      { text: "决策丙", checked: true, source_section: "confirmed" } as PendingItem,
+    ];
+    render(<MarkdownView content={doc} pendingItems={pending} confirmedItems={[]} onAdoptPending={vi.fn()} />);
+    expect(screen.getByText("决策丙")).toBeInTheDocument();
+    expect(screen.getByText("模型自述已确认 · 需人工复核")).toBeInTheDocument();
+    expect(screen.queryByText("已确认（1 项，可重新确认）")).toBeNull();
+    expect(screen.queryByText("决策意见：按现状实现")).toBeNull();
   });
 });

@@ -96,6 +96,8 @@ EXECUTION_ONLY_RULES: tuple[ExecutionOnlyRule, ...] = (
     # 评审：按需求绑定采集本机 git 的 commit / diff。
     _rule(r"^/api/stage/review/collect$", "评审范围采集需要读取本机 git 历史", frozenset({"POST"})),
     _rule(r"^/api/requirements/[^/]+/review-scope$", "评审范围解析需要读取本机 git 历史", frozenset({"GET"})),
+    # 构建环境预检：读取绑定仓库的本机目录（工程文件标记）与工具链，属本机事实。
+    _rule(r"^/api/requirements/[^/]+/codebases/env-preview$", "构建环境预检需要读取本机仓库目录与工具链", frozenset({"GET"})),
     # 构建沙箱：worktree 副本落在本机磁盘。
     _rule(r"^/api/requirements/[^/]+/build-sandbox(?:/[a-z]+)?$", "构建沙箱需要在本机磁盘创建 worktree", frozenset({"GET", "POST"})),
     # 引用快照刷新：出网抓取受本机网络出口策略约束（SSRF 保护也在本机）。
@@ -194,6 +196,7 @@ CONTROL_SAFE_RULES: tuple[ExecutionOnlyRule, ...] = (
     _safe(r"^/api/requirements/[^/]+/pipeline/stages/[^/]+$", frozenset({"DELETE", "PUT"})),  # /api/requirements/{requirement_id}/pipeline/stages/{stage_id}
     _safe(r"^/api/requirements/[^/]+/restore$", frozenset({"POST"})),  # /api/requirements/{requirement_id}/restore
     _safe(r"^/api/requirements/[^/]+/review-scope/confirm$", frozenset({"DELETE", "POST"})),  # /api/requirements/{requirement_id}/review-scope/confirm
+    _safe(r"^/api/requirements/[^/]+/review-scope/item$", frozenset({"POST"})),  # /api/requirements/{requirement_id}/review-scope/item（编辑单个范围参数，只写确认状态）
     _safe(r"^/api/requirements/[^/]+/review/findings$", frozenset({"GET"})),  # /api/requirements/{requirement_id}/review/findings
     _safe(r"^/api/requirements/[^/]+/review/findings/[^/]+/adopt$", frozenset({"POST"})),  # /api/requirements/{requirement_id}/review/findings/{finding_id}/adopt
     _safe(r"^/api/requirements/[^/]+/review/findings/[^/]+/keep$", frozenset({"POST"})),  # /api/requirements/{requirement_id}/review/findings/{finding_id}/keep

@@ -1,37 +1,28 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  MessageSquareCode, Save, Undo2, Loader2, ShieldCheck, RotateCcw, Sparkles, Scale,
-  ChevronDown, ChevronRight, AlertTriangle, Plus, Pencil, Trash2, Layers, UserRound,
-  FileText, Puzzle, Maximize2, Minimize2, Info, Check,
+  MessageSquareCode, Save, Undo2, Loader2, ShieldCheck, RotateCcw,
+  ChevronDown, ChevronRight, AlertTriangle, Plus, Layers,
+  FileText, Maximize2, Minimize2,
 } from "lucide-react";
 import {
-  Modal, Button, Badge, Callout, Hint, Spinner, SkillPicker, ShareScopeBadge,
+  Modal, Button, Badge, Callout, Hint, Spinner,
 } from "./ui";
 import {
   api,
-  type StageTemplateList, type StageTemplateEntry, type CustomStageDef,
-  type ProviderInfo, type Requirement, type RoleInfo, type StageTemplateExecView,
-  type StageTemplatePhaseRoleView,
+  type StageTemplateList,
+  type ProviderInfo, type RoleInfo,
 } from "../lib/api";
 import { SKILL_NAMES } from "../lib/skillCatalog";
-import {
-  CustomStageForm,
-  type CustomStageFormSeed, type CustomStageFormSubmit,
-} from "./CustomStageForm";
-import { AcceptanceListEditor, compactAcceptance, parseAcceptance } from "./AcceptanceListEditor";
+import { compactAcceptance } from "./AcceptanceListEditor";
 import { cn } from "../lib/utils";
 import {
   parseList, joinList, parsePromptSections, initEditor, isStageDirty,
-  type PromptSection, type EditorState, type DirtyState,
+  type EditorState, type DirtyState,
 } from "./stageTemplateModel";
-import { CLI_LABELS, executorLabel } from "../lib/stageForm";
 import { CustomStagePanel } from "./CustomStagePanel";
 import {
   FieldHeader, SkillField, AcceptanceField, RoleBindingField, ExecConfigField,
 } from "./stageTemplateFields";
-import { ModelPlanRow } from "./modelPlan/ModelPlanRow";
-import { PLAN_SELECT_CLASS } from "./modelPlan/modelPlanSelect";
 
 /**
  * 管理员阶段的「内容模板」维护弹窗（顶栏「阶段模板」一级入口 / 首页「管理默认模板」/

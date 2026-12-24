@@ -50,6 +50,8 @@ export interface RunHandlers {
   onExecutorLoginRequired?: (msg: string, detail?: { command?: string; steps?: string[] }) => void;
   // 代码可信门禁：绑定分支与本地检出不一致 / 分支不存在 / HEAD 游离 → 未执行即拦截
   onBindingUntrusted?: (msg: string, bindings: any[]) => void;
+  // 构建副本待处理：上次构建的隔离副本还有未合入改动 → 未执行即拦截（去合入或丢弃）
+  onBuildSandboxPending?: (msg: string, pending: any[]) => void;
   /** 需求被**别的执行**占着（跨节点 / 跨用户互斥）：本机没有可订阅的会话，
    *  必须停手并展示占用条，**不能**当作「本机已在跑」去订阅（那是另一回事）。 */
   onLocked?: (detail: RequirementLockDetail) => void;
@@ -150,6 +152,13 @@ function dispatch(ev: any, handlers: RunHandlers, seq?: number): boolean {
   }
   if (ev.type === "binding_untrusted") {
     handlers.onBindingUntrusted?.(String(ev.message || "代码分支与绑定不一致"), ev.bindings || []);
+    return true;
+  }
+  if (ev.type === "build_sandbox_pending") {
+    handlers.onBuildSandboxPending?.(
+      String(ev.message || "构建副本待处理：请先合入或丢弃上次的构建副本"),
+      Array.isArray(ev.pending) ? ev.pending : [],
+    );
     return true;
   }
   if (ev.error) {

@@ -70,7 +70,7 @@ __all__ = [
     "TIER_CITABLE", "TIER_EXISTS", "TIER_CONTRACT", "TIER_NEW",
     "STATE_VERIFIED", "STATE_GONE",
     # 纯函数（测试与 P1 判定复用）
-    "extract_refs", "extract_new_decls", "fact_key", "ref_token",
+    "extract_refs", "extract_new_decls", "fact_key", "fact_identity", "ref_token",
     "resolve_refs", "facts_from_entries",
     "content_signature", "bindings_signature", "normalize_fact", "merge_facts",
     "live_facts", "count_by_tier", "empty_state",

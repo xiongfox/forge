@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { GitBranch, Plus, Trash2, Loader2, FolderGit2, ChevronDown, ChevronRight, Pencil, Check, X } from "lucide-react";
 import { api, type CodebaseBinding, type CodebaseLocalState, type User } from "../lib/api";
 import { Button, Input } from "./ui";
+import { BuildEnvSection, BUILD_ENV_FIELDS } from "./BuildEnvSection";
 
 // 需求 ↔ 代码库绑定面板：一个需求可绑定多个代码库（git 地址 + 分支 + 可选本地路径 + 负责人），
 // Plan / Design 阶段把这些绑定作为「现状分析」素材；Build 阶段对有本地路径的库直接改码。
@@ -60,6 +61,13 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
   const [name, setName] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [owner, setOwner] = useState("");
+  // 构建环境约定（选填）：新增态与编辑态各自记忆展开状态，互不串台
+  const [showEnv, setShowEnv] = useState(false);
+  const [editShowEnv, setEditShowEnv] = useState(false);
+  const envId = useId();
+  const [setup, setSetup] = useState("");
+  const [verify, setVerify] = useState("");
+  const [needs, setNeeds] = useState("");
   const [err, setErr] = useState("");
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   // 行内编辑：editingId 指向正在编辑的绑定；editForm 为预填的表单副本（改了不点保存不落库）
@@ -67,7 +75,8 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
   const [saving, setSaving] = useState(false);
   const [editForm, setEditForm] = useState<{
     name: string; git_url: string; branch: string; local_path: string; owner: string;
-  }>({ name: "", git_url: "", branch: "", local_path: "", owner: "" });
+    setup: string; verify: string; needs: string;
+  }>({ name: "", git_url: "", branch: "", local_path: "", owner: "", setup: "", verify: "", needs: "" });
 
   const refresh = async () => {
     if (!requirementId) return;
@@ -93,8 +102,10 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
       await api.addCodebase(requirementId, {
         name: name.trim(), git_url: gitUrl.trim(), branch: branch.trim(),
         local_path: localPath.trim(), owner: owner || undefined,
+        setup: setup.trim(), verify: verify.trim(), needs: needs.trim(),
       });
       setGitUrl(""); setBranch(""); setName(""); setLocalPath(""); setOwner("");
+      setSetup(""); setVerify(""); setNeeds(""); setShowEnv(false);
       await refresh();
       // 代码库绑定变化 → 后端已将所有已执行阶段标记为 stale，通知看板刷新展示
       if (onChanged) await onChanged();
@@ -122,12 +133,17 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
   const startEdit = (cb: CodebaseBinding) => {
     setErr("");
     setEditingId(cb.id);
+    // 已配置过环境约定的绑定默认展开，避免用户以为「没有这项功能」
+    setEditShowEnv(!!(cb.setup || cb.verify || cb.needs));
     setEditForm({
       name: cb.name ?? "",
       git_url: cb.git_url ?? "",
       branch: cb.branch ?? "",
       local_path: cb.local_path ?? "",
       owner: cb.owner ?? "",
+      setup: cb.setup ?? "",
+      verify: cb.verify ?? "",
+      needs: cb.needs ?? "",
     });
   };
 
@@ -141,6 +157,7 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
         name: editForm.name.trim(), git_url: editForm.git_url.trim(),
         branch: editForm.branch.trim(), local_path: editForm.local_path.trim(),
         owner: editForm.owner || undefined,
+        setup: editForm.setup.trim(), verify: editForm.verify.trim(), needs: editForm.needs.trim(),
       });
       setEditingId(null);
       await refresh();
@@ -224,7 +241,17 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
                     ))}
                   </select>
                 </div>
-                <div className="flex items-center gap-2">
+                <BuildEnvSection
+                  requirementId={requirementId}
+                  ariaLabel="编辑：构建环境约定"
+                  value={{ setup: editForm.setup, verify: editForm.verify, needs: editForm.needs }}
+                  onChange={(key, val) => setEditForm((f) => ({ ...f, [key]: val }))}
+                  open={editShowEnv}
+                  onToggle={() => setEditShowEnv((v) => !v)}
+                  idPrefix={`${envId}-edit`}
+                  localPath={editForm.local_path}
+                />
+                <div className="flex flex-wrap items-center gap-2">
                   <Button size="sm" variant="primary" onClick={doSaveEdit} disabled={saving}>
                     {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
                     保存
@@ -232,9 +259,27 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
                   <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>
                     <X className="h-3.5 w-3.5" /> 取消
                   </Button>
-                  <span className="text-[11px] text-muted-foreground">
-                    保存后已执行的阶段会被标记为待重跑（stale）
-                  </span>
+                  {(() => {
+                    // 只有绑定内容变化才标 stale（后端同判据）；仅改构建环境约定不作废已有产出
+                    const contentChanged =
+                      editForm.name.trim() !== (cb.name ?? "").trim() ||
+                      editForm.git_url.trim() !== (cb.git_url ?? "").trim() ||
+                      editForm.branch.trim() !== (cb.branch ?? "").trim() ||
+                      editForm.local_path.trim() !== (cb.local_path ?? "").trim() ||
+                      (editForm.owner || "") !== (cb.owner || "");
+                    const envChanged =
+                      editForm.setup.trim() !== (cb.setup ?? "").trim() ||
+                      editForm.verify.trim() !== (cb.verify ?? "").trim() ||
+                      editForm.needs.trim() !== (cb.needs ?? "").trim();
+                    if (!contentChanged && !envChanged) return null;
+                    return (
+                      <span className="text-[11px] text-muted-foreground">
+                        {contentChanged
+                          ? "绑定内容变化：保存后已执行阶段会被标记为待重跑（stale）"
+                          : "仅调整构建环境约定：不会作废已有阶段产出，下次构建验证生效"}
+                      </span>
+                    );
+                  })()}
                 </div>
               </div>
             );
@@ -253,6 +298,19 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
                   title={lb.title}
                 >
                   {lb.label}
+                </span>
+              );
+            })()}
+            {(() => {
+              const configured = BUILD_ENV_FIELDS.filter((f) => (cb[f.key] || "").trim());
+              if (!configured.length) return null;
+              return (
+                <span
+                  className="text-[11px] font-medium text-muted-foreground bg-muted rounded-full px-2 py-0.5 shrink-0"
+                  aria-label={`环境约定 ${configured.length} 项：${configured.map((f) => f.label).join("、")}`}
+                  title={configured.map((f) => `${f.label}（${f.key}）：${cb[f.key]}`).join("\n")}
+                >
+                  环境约定 · {configured.length}
                 </span>
               );
             })()}
@@ -329,6 +387,20 @@ export function CodebasePanel({ requirementId, defaultCollapsed = false, onChang
             绑定
           </Button>
         </div>
+        <BuildEnvSection
+          requirementId={requirementId}
+          ariaLabel="新增：构建环境约定"
+          value={{ setup, verify, needs }}
+          onChange={(key, val) => {
+            if (key === "setup") setSetup(val);
+            else if (key === "verify") setVerify(val);
+            else setNeeds(val);
+          }}
+          open={showEnv}
+          onToggle={() => setShowEnv((v) => !v)}
+          idPrefix={`${envId}-add`}
+          localPath={localPath}
+        />
         {err && <p className="text-[12px] text-bad font-semibold">{err}</p>}
         </div>
       )}

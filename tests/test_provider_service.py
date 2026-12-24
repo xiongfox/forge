@@ -2,9 +2,9 @@
 
 用内存 DB 替身，SQL 契约在 test_db_providers.py。这里守的是「事实源搬家」后
 最容易出错的语义：
-- 播种只用空表触发，且 api_key 落库仍是 `${VAR}` 引用；
+- 播种只用空表触发，api_key 明文 / `${VAR}` 引用都原样落库；
 - 投影视图无密钥，运行时注册表才有插值后的 key（且只活在内存）；
-- 导出 yaml 可读回、无明文；
+- 导出 yaml 可读回、保留 api_key 原值（明文或引用）；
 - 删供应商必须拦默认 + 三个引用来源（否则离故障很远处才炸）。
 """
 import re
@@ -58,8 +58,8 @@ class MemDB:
     async def save_provider(self, name, data):
         patch = {k: v for k, v in data.items() if k in PROVIDER_FIELDS}
         key = patch.get("api_key", "")
-        if key and not re.match(r"^\$\{[^{}]+\}$", str(key)):
-            raise ValueError("api_key 只能是引用字面量")
+        if key and ("\n" in str(key) or "\r" in str(key)):
+            raise ValueError("api_key 不能包含换行符")
         patch["name"] = str(name)
         self.rows[str(name)] = patch
         return dict(patch)
@@ -91,13 +91,17 @@ async def test_seed_if_empty_uses_seed_and_sets_default(monkeypatch):
     assert await svc.seed_if_empty(db) == 0
 
 
-async def test_seed_rejects_plaintext_from_seed_file(monkeypatch):
+async def test_seed_accepts_plaintext_and_env_ref(monkeypatch):
+    """种子文件里的 api_key 明文与 ${VAR} 引用都原样落库（不再拦明文）。"""
     db = MemDB()
-    bad = {"default_provider": "x", "providers": {
-        "x": {"default_model": "chat", "api_key": "sk-plaintext-in-seed"}}}
-    monkeypatch.setattr(svc, "load_seed", lambda: bad)
-    with pytest.raises(ValueError, match="明文"):
-        await svc.seed_if_empty(db)
+    seed = {"default_provider": "x", "providers": {
+        "x": {"default_model": "chat", "api_key": "sk-plaintext-in-seed"},
+        "y": {"default_model": "chat", "api_key": "${FORGE_LLM_KEY}"},
+    }}
+    monkeypatch.setattr(svc, "load_seed", lambda: seed)
+    assert await svc.seed_if_empty(db) == 2
+    assert (await db.get_provider("x"))["api_key"] == "sk-plaintext-in-seed"
+    assert (await db.get_provider("y"))["api_key"] == "${FORGE_LLM_KEY}"
 
 
 async def test_config_view_is_secret_free_and_recordid_free(monkeypatch):

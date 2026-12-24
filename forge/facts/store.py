@@ -12,6 +12,7 @@ from .common import (
     STATE_GONE,
     STATE_VERIFIED,
     TIER_ORDER,
+    fact_identity,
     fact_key,
     now_iso,
 )
@@ -81,6 +82,10 @@ def merge_facts(old: List[Dict[str, Any]], new: List[Dict[str, Any]],
     `scope` 给定时（只重算这几个系统）：范围外系统的既有条目**原样保留**——本轮根本没
     核验它们，标失效等于把「A 系统重新调研」变成「B 系统的事实凭空消失」。
 
+    归并匹配分两层：先按 `fact_key` 精确认人；行号漂移的（同一 system+path+symbol）
+    按 `fact_identity` 就近匹配续籍——构建合入后代码挪行是常态，不能算「新增+失效」
+    一对假账（假账会触发下游失效传导，2026-12-22 实测误标脏三个阶段）。
+
     返回 `(facts, next_seq, diff)`，`diff = {added, renewed, vanished, dropped}`。
     """
     scope_sys = {str(s) for s in scope} if scope else None
@@ -95,25 +100,46 @@ def merge_facts(old: List[Dict[str, Any]], new: List[Dict[str, Any]],
             f["id"] = f"F-{next_id}"
         by_key[f["key"]] = f
 
+    # 同一性分组（有行号锚点的条目行号无关）；无锚点的条目 identity 是自己的精确键。
+    ident_bucket: Dict[str, List[Dict[str, Any]]] = {}
+    for f in by_key.values():
+        ident_bucket.setdefault(fact_identity(f["key"]), []).append(f)
+
     fresh_keys = set()
     for n in new or []:
         f = normalize_fact(n)
         fresh_keys.add(f["key"])
         prev = by_key.get(f["key"])
-        if prev is None:
+        if prev is not None:
+            # 精确命中也要从同一性桶里消耗掉，否则后续新事实会重复认领同一条旧事实
+            # （把「一条新增」错记成「两次续籍」，事实凭空合并）。
+            bucket_exact = ident_bucket.get(fact_identity(f["key"])) or []
+            if prev in bucket_exact:
+                bucket_exact.remove(prev)
+        else:
+            # 精确键没认出：试同一性就近匹配（重载同名按行号就近，匹配即从桶里消耗掉，
+            # 防止重载减员时两条新事实认领同一条旧事实）。
+            bucket = ident_bucket.get(fact_identity(f["key"])) or []
+            if bucket:
+                prev = min(bucket, key=lambda o: (abs(int(o.get("line") or 0)
+                                                       - int(f.get("line") or 0)), o["key"]))
+                bucket.remove(prev)
+        if prev is not None:
+            pinned = bool(prev.get("pinned"))
+            by_key.pop(prev["key"], None)   # 旧键位让出：续籍后键位随新行号走，
+            prev.update({k: v for k, v in f.items() if v not in (None, "")})  # 挪行后同符号
+            prev["state"] = STATE_VERIFIED  # 新位置的精确键才能被后续事实精确认出
+            if pinned:
+                prev["pinned"] = True
+            prev["seen_at"] = now_iso()
+            by_key[prev["key"]] = prev
+            diff["renewed"] += 1
+        else:
             next_id += 1
             f["id"] = f"F-{next_id}"
             f["first_seen"] = now_iso()
             by_key[f["key"]] = f
             diff["added"] += 1
-        else:
-            pinned = bool(prev.get("pinned"))
-            prev.update({k: v for k, v in f.items() if v not in (None, "")})
-            prev["state"] = STATE_VERIFIED
-            if pinned:
-                prev["pinned"] = True
-            prev["seen_at"] = now_iso()
-            diff["renewed"] += 1
 
     out: List[Dict[str, Any]] = []
     gone: List[Dict[str, Any]] = []

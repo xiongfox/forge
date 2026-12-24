@@ -18,7 +18,9 @@ You have just finished implementing a feature. Before moving on, reflect on:
 
 ## Generate Report
 
-Save to: `.claude/execution-reports/[feature-name].md`
+Present this report directly in the current stage's output document (following the
+stage's required sections); do not create separate report files — forge persists
+stage deliverables in its own store.
 
 ### Meta Information
 

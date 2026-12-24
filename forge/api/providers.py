@@ -102,8 +102,9 @@ class ProviderUpdateReq(BaseModel):
 async def api_provider_update(name: str, req: ProviderUpdateReq, request: Request = None):
     """更新供应商：写 `providers` 表（事实源）→ 整体热替换内存 → 重新投影代理。
 
-    api_key 只接受空串 / `${VAR}` 引用字面量（明文一律 400），真实值由服务端 `.env`
-    注入；默认开放模式下节点仍各配各的 key，严格模式走服务端网关虚拟密钥。
+    api_key 可直接粘贴明文（原样存 `providers` 表，详情接口只回脱敏值），
+    也可写 `${VAR}` 引用由服务端 `.env` / 部署环境注入。
+    默认开放模式下节点仍各配各的 key，严格模式走服务端网关虚拟密钥。
     """
     _require_admin(request)
     try:
@@ -162,7 +163,8 @@ class ProviderAddReq(BaseModel):
 async def api_provider_add(req: ProviderAddReq, request: Request = None):
     """新增供应商：写 `providers` 表 → 整体热替换 → 重新投影代理。
 
-    执行器后端（claude_cli）不属于新增入口的范畴；api_key 只接受 `${VAR}` 引用。
+    执行器后端（claude_cli）不属于新增入口的范畴；api_key 可直接明文存库
+    或写 `${VAR}` 引用。
     """
     _require_admin(request)
     try:
@@ -219,8 +221,8 @@ async def api_provider_delete(name: str, request: Request = None):
 async def api_providers_export(request: Request = None):
     """把注册表写回 `config/providers.yaml`（显式运维动作）。
 
-    该文件现在是**首启种子 + 导出产物**，不再是事实源；导出内容里 api_key 只有
-    `${VAR}` 引用或空串，绝无明文。写盘幂等（内容相同不刷新 mtime）。
+    该文件现在是**首启种子 + 导出产物**，不再是事实源；导出内容里 api_key 原样
+    保留（明文或 `${VAR}` 引用）。写盘幂等（内容相同不刷新 mtime）。
     """
     _require_admin(request)
     try:

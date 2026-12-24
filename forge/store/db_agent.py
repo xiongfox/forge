@@ -31,11 +31,6 @@ from .common import (
 
 logger = logging.getLogger(__name__)
 
-# 任务状态闭集（与 failure_reason 正交）
-TASK_STATUSES = frozenset({
-    "pending", "claimed", "running", "done", "failed",
-    "blocked", "cancelled", "interrupted",
-})
 # 允许 Agent 认领的前置态：pending（新任务）与 lease 过期的 claimed/running
 _TASK_ACTIVE = ("pending", "claimed", "running")
 # 任务类型闭集：6 类本地操作 + 阶段运行
@@ -262,23 +257,44 @@ class AgentRepoMixin:
         await self._q("UPDATE $rid MERGE $patch",
                       {"rid": self._rid_obj(rid), "patch": payload})
 
-    async def renew_agent_lease(self, node_id: str, lease_seconds: int = 900) -> int:
-        """心跳续租：把本节点持有中的任务租约整体往后推。
+    async def renew_agent_lease(self, node_id: str, lease_seconds: int = 900,
+                                active_task_ids: Optional[List[str]] = None) -> int:
+        """心跳续租：只续本节点**确实仍在执行**的任务租约。
 
-        没有这一步，长阶段运行（十几分钟）会在租约到期时被判失联，
-        结果是「活着的运行被标成 interrupted，紧接着真实结果又作为 late_upload 到达」——
-        数据最终是对的，但界面会闪一次「已中断」，属于自制的噪声。
+        没有续租，长阶段运行（十几分钟）会在租约到期时被判失联；但反过来，
+        无条件按 `lease_owner` 全量续租会让「节点重启后遗留的 running 任务」
+        永远不过期：新节点每次心跳都替死掉的协程续命，需求锁也随之永不放开，
+        前端表现为「后台一直卡在运行中、也没法重跑」。
+
+        `active_task_ids` 由节点上报当前真正在跑的任务 ID：
+        - `None`：兼容尚未上报的旧节点，维持全量续租；
+        - 列表（含空列表）：以列表为唯一准绳，不在其中的遗留任务当场收敛为
+          `interrupted` 并释放对应需求锁（不写 `failure_reason`，见红线 7）。
         """
         rows = parse_records(await self._q(
             "SELECT * FROM agent_tasks WHERE lease_owner = $node "
             "AND status IN ['claimed', 'running']", {"node": node_id}))
         if not rows:
             return 0
-        expires = (datetime.now() + timedelta(seconds=lease_seconds)).isoformat()
+        active = None if active_task_ids is None else {str(x) for x in active_task_ids}
+        now = datetime.now()
+        expires = (now + timedelta(seconds=lease_seconds)).isoformat()
         renewed = 0
         for row in rows:
             rid = record_id_to_str(row.get("id"))
             if not rid:
+                continue
+            tid = str(row.get("task_id") or rid.split(":", 1)[-1])
+            if active is not None and tid not in active:
+                await self._q("UPDATE $rid MERGE $patch",
+                              {"rid": self._rid_obj(rid),
+                               "patch": {"status": "interrupted", "outcome": "interrupted",
+                                         "finished_at": now.isoformat(),
+                                         "reason_detail": "执行节点重启或任务协程已不存在，"
+                                                          "任务不可续跑，需重新发起"}})
+                await self.release_requirement_lock(
+                    row.get("requirement_id"), task_id=tid,
+                    scope_key=row.get("lock_scope_key"), reason="执行节点重启，任务中断")
                 continue
             await self._q("UPDATE $rid MERGE $patch",
                           {"rid": self._rid_obj(rid),
@@ -570,20 +586,24 @@ class AgentRepoMixin:
              "tid": str(task_id)}))
         return bool(updated)
 
-    async def renew_requirement_locks_for_node(self, node_id: str,
-                                               ttl_seconds: int = 1800) -> int:
+    async def renew_requirement_locks_for_node(
+            self, node_id: str, ttl_seconds: int = 1800,
+            active_task_ids: Optional[List[str]] = None) -> int:
         """心跳续租：把本节点持有的需求锁一并续期。
 
         与任务租约同一份心跳、同一个 TTL——两个独立定时器必然漂移，
         表现出来就是「任务还在跑，锁先过期被别人抢走」。
+        与 `renew_agent_lease` 同口径：节点上报了活跃任务清单时，只续清单内任务
+        的锁，避免替已失活的僵尸任务续锁（这类锁由任务收敛路径释放）。
         """
         rows = parse_records(await self._q(
             "SELECT * FROM requirement_locks WHERE holder_node = $node AND status = 'active'",
             {"node": node_id}))
+        active = None if active_task_ids is None else {str(x) for x in active_task_ids}
         renewed = 0
         for row in rows:
             tid = str(row.get("holder_task_id") or "")
-            if not tid:
+            if not tid or (active is not None and tid not in active):
                 continue
             rid = record_id_to_str(row.get("id"))
             if not rid:

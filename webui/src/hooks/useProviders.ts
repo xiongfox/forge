@@ -57,6 +57,12 @@ export function useProviders(deps: ProvidersDeps) {
   const executorModelsRef = useRef<Record<string, ExecutorModels>>({});
   // 同一次探测可能被执行侧 + 验收侧两个下拉同时触发，用 in-flight 表合并成一次请求
   const executorModelsInflight = useRef<Record<string, Promise<ExecutorModels | null>>>({});
+  // 每次探测的请求序号（按执行器）：慢的旧响应回来时不得覆盖较新的结果
+  const executorModelsSeq = useRef<Record<string, number>>({});
+  // executionAvailable 通过 ref 读取：loadExecutorModels 是空依赖 useCallback，
+  // 若直接闭包捕获初始值，部署角色切换后会拿到过期判据
+  const execAvailRef = useRef(executionAvailable);
+  execAvailRef.current = executionAvailable;
 
   // provider 通过 ref 读取，避免把 provider 放进依赖导致 effect 反复重建
   // （依赖链: setState → render → 重建 → 再请求）
@@ -122,21 +128,30 @@ export function useProviders(deps: ProvidersDeps) {
   const loadExecutorModels = useCallback(async (
     cli: string, refresh = false,
   ): Promise<ExecutorModels | null> => {
-    if (!cli || !executionAvailable) return null;
+    if (!cli || !execAvailRef.current) return null;
     if (!refresh) {
       const cached = executorModelsRef.current[cli];
       if (cached) return cached;
+      // 同执行器已有探测在飞：复用（执行侧 + 验收侧两个下拉同时打开只发一次）
       const pending = executorModelsInflight.current[cli];
       if (pending) return pending;
     }
+    // refresh=true 刻意不复用在飞请求：那可能是登录前发出、注定返回未登录的旧探测；
+    // 用序号裁决结果，旧响应回来时不会覆盖刷新后的新结果。
+    const seq = (executorModelsSeq.current[cli] || 0) + 1;
+    executorModelsSeq.current[cli] = seq;
     const p = api.listExecutorModels(cli, refresh)
       .then((d) => {
-        executorModelsRef.current = { ...executorModelsRef.current, [cli]: d };
-        setExecutorModels(executorModelsRef.current);
+        if (executorModelsSeq.current[cli] === seq) {
+          executorModelsRef.current = { ...executorModelsRef.current, [cli]: d };
+          setExecutorModels(executorModelsRef.current);
+        }
         return d;
       })
       .catch(() => null)
-      .finally(() => { delete executorModelsInflight.current[cli]; });
+      .finally(() => {
+        if (executorModelsInflight.current[cli] === p) delete executorModelsInflight.current[cli];
+      });
     executorModelsInflight.current[cli] = p;
     return p;
   }, []);

@@ -2,9 +2,9 @@
 
 守三件事（都是「曾经踩过、且靠人肉纪律维持」的类型）：
 
-1. **明文密钥不得回到配置里**：`config/providers.yaml` 的 `api_key` 只允许空串或
-   `${VAR}` 引用。历史提交里出现过 `sk-` 字面量（前缀已泄露，见 designs/ 审计结论），
-   这类回归一旦发生是静默的——服务照跑，只是密钥进了版本库。
+1. **代码 / 文档里不得硬编码密钥字面量**：`config/providers.yaml` 的 `api_key` 允许
+   明文（2026-12-22 放开：LLM 配置页粘贴即存库）或 `${VAR}` 引用；但代码、脚本、
+   其它配置与文档里仍不得出现 `sk-` 字面量（历史提交里出现过泄露前缀）。
 2. **引用到的环境变量必须在 `.env.example` 里声明**：把密钥迁到环境变量后，新增的
    失效模式是「配置引用了 ${X}、模板里没写 X」，部署者照着模板配也配不全。
 3. **插值只有一份实现**：`llm_client` 与 `litellm_config_builder` 曾各写一份
@@ -38,28 +38,13 @@ def _yaml_key_values(path: Path, field: str):
     return out
 
 
-def test_provider_api_keys_are_env_refs_only():
-    """providers.yaml 的 api_key 只能是空串或 ${VAR}，不得写任何字面量。"""
-    values = _yaml_key_values(CONFIG_DIR / "providers.yaml", "api_key")
-    assert values, "providers.yaml 中未找到任何 api_key 配置，测试前提失效"
-    offenders = []
-    for raw in values:
-        # 去掉行尾注释后再判断（注释里出现的示例不算配置值）
-        val = raw.split("#", 1)[0].strip().strip('"').strip("'")
-        if not val or val.startswith("${"):
-            continue
-        offenders.append(raw)
-    assert not offenders, (
-        f"providers.yaml 存在明文 api_key 字面量：{offenders}；"
-        f"改为 ${{ENV_VAR}} 并在 .env.example 声明"
-    )
-
-
 def test_no_secret_literals_in_shipped_files():
     """配置 / 后端代码 / 启动脚本 / 主要文档里不得出现 sk- 开头的密钥字面量。"""
     targets = []
-    targets += sorted(CONFIG_DIR.rglob("*.yaml"))
-    targets += sorted(CONFIG_DIR.rglob("*.yml"))
+    # providers.yaml 允许存明文 api_key（事实源 providers 表的导出产物），不纳入扫描；
+    # 其它配置 / 代码 / 脚本 / 文档仍不得硬编码 sk- 字面量。
+    targets += [p for p in sorted(CONFIG_DIR.rglob("*.yaml")) if p.name != "providers.yaml"]
+    targets += [p for p in sorted(CONFIG_DIR.rglob("*.yml")) if p.name != "providers.yaml"]
     targets += sorted(PKG_DIR.rglob("*.py"))
     targets += [ROOT / "start.sh", ROOT / "run_forge.py", ROOT / "run_litellm.py"]
     targets += [ROOT / "README.md", ROOT / "SECURITY.md", ROOT / ".env.example"]
@@ -86,8 +71,11 @@ def test_env_refs_declared_in_dotenv_example():
         for var, default in ENV_REF_RE.findall(raw):
             referenced[var] = referenced.get(var, False) or bool(default)
 
+    # FORGE_PROVIDER_KEY_* 是旧版 LLM 配置页自动写入本地 .env 的托管变量（历史兼容），
+    # 只存在于本机 .env，不属于部署者需要照模板填的项，允许不出现在 .env.example。
     missing = sorted(v for v, has_default in referenced.items()
-                     if not has_default and v not in declared)
+                     if not has_default and v not in declared
+                     and not v.startswith("FORGE_PROVIDER_KEY_"))
     assert not missing, (
         f"providers.yaml 引用了未在 .env.example 声明的变量：{missing}；"
         f"部署者照模板配置时不会知道要注入它们"

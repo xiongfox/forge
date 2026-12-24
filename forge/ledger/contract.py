@@ -54,11 +54,6 @@ _DIM_CLAUSE_RE = re.compile(rf"^\s*({_DIM_ALT})\s*[:：]\s*(.+)$", re.I)
 _CLAUSE_SPLIT_RE = re.compile(r"[；;。\n]")
 
 
-def _norm_value(value: str) -> str:
-    """比对用的归一（兼容旧调用点；实现唯一在 `rules.normalize_value`）。"""
-    return _rules.normalize_value("", value)
-
-
 def split_clauses(detail: str) -> List[str]:
     """按分号 / 句号切子句（保留原文，仅去首尾空白与尾部标点）。"""
     out: List[str] = []

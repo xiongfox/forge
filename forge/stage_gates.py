@@ -17,7 +17,8 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .code_review import format_code_changes, format_code_changes_multi
@@ -239,6 +240,49 @@ async def _executor_login(ctx: GateContext) -> Optional[Dict[str, Any]]:
     }
 
 
+async def _build_sandbox_pending(ctx: GateContext) -> Optional[Dict[str, Any]]:
+    """构建副本待处理：上次构建的隔离副本里还有未合入改动 → 拦下重跑（不记成运行失败）。
+
+    为什么放门禁而不是让它抛异常：抛异常会落到「运行失败：上游阶段异常」的兜底归因，
+    用户看到的是「上游有问题」，实际要处理的是本阶段的构建副本（合入绑定分支 / 丢弃副本）。
+    判据与 `runners_shell._prepare_build_sandbox` 同一份（`build_sandbox.pending_for_build`），
+    只对「写码阶段 + 执行器(shell)模式」生效——自研模式不经 worktree 副本，不拦。
+    """
+    if ctx.stage_mode != "shell" or not ctx.stage:
+        return None
+    from .stage_purpose import stage_writes_code
+    if not stage_writes_code(ctx.stage):
+        return None
+    from .build_sandbox import pending_for_build, sandbox_enabled
+    if not sandbox_enabled():
+        return None
+    try:
+        binds = await ctx.orc.forge_db.list_codebase_bindings(ctx.requirement_id) or []
+    except Exception as e:  # noqa: BLE001 —— 读绑定失败不误拦，交给执行前兜底
+        logger.debug("读取代码库绑定失败（构建副本门禁跳过）: %r", e)
+        return None
+    valid = [cb for cb in binds
+             if cb.get("local_path") and Path(cb["local_path"]).exists()]
+    if not valid:
+        return None
+    pending = await asyncio.to_thread(
+        pending_for_build, ctx.requirement_id, valid, ctx.codebase_id)
+    if not pending:
+        return None
+    names = "、".join(
+        str(p.get("name") or p.get("codebase_id") or "未命名系统") for p in pending)
+    return {
+        "type": "build_sandbox_pending",
+        "stage": ctx.stage_id,
+        "pending": pending,
+        "message": (
+            f"⛔ 构建副本待处理：上次构建的隔离副本中还有未合入的改动（{names}），"
+            "本次运行已拦下以免覆盖丢失。请在构建阶段卡片的「构建副本（隔离区）」"
+            "点击「合入绑定分支」或「丢弃副本」后再运行；原工程目录未被改动。"
+        ),
+    }
+
+
 async def _review_scope(ctx: GateContext) -> Optional[Dict[str, Any]]:
     """评审范围：采集 git 变更并要求逐项确认要素（声明式 `review_scope: true`）。"""
     if ctx.stage.get("review_scope") is not True:
@@ -266,8 +310,16 @@ async def _review_scope(ctx: GateContext) -> Optional[Dict[str, Any]]:
             }
         collecteds.append(collected)
     # 评审范围确认门禁：4 个要素作为 review 阶段自身的待确认事项，须逐项确认
-    scope_items, scope_state = await ctx.orc.resolve_review_scope_items(
-        ctx.requirement_id, collecteds, codebase_id=ctx.codebase_id)
+    try:
+        scope_items, scope_state = await ctx.orc.resolve_review_scope_items(
+            ctx.requirement_id, collecteds, codebase_id=ctx.codebase_id)
+    except ValueError as e:
+        return {
+            "type": "review_collect_failed",
+            "stage": ctx.stage_id,
+            "error": str(e),
+            "message": f"⛔ 自定义评审范围无法生效：{e}。请调整评审范围参数后重试。",
+        }
     unconfirmed = [it for it in scope_items if not it.get("confirmed")]
     if unconfirmed:
         return {
@@ -279,7 +331,17 @@ async def _review_scope(ctx: GateContext) -> Optional[Dict[str, Any]]:
             "all_items": scope_items,
         }
     # 用用户确认的自定义值覆盖自动解析值，写回 ctx 供编排器注入提示词。
-    collecteds = ctx.orc._apply_confirmed_scope_overrides(collecteds, scope_state)
+    try:
+        # 自定义值会同步触发 git 重采（红线 8：异步路径禁直调同步子进程）
+        collecteds = await asyncio.to_thread(
+            ctx.orc._apply_confirmed_scope_overrides, collecteds, scope_state)
+    except ValueError as e:
+        return {
+            "type": "review_collect_failed",
+            "stage": ctx.stage_id,
+            "error": str(e),
+            "message": f"⛔ 自定义评审范围无法生效：{e}。请调整评审范围参数后重试。",
+        }
     if len(collecteds) == 1:
         collected = collecteds[0]
         ctx.code_changes = format_code_changes(collected)
@@ -316,6 +378,7 @@ GATE_CHAIN: tuple = (
     StageGate("ledger_gate", CHECKPOINT_PRERUN, _ledger_gate),
     StageGate("proxy_probe", CHECKPOINT_EXEC, _proxy_probe),
     StageGate("executor_login", CHECKPOINT_EXEC, _executor_login),
+    StageGate("build_sandbox_pending", CHECKPOINT_EXEC, _build_sandbox_pending),
     StageGate("review_scope", CHECKPOINT_EXEC, _review_scope),
 )
 

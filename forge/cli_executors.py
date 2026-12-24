@@ -78,6 +78,13 @@ class CliExecutor:
     # readonly_tools 锁死为读类，bypass 只免确认、不放开写（探针验证 Write 仍被拒、未落盘）。
     # None = 该 CLI 不支持此参数 / 未实测，不猜（trae/dsh 留空）。
     readonly_permission_mode: Optional[str] = None
+    # build 阶段（edit_files=True，执行器直接改码）给 CLI 的权限模式（2026-12-18 事故）：
+    # 非交互 `-p` 下 default 权限模式连 --allowedTools 已授权的 Edit / Write / Bash 也一律
+    # 拒绝（实测 codebuddy 构建 0 文件落地、模型全程「Edit is denied / Bash is denied」）。
+    # claude/codebuddy 与只读模式同一开关、实测 `--permission-mode bypassPermissions` 有效；
+    # 工具范围仍由 --allowedTools 白名单（dev_engineer.allowed_tools）约束。None = 无此参数
+    # 或由 build_args 声明（trae 用 `-s workspace-write`；dsh 无）。
+    build_permission_mode: Optional[str] = None
     model_flag: Optional[str] = "--model"
     model_style: str = "raw"                  # raw = 原样传；claude-tier = 只能传档位名
     # native 模式（未走网关）且页面没显式选模型时的默认模型 ID（CLI 自身命名空间）。
@@ -358,6 +365,7 @@ EXECUTORS: Dict[str, CliExecutor] = {
         readonly_tools=("Read", "Grep", "Glob"),  # doc 阶段只读探索集（工具名与 codebuddy 同源）
         # 实测 claude --help：`--permission-mode bypassPermissions`；非交互下 default 会拒工具。
         readonly_permission_mode="bypassPermissions",
+        build_permission_mode="bypassPermissions",
         model_style="claude-tier",
         env_kind="anthropic",
         requires_proxy=True,
@@ -384,6 +392,8 @@ EXECUTORS: Dict[str, CliExecutor] = {
         # 实测 codebuddy --help：`--permission-mode bypassPermissions`；探针验证只读白名单
         # 下 bypass 只免确认、Write 仍被拒未落盘（2026-11-26）。
         readonly_permission_mode="bypassPermissions",
+        # build 阶段同一个 bypassPermissions：非交互 -p 下不传则 Edit/Write/Bash 全被拒（0 文件落盘）。
+        build_permission_mode="bypassPermissions",
         env_kind="native",
         requires_proxy=False,
         # 2026-12-17：默认走 native（不走网关），模型固定选 CodeBuddy 免费模型 hy4flash-free。
@@ -393,15 +403,16 @@ EXECUTORS: Dict[str, CliExecutor] = {
         gateway_default=False,
         native_default_model="hy4flash-free",
         # `codebuddy --help` 给出产物内置的候选模型（含 models.json 的 custom-local:*），
-        # 但**不是账号实际可用集合**：服务端在运行时校验账号，实测 help 里的
-        # hy4-preview 被账号侧以「service info not found」拒绝，账号可用的是
-        # hy4flash-free。探测结果因此只是候选，默认模型必须强制并入下拉（见 executor_models）。
+        # 但**不是账号实际可用集合**：服务端在运行时校验账号。登录后哨兵模型报错会返回
+        # 「Currently supported models for your account」——executor_models 优先解析这份
+        # 账号清单，未登录才回落到 --help（且禁用产品缓存，避免读到过期候选）；
+        # 默认模型始终强制并入下拉。
         models_probe="help",
         # 依赖用户在终端完成 `codebuddy` → `/login`（headless 无法弹登录界面）；
         # 未登录时模型清单接口会带 auth 状态，供前端在选模型处直接给出登录指引。
         auth_probe="login_probe",
         model_hint=("留空 = 用 CodeBuddy 免费模型 hy4flash-free（executors.yaml 的 model 可覆盖）；"
-                    "--help 清单可能与账号实际可用模型不同，以运行时提示为准"),
+                    "清单优先取当前登录账号实际可用模型，未登录时回落到 --help 候选"),
         # CodeBuddy 官方支持纯环境变量指向自定义端点，且「无需修改 models.json」——
         # 这是唯一能做到进程级隔离（不污染用户全局 ~/.codebuddy）的接入方式；
         # 仅显式 use_gateway: true 时启用（默认 native 不用）。

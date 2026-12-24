@@ -106,6 +106,8 @@ async def test_success_path_emits_done_and_no_error():
         "_capture_scope_diff": lambda *a, **k: {
             "diff": "", "changed_files": [], "extra_files": [], "scope_ok": True,
         },
+        # 夹具用假路径 /tmp/x.py，隔离事实校验（校验本身见下方专测）
+        "_verify_finding_ref": lambda *a, **k: (True, ""),
         "_cleanup_workspace": lambda *a, **k: None,
     }
     m = _make_mixin(
@@ -150,6 +152,7 @@ async def test_capture_runs_in_thread_not_event_loop():
         "_finding_fix_prompt": lambda *a, **k: "fix prompt",
         "_run_shell_stream": fake_shell_stream,
         "_capture_scope_diff": slow_capture,
+        "_verify_finding_ref": lambda *a, **k: (True, ""),
         "_cleanup_workspace": lambda *a, **k: None,
     }
     m = _make_mixin(
@@ -168,3 +171,159 @@ async def test_capture_runs_in_thread_not_event_loop():
         f"capture 阻塞了事件循环（实际顺序：{order}）——"
         "run_finding_fix 必须用 asyncio.to_thread 调 capture"
     )
+
+
+# ---------- 5. 回归：修复前基线差集 + 中文路径（P1-1） ----------
+
+def test_capture_scope_diff_excludes_preexisting_changes_and_handles_cjk(tmp_path):
+    """Build 遗留的未提交改动不算修复越界，中文路径不得被 git 转义。"""
+    import subprocess
+    from forge.review_service import ReviewService
+
+    repo = tmp_path / "订单系统"
+    repo.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(repo), "-c", "core.quotepath=false", *args],
+                       check=True, capture_output=True)
+
+    git("init", "-q")
+    git("config", "user.email", "t@example.com")
+    git("config", "user.name", "T")
+    (repo / "基线改动.py").write_text("old baseline\n", encoding="utf-8")
+    (repo / "目标.py").write_text("old target\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+
+    # Build 阶段遗留的未提交改动（修复前就存在）
+    (repo / "基线改动.py").write_text("pre-existing change\n", encoding="utf-8")
+    mapping = {"repo": str(repo)}
+    baseline = ReviewService.snapshot_scope_baseline(mapping)
+    assert any("基线改动.py" in n for n in baseline[str(repo)])
+
+    # 仅修改发现涉及的目标文件
+    (repo / "目标.py").write_text("fixed target\n", encoding="utf-8")
+    scope = ReviewService.capture_scope_diff(
+        mapping, str(repo / "目标.py"), baseline)
+    assert scope["scope_ok"] is True, scope
+    assert scope["extra_files"] == []
+    assert len(scope["changed_files"]) == 1 and "目标.py" in scope["changed_files"][0]
+    assert "fixed target" in scope["diff"]
+
+    # 若再越界改了别的文件，必须检出
+    (repo / "越界.py").write_text("oops\n", encoding="utf-8")
+    scope2 = ReviewService.capture_scope_diff(
+        mapping, str(repo / "目标.py"), baseline)
+    assert scope2["scope_ok"] is False
+    assert any("越界.py" in f for f in scope2["extra_files"])
+
+
+# ---------- 6. 回归：评审发现 file/line 事实校验与拒绝自动修复（P1-2） ----------
+
+def test_verify_finding_ref_and_refuse_fix(tmp_path):
+    """编造路径 / 越界行号被标 unverified，且 run_finding_fix 拒绝启动修复。"""
+    import asyncio
+    from forge.review_service import ReviewService
+
+    repo = tmp_path / "svc"
+    repo.mkdir()
+    target = repo / "app.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    binds = [{"local_path": str(repo)}]
+
+    ok, reason = ReviewService.verify_finding_ref(
+        {"file": str(target), "line": "2"}, binds)
+    assert ok is True and reason == ""
+    # 仓库外的绝对路径（真实存在）也必须拒绝：否则「只改这一个文件」的范围约束
+    # 会变成对任意系统文件的精确修复入口（核检修正 2026-12-23）
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    ok, reason = ReviewService.verify_finding_ref(
+        {"file": str(outside), "line": "1"}, binds)
+    assert ok is False and "不存在" in reason
+    ok, reason = ReviewService.verify_finding_ref(
+        {"file": "src/not_exist.py", "line": "999"}, binds)
+    assert ok is False and "不存在" in reason
+    ok, reason = ReviewService.verify_finding_ref(
+        {"file": "app.py", "line": "999"}, binds)
+    assert ok is False and "行号" in reason
+    ok, reason = ReviewService.verify_finding_ref({"file": "", "line": ""}, binds)
+    assert ok is False and "未指明" in reason
+
+    verified = ReviewService.verify_findings([
+        {"id": "1", "file": "app.py", "line": "1"},
+        {"id": "2", "file": "src/ghost.py", "line": "999"},
+    ], binds)
+    assert verified[0]["unverified"] is False
+    assert verified[1]["unverified"] is True and verified[1]["unverified_reason"]
+
+    class _DB:
+        async def list_codebase_bindings(self, requirement_id):
+            return binds
+
+    svc = ReviewService(db=_DB())
+
+    async def _run():
+        return [e async for e in svc.run_finding_fix(
+            "r1", {"id": "2", "file": "src/ghost.py", "line": "999"})]
+
+    events = asyncio.run(_run())
+    assert any(e.get("type") == "error" and "未通过代码事实校验" in e.get("error", "")
+               for e in events), events
+    assert not any(e.get("type") in ("diff", "done") for e in events)
+
+
+# ---------- 7. 回归：缓存命中的历史发现也要补做事实校验（核检修正 2026-12-23） ----------
+
+def test_findings_endpoint_backfills_unverified_on_cache_hit(tmp_path, monkeypatch):
+    """content_hash 命中缓存、但发现是「事实校验上线前 / 执行节点回写」的未标注版本时，
+    GET findings 必须读侧补判一次并回写，否则假路径发现的前端按钮仍可点击。"""
+    import hashlib
+    from forge.api import review as review_mod
+
+    rid = "requirements:t-backfill"
+    repo = tmp_path / "svc"
+    repo.mkdir()
+    (repo / "app.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+    content = "# 评审报告\n\n## 静态审查\n问题：app.py:999 越界\n"
+    h = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+    saved = {}
+
+    class _DB:
+        async def get_review_findings(self, req_id):
+            # 缓存命中：同 hash，但发现没有 unverified 字段（历史 / 节点回写）
+            return {"content_hash": h,
+                    "findings": [{"id": "1", "file": "app.py", "line": "1"},
+                                 {"id": "2", "file": "ghost.py", "line": "9"}]}
+
+        async def list_codebase_bindings(self, req_id):
+            return [{"local_path": str(repo)}]
+
+        async def save_review_findings(self, req_id, ch, findings):
+            saved["findings"] = findings
+            saved["content_hash"] = ch
+            return {"content_hash": ch, "findings": findings}
+
+    class _State:
+        forge_db = _DB()
+
+        async def get_state(self, req_id, sid, cb=None):
+            return {"draft_content": content}
+
+    class _Orc:
+        async def extract_static_findings(self, c):  # 缓存命中路径不该重抽取
+            raise AssertionError("缓存命中路径不该重抽取")
+
+    monkeypatch.setattr(review_mod, "state", _State())
+    monkeypatch.setattr(review_mod, "orchestrator", _Orc())
+
+    out = asyncio.run(review_mod.review_findings(rid))
+    assert out["ok"] is True
+    by_id = {f["id"]: f for f in out["findings"]}
+    assert by_id["1"]["unverified"] is False      # 真实文件 + 行号合法
+    assert by_id["2"]["unverified"] is True        # 仓库里没有 ghost.py
+    assert by_id["2"]["unverified_reason"]
+    # 回写发生（否则下次进来还是没标记），且回写的 hash 与原缓存一致
+    assert saved.get("content_hash") == h
+    assert any(f.get("unverified") for f in saved.get("findings", []))

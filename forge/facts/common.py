@@ -13,7 +13,7 @@
 import hashlib
 import re
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # ---------------------------------------------------------------------------
 # 事实的分层（决定它能被下游怎么用）
@@ -53,9 +53,10 @@ FACTS_TAIL_ANCHOR = "以上条目由系统逐条在绑定的代码库中核验"
 FACTS_TAIL = (
     f"{FACTS_TAIL_ANCHOR}，不是模型自述。引用本清单时**整行照抄**「证据：<相对路径>:<行号>(<符号>)」"
     "的形态：路径与行号都必须来自本清单，不得改写包名、不得自己估行号。"
-    "清单里没有的文件/类/方法，只有两种合法写法：① 写明「新增」并给出完整目标路径；"
-    "② 在《待确认事项》里声明「需代码核对：<说明>」。"
-    "把清单外的名字当作既有代码引用，会被系统判为臆造并打回本阶段。"
+    "清单里没有的本仓库文件/类/方法，只有两种合法写法：① 写明「新增」并给出完整目标路径；"
+    "② 在《待确认事项》里声明「需代码核对：<说明>」；各语言标准库 / 第三方依赖里的符号"
+    "（如 Collections、JSON、requests、BaseModel、useState、fmt）正常引用即可，不在此列。"
+    "把清单外的本仓库名字当作既有代码引用，会被系统判为臆造并打回本阶段。"
 )
 
 _FACTS_HEADING_RE = re.compile(r"^#\s*代码事实清单（系统已核验")
@@ -145,6 +146,24 @@ def fact_key(system: str, path: str, line: Optional[int], symbol: str) -> str:
     return f"{system or ''}|{norm}|{int(line) if line else 0}|{(symbol or '').strip()}"
 
 
+def fact_identity(key: str) -> str:
+    """行号无关的事实同一性键（失效判定 / 跨轮认人用）。
+
+    有行号锚点的可引用事实：同一「system+path+symbol」挪了行号仍是同一条——
+    构建合入后代码位置移动是常态，按含行号的 `fact_key` 判「失效」会把
+    「符号还在、只是挪了位置」误报成失去可引用条目并向下游标脏（2026-12-22 实测：
+    签名不变、可引用数不变，仅 4 个符号行号漂移却标脏 plan/design/build 三个阶段）。
+    无行号锚点的条目（line=0）只证明存在，不参与行号无关匹配——避免与可引用条目
+    互相顶替（见 `fact_key` 的同级约束）。
+
+    返回形态：有锚点 → `system|path|*|symbol`；无锚点 → `!<原 key>`（前缀隔离，杜绝撞键）。
+    """
+    parts = key.split("|", 3)
+    if len(parts) == 4 and parts[2] not in ("", "0"):
+        return f"{parts[0]}|{parts[1]}|*|{parts[3]}"
+    return "!" + key
+
+
 def ref_token(path: str, line: Optional[int], symbol: str) -> str:
     """把一条事实折成「证据：<path>:<line>(<symbol>)」的可抄写形态（缺项即省略）。"""
     out = path or ""
@@ -231,16 +250,124 @@ def extract_refs(text: str, limit: int = 240) -> List[Dict[str, Any]]:
     return out
 
 
+# 「规划新增」设计稿写法（P0：设计阶段要对规划新增的类做豁免）：
+# 只认「新增」紧跟路径还不够——设计稿按章节契约会把新增文件写成
+#   1. `**新增响应 VO**：`path`（新增）…`        → 新增词在前 24 字内
+#   2. `` `path` —— 新增响应 VO（新增）``          → 路径后紧跟「—— 新增」/「（新增）」
+#   3. `` 文件：`path` → 改动：`[新建独立文件]` `` → 章节契约规定的改动方式标记（与
+#      design.system_architect.prompt.md 一致，是逐文件改动点的规范写法）
+#      以上都被旧 `_NEW_DECL_RE`（要求新增与路径紧邻）漏掉，于是 2026-12-20 实测设计稿
+#      的 `TripleMchParamPageVO.java` 被真伪层判「路径不存在」、形态层判「缺行号」。
+_NEW_PATH_TOKEN_RE = re.compile(
+    r"(?P<path>[\w./$-]+\.(?:%s))" % "|".join(SOURCE_EXTS), re.I)
+# 路径后面跟的是「新增 <新成员>」而不是「（新增）/新增响应 VO」——`Foo.java 新增 `bar()` 方法`
+# 是在既有文件里加方法，不能把 Foo.java 本身豁免成新建文件。
+_NEW_AFTER_LABELS = (
+    r"(?:响应|请求|返回|入参|出参|分页|列表|查询|业务|领域|独立|文件|类|接口|模型|实体|枚举|"
+    r"VO|DTO|Dto|Vo|BO|PO|DO|Entity|Model|Enum|Req|Resp|Request|Response|Param)")
+_NEW_AFTER_RE = re.compile(
+    r"^\s*[`'\"）)\]]*\s*(?:(?:[—\-–~～]{1,2}|[（(])\s*)?(?:新增|新建|待创建|待新增|新写)"
+    r"(?:\s*" + _NEW_AFTER_LABELS + r")*"
+    r"\s*(?=$|[，,。；;、）)（(])")
+_NEW_BEFORE_RE = re.compile(r"(?:新增|新建|待创建|待新增|新写)([^\n。；;，,、]{0,24})$")
+# 新增词与路径之间若夹着「方法 / 字段 / 签名」等，是在说新增成员而不是新增文件
+_NEW_NOT_FILE_RE = re.compile(r"方法|字段|签名|参数|属性|成员|接口|方案|步骤|说明|配置项")
+_NEW_FILE_MARKS = ("新建独立文件", "新增独立文件")
+# 只写类名的「新增」（如 `新增响应 VO `TripleMchParamPageVO`（新增）`）：类名 token 进
+# 声明集合后，同文档任意处只写类名 / 该类对应文件名路径都按新增豁免。
+# 要求类名带反引号（设计稿惯例）或带类名后缀——否则「新增 DAO/Mapper 占位」「新增 SQL
+# 脚本」这类短语会把 DAO / SQL 误当新类，反而豁免仓库里同名的既有文件。
+_NEW_CLASS_LABEL = (
+    r"(?:(?:响应|请求|返回|入参|出参|分页|列表|查询|业务|领域|数据)?\s*"
+    r"(?:VO|DTO|Dto|Vo|BO|PO|DO|Entity|Model|Enum|Req|Resp|Request|Response|Param|"
+    r"类|接口|模型|实体|枚举))?")
+_NEW_CLASS_TICK_RE = re.compile(
+    r"(?:新增|新建|待创建|待新增|新写)\s*" + _NEW_CLASS_LABEL +
+    r"\s*`(?P<cls>[A-Z][A-Za-z0-9_]{2,})`")
+_NEW_CLASS_SUFFIX_RE = re.compile(
+    r"(?:新增|新建|待创建|待新增|新写)\s*" + _NEW_CLASS_LABEL + r"\s*"
+    r"(?P<cls>[A-Z][A-Za-z0-9_]*(?:Controller|FeignClient|Client|ServiceImpl|Service|"
+    r"Listener|Consumer|Producer|Handler|Mapper|Repository|Dao|DAO|Scheduler|Job|Task|"
+    r"Request|Response|Req|Resp|DTO|Dto|VO|Vo|Entity|Model|Message|Event|Enum))\b")
+_NEW_CLASS_RES = (_NEW_CLASS_TICK_RE, _NEW_CLASS_SUFFIX_RE)
+
+
+def _new_paths_in_line(line: str) -> List[str]:
+    """一行里被「新增」语境修饰的目标路径（带行号 / 证据段里的既有引用不算）。"""
+    out: List[str] = []
+    marker = max(line.find(m) for m in _NEW_FILE_MARKS)
+    for m in _NEW_PATH_TOKEN_RE.finditer(line):
+        path = m.group("path")
+        s, e = m.span("path")
+        tail = line[e:e + 20]
+        head = line[max(0, s - 30):s]
+        if re.match(r"\s*[:：]\s*\d", tail):
+            continue        # `path:42` 是可核的既有引用，不是新增声明
+        if re.search(r"(?:证据|依据|来源)\s*[:：][^；;。|\n]*$", head):
+            continue        # 证据段里的路径照常按既有代码核
+        if _NEW_AFTER_RE.match(tail):
+            out.append(path)
+        else:
+            mb = _NEW_BEFORE_RE.search(head)
+            if mb and not _NEW_NOT_FILE_RE.search(mb.group(1)):
+                out.append(path)
+            elif marker >= 0 and s < marker:
+                out.append(path)
+    return out
+
+
 def extract_new_decls(text: str, limit: int = 40) -> List[str]:
-    """抽出「声明为新增」的目标文件 / 全限定类名（④ 层原料）。"""
+    """抽出「声明为新增」的目标文件 / 全限定类名 / 类名（④ 层原料 + 门禁豁免集合）。"""
     src = text or ""
     out: List[str] = []
+
+    def add(tok: str) -> None:
+        tok = (tok or "").strip().strip("`'\"「」 ")
+        if tok and tok not in out and len(out) < limit:
+            out.append(tok)
+
     for rx in (_NEW_DECL_RE, _NEW_FQN_RE):
         for m in rx.finditer(src):
-            tok = (m.group(1) or "").strip().strip("`'\" ")
-            if tok and tok not in out and len(out) < limit:
-                out.append(tok)
+            add(m.group(1) or "")
+    for line in src.splitlines():
+        for path in _new_paths_in_line(line):
+            add(path)
+        for rx in _NEW_CLASS_RES:
+            for m in rx.finditer(line):
+                cls = m.group("cls")
+                if line[m.end():m.end() + 1] in ("<", ":"):
+                    continue    # `新增 Map<K,V>` / `新增 Foo:xxx` 不是新类声明
+                add(cls)
     return out
+
+
+def new_decl_sets(text: str) -> Tuple[Set[str], Set[str]]:
+    """`extract_new_decls` → `(声明新增的相对路径集合, 声明新增的类名集合)`，均小写归一。
+
+    真伪层（`verify.py`）与形态层（`cites.py`）共用这一份集合，保证「新增豁免」两层
+    边界同源：声明为新增的文件/类，路径不存在与无行号都不再判，正文其它引用照旧判。
+    """
+    paths: Set[str] = set()
+    names: Set[str] = set()
+    for tok in extract_new_decls(text):
+        raw = str(tok or "").strip().strip("`'\"「」 ").replace("\\", "/")
+        raw = raw.lstrip("./").lower().rstrip("）)]】，,。;；")
+        if not raw:
+            continue
+        last = raw.rsplit("/", 1)[-1]
+        stem, _dot, ext = last.rpartition(".")
+        if ext in SOURCE_EXTS:
+            paths.add(raw)
+            if stem:
+                names.add(stem)
+        elif "/" in raw:
+            paths.add(raw)
+            names.add(last)
+        else:
+            name = raw.rsplit(".", 1)[-1]
+            if name:
+                names.add(name)
+    return paths, names
 
 
 # 《能力缺口对照表》（research 章节契约 `capability_gap`）：需求功能点 ↔ 现有实现 /
@@ -444,9 +571,10 @@ __all__ = [
     "TIER_LABELS", "STATE_VERIFIED", "STATE_GONE",
     "SRC_RESEARCH", "SRC_GAP", "SRC_LEDGER", "SRC_MANUAL", "SRC_BUILD",
     "FACTS_HEADING", "FACTS_TAIL", "FACTS_TAIL_ANCHOR", "_FACTS_HEADING_RE",
-    "FACT_REF_RE", "now_iso", "fact_key", "ref_token", "clip",
+    "FACT_REF_RE", "now_iso", "fact_key", "fact_identity", "ref_token", "clip",
     "facts_stamp_of",
     "SOURCE_EXTS",
     "binding_short_name", "normalize_binding_id", "extract_refs", "extract_new_decls",
+    "new_decl_sets",
     "extract_gap_rows", "extract_context_files",
 ]

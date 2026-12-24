@@ -104,6 +104,30 @@ def test_fabricated_symbol_is_caught(tmp_path):
     assert checked is True and "AfterSaleNotifyReqDto" in missing
 
 
+def test_external_class_symbol_is_not_missing(tmp_path):
+    """JDK / 第三方类的符号（`HttpServletRequest` 等）本地仓库本就没有定义，不判缺失。"""
+    reset_index_cache()
+    checked, missing = unverifiable_evidence(["HttpServletRequest"], _bindings(tmp_path))
+    assert checked is True and missing == []
+    checked, missing = unverifiable_evidence(["AfterSaleNotifyReqDto"], _bindings(tmp_path))
+    assert checked is True and "AfterSaleNotifyReqDto" in missing
+
+
+def test_repo_imported_external_symbol_is_not_missing(tmp_path):
+    """仓库 import 过的内部框架类（`FrameworkClient`）：没有同名本地文件也不算缺失。"""
+    reset_index_cache()
+    binds = _bindings(tmp_path)
+    checked, missing = unverifiable_evidence(["FrameworkClient"], binds)
+    assert checked is True and "FrameworkClient" in missing
+
+    p = (Path(binds[0]["local_path"]) / "t_pay_service/src/main/java/com/jy/pay/UseFramework.java")
+    p.write_text("import com.jy.framework.FrameworkClient;\n"
+                 "class UseFramework { FrameworkClient client; }\n", encoding="utf-8")
+    reset_index_cache()
+    checked, missing = unverifiable_evidence(["FrameworkClient"], binds)
+    assert checked is True and missing == []
+
+
 def test_one_real_path_does_not_cover_fake_path(tmp_path):
     """真路径 + 对端假路径：假路径不再被 found>0 豁免。"""
     reset_index_cache()

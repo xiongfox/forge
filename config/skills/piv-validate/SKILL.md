@@ -1,90 +1,56 @@
 ---
 name: piv-validate
-description: Runs this project's full validation suite — tests, type checks, and linting across every part of the stack — then reports overall health. Use before committing, before opening a PR, or after finishing a chunk of work to confirm zero regressions.
+description: Discovers and runs the actual validation commands of the codebase under test (tests, type checks, static checks), then reports a single PASS/FAIL verdict with real command output and case counts. Use when producing a test execution report or verifying zero regressions.
 ---
 
 # Validate
 
-Run every check this project has and report a single PASS/FAIL verdict.
+Run the project's real validation suite and report one PASS/FAIL verdict backed by actual command output.
 
-> ## ⚠️ Make this yours first
->
-> **This skill is a template. The command list below is a placeholder — replace it with the commands
-> *your* project actually uses.** That is the entire point of a custom checker: it is the one skill
-> that cannot be generic, because it wraps your stack's CLIs.
->
-> Find your real commands in `package.json` scripts, `pyproject.toml`, `Makefile`, `justfile`,
-> `docker-compose.yml`, your CI workflow, or the README — then delete these and paste yours in.
->
-> **Two things to get right, because they are the usual reason a checker silently lies:**
-> 1. **Working directory.** Many tools only discover their config from the current directory. If your
->    config lives in `backend/pyproject.toml`, the command is `cd backend && uv run pytest`, not
->    `uv run pytest` from the repo root.
-> 2. **Cross-platform.** Avoid POSIX-only idioms if anyone on the team is on Windows — `lsof`,
->    `python3`, and background-then-`kill` are the common offenders.
+> **Methodology skill — no hardcoded commands.** Every codebase has its own stack and
+> working directory. Discover the real commands from `package.json` scripts,
+> `pyproject.toml`, `Makefile`, `pom.xml`, `build.gradle`, `go.mod`, `Cargo.toml`,
+> CI workflows, or the project's README. Never invent a command that does not exist
+> in the repository; if no command can be established, report `未执行` with the reason.
 
-Run the checks in order. Keep going after a failure so the report covers everything, and capture the
-output of any command that fails.
+## 1. Discover commands from repository facts
 
-## 1. Tests
+For each bound repository, identify:
 
-```bash
-# REPLACE: your test command, run from the right directory
-<your test command>
-```
+- **Test command** (prefer the project's declared test script / Makefile target / build tool);
+- **Type check** (if the stack has one, e.g. `tsc --noEmit`, `mypy`, `go vet`);
+- **Static check / lint** (if declared);
+- **Working directory** for each command — many tools only discover config in their own
+  project root, so prefix with `cd <dir> &&` when needed.
 
-**Expected:** all tests pass.
+Only use commands that are present in the repository's own configuration or declared
+by the user. Do not add destructive operations (`rm -rf`, `git reset --hard`, `sudo`,
+`git push`, redirects outside the repository) to a validation command.
 
-## 2. Type check
+## 2. Execute in order, keep going after failure
 
-```bash
-# REPLACE: e.g. mypy, tsc --noEmit, go vet
-<your type-check command>
-```
+Run test → type check → static check. Continue after a failure so the report covers
+everything, and capture the command, exit code, and relevant output tail for each.
 
-**Expected:** no type errors.
+If a tool is missing or a dependency is absent, classify the step as **验不了**
+(inconclusive) rather than **未通过** — an environment limitation is not a test failure.
 
-## 3. Lint / format check
+## 3. Case-level counts when the runner provides them
 
-```bash
-# REPLACE: e.g. ruff check, biome check, eslint
-<your lint command>
-```
+When the output contains structured counts (e.g. pytest `N passed, M failed, K skipped`,
+JUnit XML, surefire reports), record `passed / failed / skipped / total` explicitly
+and derive the pass rate from `passed / (passed + failed)`. A denominator of 0 means
+**未执行**, never `0%` and never `100%`.
 
-**Expected:** clean.
+Do not report a pass rate without a real execution record. Self-reported numbers are
+not evidence.
 
-## 4. Repeat per surface
+## 4. Summary report
 
-A full-stack project has more than one of each. Add a section per surface — backend tests, backend
-types, backend lint, frontend tests, frontend types, frontend lint — so a single command covers the
-whole repo.
+One line per check with ✅ / ❌ / ⚠️（验不了）, the command and exit code, then:
 
-## 5. Optional — live smoke test
+- **Overall: PASS / FAIL / 未执行**
+- Case-level counts and pass rate, or `未执行` with the blocking reason
+- Failed cases with error text and impact
 
-Only when the change touches routing, middleware, or startup; skip it when your test suite already
-exercises the app in-process.
-
-```bash
-# REPLACE: start your app, hit one endpoint, confirm the status code, stop it
-<your run command>
-```
-
-Prefer starting the server in a second shell over backgrounding and killing it from inside this
-skill — the background-and-kill idiom is not portable.
-
-## 6. Summary report
-
-Report each check with a ✅ or ❌, then an overall verdict:
-
-- One line per check
-- **Overall: PASS or FAIL**
-
-For every ❌, include the failing command and the relevant output. Do not fix anything here —
-this skill reports; fixing is a separate step.
-
-## Notes
-
-- Keep this skill fast. It runs before every commit; if a step gets slow, that is a signal to fix the
-  slow step, not to drop it from the checker.
-- A checker that cannot fail is worthless. Once your commands are wired in, break something on
-  purpose and confirm this skill reports ❌.
+Report only; do not modify code here — fixing is a separate step.

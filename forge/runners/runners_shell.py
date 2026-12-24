@@ -105,11 +105,31 @@ class RunnersShellMixin(StageContextMixin):
                 return self.strip_pending_section(text)
         return ""
 
+    @staticmethod
+    def _build_shell_instruction(stage_prompt: str, sandboxed: bool) -> str:
+        """build 阶段下发给执行器的指令：已渲染的阶段提示词 + 固定收尾要求。
+
+        技术方案正文由 build.prompt.md 的 `{inputs.design}` 注入 stage_prompt（shell 渲染前
+        已做隔离路径改写），self 模式走同一份模板，因此不再在两处重复拼装技术方案。
+        """
+        head = (stage_prompt or "").strip()
+        tail = (
+            "以上即本阶段完整指令；工作区根目录的 CLAUDE.md 含同一份技术方案与代码库目录映射"
+            "（可按需查阅）。请严格按照技术方案直接完成代码修改，不要只输出方案或总结。"
+        )
+        workspace_note = (
+            "本工作区通过符号链接映射**隔离副本**（git worktree），修改不会立即影响原检出，"
+            "人工确认构建后才会合入原分支。"
+            if sandboxed else
+            "本工作区通过符号链接映射真实代码库，所有修改会直接写回真实代码库。"
+        )
+        return (head + "\n\n" if head else "") + tail + workspace_note
+
     async def _run_shell_stage(self, stage: dict, requirement_id: str,
                                provider: str = None, model: str = None,
                                shell_cli: str = "claude",
                                code_changes: str = "", codebase_id: str = None,
-                               fix_feedback: str = "") -> AsyncIterator[str]:
+                               fix_feedback: str = "", test_evidence: str = "") -> AsyncIterator[str]:
         """外部 CLI 执行器：借用 Claude Code CLI 的执行能力执行本阶段。
 
         - kind=claude_code（构建）：构建统一工作区（符号链接聚合真实代码库）+ 注入技能，
@@ -262,10 +282,53 @@ class RunnersShellMixin(StageContextMixin):
                 yield {"type": "notice", "text": (
                     f"\n⚠️ 设计《上下文文件引用清单》有 {len(ctx_check['gone'])} 条在当前仓库"
                     "核不到，已随提示词下发核对结果（不阻断构建）\n")}
+            binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
+            valid = [cb for cb in binds
+                     if cb.get("local_path") and Path(cb["local_path"]).exists()]
+            if not valid:
+                raise RuntimeError(
+                    "未找到带可用本地路径的绑定代码库。请先在「代码库绑定」中为当前需求"
+                    "添加代码库并填写本地路径（local_path）。"
+                )
+            # ---- 轻量隔离（git worktree 副本）：执行器只改副本，原检出一行不动 ----
+            # 失败降级（非 git / 游离 HEAD / git 不可用）不阻断构建，但要如实告知——
+            # 「以为隔离了其实没有」比不隔离更危险。
+            # 例外：上一轮副本里还有未合入改动 → 拒绝静默丢弃，也不得降级成直接写真实目录，
+            # 必须明确中止并告知先合入/丢弃（见 build_sandbox.PendingSandboxError）。
+            try:
+                valid_for_build, sandbox_skipped = await self._prepare_build_sandbox(
+                    requirement_id, valid, codebase_id)
+            except Exception as _sb_err:
+                from ..build_sandbox import PendingSandboxError
+                if isinstance(_sb_err, PendingSandboxError):
+                    msg = ("⛔ 构建副本保护：上次构建的隔离副本中还有未合入的改动，本次运行已中止以免"
+                           "覆盖丢失。\n" + str(_sb_err) + "\n"
+                           "处理方式：在构建阶段卡片的「构建副本」区域点击「合入绑定分支」或「丢弃副本」后重跑；"
+                           "原有改动仍在隔离副本中，原工程目录未被改动。")
+                    yield {"type": "notice", "text": "\n" + msg + "\n"}
+                    raise RuntimeError(msg) from _sb_err
+                raise
+            # 技术方案正文通过 `{inputs.design}` 注入 build 提示词（build.prompt.md 的
+            # 「已确认的技术方案」段），不再依赖模型主动去读工作区 CLAUDE.md：CLAUDE.md
+            # 自动进上下文只是 claude / codebuddy 系约定，trae / dsh / 灵犀都不认；self 模式
+            # 更是没有工作区（2026-12-21 实测 build 因拿不到方案原地打转盲猜）。
+            # 在 sandbox 准备之后渲染，是为了让设计文档里的原仓库绝对路径走同一份
+            # `_rewrite_workspace_doc` 改写到 `./slug` —— 隔离副本时原路径若留在提示词里，
+            # 等于给执行器指了一条绕过副本的路。提示词模板可在 sandbox 准备后渲染：
+            # 上面只依赖 design/ctx_check（已算完），与绑定校验无耦合。
+            _link_preview = self._workspace_link_mapping(valid_for_build)
+            mapped_design = self._rewrite_workspace_doc(
+                design, _link_preview,
+                self._workspace_path_aliases(valid_for_build, _link_preview))
+            render_inputs = dict(inputs or {})
+            for _up_key, _up_val in list(render_inputs.items()):
+                if _up_val == design:
+                    render_inputs[_up_key] = mapped_design
+            render_inputs["design"] = mapped_design
             stage_prompt = self._render(
                 prompt_tpl,
                 requirement_content=requirement_content,
-                codebase=codebase, inputs=inputs,
+                codebase=codebase, inputs=render_inputs,
                 code_changes=code_changes,
                 # 构建同样注入台账：改码时不得违反已冻结的跨系统契约
                 interaction_ledger=await self.render_interaction_ledger(
@@ -286,20 +349,8 @@ class RunnersShellMixin(StageContextMixin):
                 research_test_view=research_test_view,
                 build_change=build_change,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
+                test_evidence=test_evidence,
             )
-            binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
-            valid = [cb for cb in binds
-                     if cb.get("local_path") and Path(cb["local_path"]).exists()]
-            if not valid:
-                raise RuntimeError(
-                    "未找到带可用本地路径的绑定代码库。请先在「代码库绑定」中为当前需求"
-                    "添加代码库并填写本地路径（local_path）。"
-                )
-            # ---- 轻量隔离（git worktree 副本）：执行器只改副本，原检出一行不动 ----
-            # 失败降级（非 git / 游离 HEAD / git 不可用）不阻断构建，但要如实告知——
-            # 「以为隔离了其实没有」比不隔离更危险。
-            valid_for_build, sandbox_skipped = await self._prepare_build_sandbox(
-                requirement_id, valid, codebase_id)
             engineer_config = self.llm.config.get("dev_engineer", {})
             allowed_tools = engineer_config.get("allowed_tools", [])
             workspace_path, link_mapping = self._build_unified_workspace(
@@ -317,21 +368,27 @@ class RunnersShellMixin(StageContextMixin):
                 yield {"type": "notice", "text": (
                     f"  · {sk.get('name') or sk.get('codebase_id')}: 未隔离"
                     f"（{sk.get('reason')}），本次会**直接修改真实目录**\n")}
+            for cb in valid_for_build:
+                sr = cb.get("setup_result")
+                if not isinstance(sr, dict):
+                    continue
+                _sname = cb.get("name") or cb.get("id") or ""
+                if sr.get("ok"):
+                    yield {"type": "notice", "text": (
+                        f"  · {_sname}: 依赖准备已就绪（{'复用副本内上次结果' if sr.get('reused') else '完成'}，"
+                        f"命令：{sr.get('command')}）\n")}
+                else:
+                    yield {"type": "notice", "text": (
+                        f"  ⚠️ {_sname}: 依赖准备（setup）未成功——{sr.get('error') or '未知原因'}；"
+                        "构建继续，但后续编译验证会标为「验不了」（不代表未通过）\n")}
             if len(valid_for_build) == 1:
                 cb = valid_for_build[0]
                 yield f"\n# 🛠️ Build 正在处理代码库: {cb.get('name', cb.get('path'))}\n\n"
             else:
                 yield f"\n# 🛠️ Build — 统一 Workspace 模式（聚合 {len(link_mapping)} 个代码库）\n\n"
-            # 下发指令 = 阶段提示词（默认 / 自定义均可）+ 固定的工作区阅读要求。
-            short_prompt = (
-                (f"{stage_prompt.strip()}\n\n" if stage_prompt.strip() else "")
-                + "请先阅读当前工作区下的 CLAUDE.md 文件，获取完整开发任务（技术方案）与代码库目录结构，"
-                "然后严格按照其中的技术方案直接完成代码修改，不要只输出方案或总结。"
-                + ("本工作区通过符号链接映射**隔离副本**（git worktree），修改不会立即影响原检出，"
-                   "人工确认构建后才会合入原分支。"
-                   if sandboxed else
-                   "本工作区通过符号链接映射真实代码库，所有修改会直接写回真实代码库。")
-            )
+            # 下发指令 = 已渲染的阶段提示词（含技术方案正文 / 骨架 / 上下文）+ 固定收尾要求。
+            # 技术方案已由 `{inputs.design}` 进入 stage_prompt（与 self 模式同一份模板）。
+            short_prompt = self._build_shell_instruction(stage_prompt, bool(sandboxed))
             # ⚠️ 内联技能方法论正文：build 路径把技能名塞进提示词、并依赖 .claude/skills
             # 目录注入；此处再内联一份正文，确保 CLI 无论以何种方式消费技能都能拿到方法论。
             # 同样按已渲染提示词的剩余窗口给预算：build 的技能组合最多（5 份），
@@ -381,7 +438,7 @@ class RunnersShellMixin(StageContextMixin):
             # ---- 构建结束后自动验证「本地构建/编译通过」：在真实代码库目录执行探测到的构建命令 ----
             # 作为「构建阶段验收标准」的客观证据，喂给运行后反思；失败仅标记违规、不阻断确认。
             # C2 隔离：验证结果按系统槽位写入（不再用实例单例，避免多系统并行 build 交叉覆盖）。
-            yield {"type": "notice", "text": "\n🔧 正在对各绑定代码库执行本地构建/编译验证（自动探测命令）…\n"}
+            yield {"type": "notice", "text": "\n🔧 正在对各绑定代码库执行本地构建/编译验证（配置的 verify 命令优先，否则自动探测）…\n"}
             try:
                 bc = await asyncio.to_thread(
                     self._run_build_verification_sync, valid_for_build,
@@ -393,7 +450,7 @@ class RunnersShellMixin(StageContextMixin):
                                "text": f"  · {r['repo']}: 跳过构建验证（{r['skipped']}）\n"}
                     else:
                         if r.get("inconclusive"):
-                            status = "⚠️ 验不了（副本缺依赖）"
+                            status = "⚠️ 验不了（缺依赖/工具，非未通过）"
                         else:
                             status = "✅ 通过" if r.get("passed") else "❌ 未通过"
                         yield {"type": "notice", "text": f"  · {r['repo']}: {status}（命令：{r.get('command')}）\n"}
@@ -472,6 +529,7 @@ class RunnersShellMixin(StageContextMixin):
                     research_test_view=research_test_view,
                     build_change=build_change,
                     pending_format_guide=_PENDING_FORMAT_GUIDE,
+                    test_evidence=test_evidence,
                 )
                 # 注入本阶段引用的技能方法论（SKILL.md 正文），与自研 _run_multi_doc 一致。
                 # 预算按本子阶段已渲染提示词（含随后拼接的验收块）实测反算，小窗口下自动收敛。
@@ -563,6 +621,7 @@ class RunnersShellMixin(StageContextMixin):
                 research_test_view=research_test_view,
                 build_change=build_change,
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
+                test_evidence=test_evidence,
             )
             # 执行器 doc 阶段同样注入关联技能方法论与可用技能清单（与 build / multi_doc 路径一致：
             # research/plan 在提示词中「披露」关联技能，模型才能按需调用其方法论；此前仅自研 / build /
@@ -898,11 +957,16 @@ class RunnersShellMixin(StageContextMixin):
                     with os.fdopen(fd, "w", encoding="utf-8") as pf:
                         pf.write(build_dsh_gateway_patch(base, model, key_var))
                     gw_ctx["patch_path"] = patch_file
-        # 只读探索模式（2026-11-26）：非交互 -p 下 CLI 的 default 权限会拒工具调用，
-        # 模型把「请授权」当最终答案吐出。仅当确实给了只读白名单且非 build 阶段时，
-        # 用描述符声明的 permission_mode 免确认（白名单仍锁死读类，写工具不放开）。
+        # 权限模式分两类，都只为解决「非交互 -p 下 default 模式一律拒工具」：
+        #   · 只读探索（doc 阶段 + 只读白名单，非 build）：用 readonly_permission_mode；
+        #   · build（edit_files=True，执行器直接改码）：用 build_permission_mode——2026-12-18
+        #     实测不传时 Edit / Write / Bash 全被 CLI 以「权限被拒」挡回，构建 0 文件落地。
+        #     工具范围仍由 --allowedTools（dev_engineer.allowed_tools）约束。
         _readonly_mode = (allowed_tools and not edit_files) or None
-        perm_mode = ex.readonly_permission_mode if _readonly_mode else None
+        if edit_files:
+            perm_mode = ex.build_permission_mode
+        else:
+            perm_mode = ex.readonly_permission_mode if _readonly_mode else None
         cmd = self._build_cli_command(cli, dev_doc, argv_model, allowed_tools,
                                       edit_files=edit_files,
                                       # 文档阶段只读，CLI 不得写文件——但**显式传入只读集**

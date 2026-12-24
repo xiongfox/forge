@@ -58,7 +58,8 @@ class CodebasesRepoMixin:
         await self._q("DELETE $rid", {"rid": self._rid_obj(rid)})
 
     async def update_codebase_binding(self, record_id: str, data: dict):
-        """更新已绑定代码库的可编辑字段（name / git_url / branch / local_path / owner）。
+        """更新已绑定代码库的可编辑字段（name / git_url / branch / local_path / owner /
+        setup / verify / needs）。
 
         与 delete 同口径先校验存在性：SurrealDB 的 UPDATE 带 UPSERT 语义，对不存在的
         record 会静默新建一条，不校验会把「改了个不存在的绑定」也报成成功。
@@ -84,7 +85,8 @@ class CodebasesRepoMixin:
         patch = {
             k: v
             for k, v in (data or {}).items()
-            if k in {"name", "git_url", "branch", "local_path", "owner"}
+            if k in {"name", "git_url", "branch", "local_path", "owner",
+                     "setup", "verify", "needs"}
         }
         if not patch:
             raise ValueError("没有可更新的字段")

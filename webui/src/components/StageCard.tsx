@@ -6,11 +6,13 @@ import { stageLabel, parallelSystemChips } from "../lib/stageView";
 import { deriveStageState } from "../lib/stageState";
 import { runNotice } from "../lib/runStatus";
 import { Button, Badge } from "./ui";
-import { MarkdownView } from "./MarkdownView";
+import { MarkdownView, PendingItemsPanel } from "./MarkdownView";
 import { ThoughtPanel } from "./ThoughtPanel";
 import { ReviewFindingsPanel } from "./ReviewFindingsPanel";
+import { ReviewScopePanel } from "./ReviewScopePanel";
 import { ConvergenceBar } from "./ConvergenceBar";
 import { BuildChangesPanel } from "./BuildChangesPanel";
+import { BuildSandboxPanel } from "./BuildSandboxPanel";
 import { BuildVerifyPanel, TestVerifyPanel } from "./BuildVerifyPanel";
 import type { ObjectiveCheck } from "./ReflectionPanel";
 import { ReflectionPanel } from "./ReflectionPanel";
@@ -115,8 +117,8 @@ export function StageCard({
   onExecutionModeChange,
   onCustomize,
   // 评审范围（仅 review 阶段使用）：从需求绑定代码库解析出的范围 + 打开代码库绑定入口
-  // + 一键采纳范围建议值（逐项确认仍保留，要改时间窗 / 关键字的人走那条路）
-  reviewScope, reviewScopeLoading, onConfirmReviewScope, onBindCodebase,
+  // + 一键采纳范围建议值（逐项确认仍保留）+ 编辑单个范围参数（时间窗 / 匹配关键字）
+  reviewScope, reviewScopeLoading, onConfirmReviewScope, onBindCodebase, onEditScopeItem,
   // 需求 id（评审发现抽取 / 采纳修复需要）
   requirementId,
   // 需求标题（作为阶段文档下载文件名前缀）
@@ -191,6 +193,9 @@ export function StageCard({
    * 要改范围的人仍走逐项确认（时间窗 / 关键字可填自定义值）。
    */
   onConfirmReviewScope?: () => Promise<unknown> | unknown;
+  /** 编辑单个评审范围参数（scope_key = "<库序号>:time_range|keywords"，value 留空 = 回自动值）。
+   *  保存即写入确认状态（人工确认门禁同源）：重跑评审按新值采集。错误由调用方提示。 */
+  onEditScopeItem?: (scopeKey: string, value: string, itemText: string) => Promise<unknown> | unknown;
   onBindCodebase?: () => void;
   requirementId?: string;
   requirementName?: string;
@@ -383,6 +388,8 @@ export function StageCard({
   // 失败不改写「未运行 / 草稿待确认 / 已确认」这些产出状态，只叠加一条说明。
   // 没有它，失败只剩 3 秒 toast，事后无从追问「为什么失败 / 试了几次 / 是不是被打断」。
   const runInfo = runNotice(stage.last_run);
+  // 构建副本面板的滚动锚点：拦截提示条上的「处理构建副本」按钮把面板滚进视野
+  const sandboxRef = useRef<HTMLDivElement>(null);
   const locked = !stage.runnable && stage.status === "pending";
   // 写码阶段（sdlc.yaml: writes_code）允许「未运行直接确认」（confirm_without_run）：
   // 代码修改可能通过外部工具（自有 Claude Code 会话 / IDE）完成，使用者确认后即解锁下游。
@@ -410,7 +417,8 @@ export function StageCard({
   const testObjectiveChecks: ObjectiveCheck[] | undefined =
     isTest && stage.test_check
       ? stage.test_check.per_repo
-          .filter((r) => !r.skipped)
+          // 与 build 分支同口径：inconclusive（缺依赖/工具验不了）不是结论，不进反思清单
+          .filter((r) => !r.skipped && !r.inconclusive)
           .map((r) => ({
             label: `自动化测试（${r.repo}）`,
             passed: !!r.passed,
@@ -520,14 +528,9 @@ export function StageCard({
   const ownPendingCount = (stage.pending_items || []).length;
   const ownAllConfirmed = ownPendingCount === 0;
   const opBlocked = !ownAllConfirmed;
-  // 评审范围 4 要素（`scope_key` 非空）中尚未确认的项：review 阶段专用的**独立事实源**
-  // （由代码库绑定自动解析，不写在阶段产出文档里）。多系统时每库 4 项，逐项点一遍很啰嗦，
-  // 漏一项就运行不了——故在门禁提示区旁边给「全部采纳建议值」入口。
-  const scopePending = stage.id === "review"
-    ? (stage.pending_items || []).filter((it) => !!it.scope_key)
-    : [];
-  // 一键采纳进行中（避免重复点击发出多个确认请求）
-  const [confirmingScope, setConfirmingScope] = useState(false);
+  // 评审范围是独立的「前置条件」（stage.precondition / reviewScope 快照，状态机由后端
+  // 单一判据源给出），不混入待确认事项计数：本阶段的 ownPendingCount 只统计产出文档里的
+  // 决策事项；评审范围未确认由顶部「前置条件 · 评审范围」面板与运行前门禁单独拦。
   // 是否已有产出（草稿 / 已确认 / 已驳回）：决定显示「运行」还是「重新运行」
   const hasOutput = !!shownContent || (scopeMismatch ? false : (stage.has_draft || stage.status !== "pending"));
 
@@ -876,6 +879,19 @@ export function StageCard({
       {/* 产出区（全宽，中间看板直接查看 / 修改，无弹窗）
           验收标准 / 门禁提示已移至右侧「流程进度」面板底部，此处只聚焦产出 */}
       <div className="px-4 py-3 flex flex-col gap-2">
+          {/* 评审范围 = review 阶段的前置条件（独立事实源，不在产出文档里）：
+              置顶固定面板承载「状态徽标 + 生效范围摘要 + 参数调整 + 一次整体确认」，
+              不再混入下方正文的待确认 / 已确认事项区（那里只放模型的决策事项）。 */}
+          {stage.review_scope && (
+            <ReviewScopePanel
+              scope={reviewScope}
+              loading={reviewScopeLoading}
+              busy={running}
+              onConfirm={onConfirmReviewScope}
+              onEditItem={onEditScopeItem}
+              onBindCodebase={onBindCodebase}
+            />
+          )}
           {/* ---- 拦截摘要区：所有 warn 类提示收敛为**一个**区块，逐条列原因 + 内联动作 ----
               此前留痕条 / stale 条 / 反思过期条 / 反思停滞条 / 待确认条 / 评审范围条各自
               独立成条、视觉权重相同，一次「需重跑」同屏可叠 4-5 条黄条，主次不清。
@@ -899,6 +915,18 @@ export function StageCard({
                     <Button variant="outline" size="xs" className="ml-auto shrink-0"
                       onClick={() => setRevisionOpen(true)}>
                       查看待决版本
+                    </Button>
+                  )}
+                  {/* 「构建副本待处理」同样自带出口：面板在卡片下方，不滚过去看不到 */}
+                  {runInfo.kind === "build_sandbox" && stage.build_sandbox && (
+                    <Button variant="outline" size="xs" className="ml-auto shrink-0"
+                      onClick={() => {
+                        const el = sandboxRef.current;
+                        if (el && typeof el.scrollIntoView === "function") {
+                          el.scrollIntoView({ behavior: "smooth", block: "center" });
+                        }
+                      }}>
+                      处理构建副本
                     </Button>
                   )}
                 </>
@@ -959,22 +987,8 @@ export function StageCard({
                 </>
               )});
             }
-            // 评审范围不可用（review 阶段）：采集失败 / 未绑定代码库。
-            if (stage.id === "review" && !reviewScopeLoading && !(reviewScope && reviewScope.ok)) {
-              rows.push({ key: "review_scope", tone: "warn", node: (
-                <>
-                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
-                  <div className="text-[12px] leading-6 text-foreground/90">
-                    <span className="font-bold text-warn">
-                      {reviewScope ? "评审代码采集失败" : "评审需要先绑定代码库"}
-                    </span>
-                    {reviewScope?.message
-                      ? `：${reviewScope.message}`
-                      : "（在「代码库」中绑定本需求的 git 仓库，填写本地路径与分支；评审将自动按整条分支 + 需求名称关键词确定范围）——点「绑定代码库」前往。"}
-                  </div>
-                </>
-              )});
-            }
+            // 评审范围不可用（未绑定 / 采集失败）由顶部前置条件面板直接呈现（含绑定入口），
+            // 这里不再重复一条摘要，避免同一事实两处说。
             // 待确认门禁：本阶段尚有未确认事项，四类操作暂不可用。
             if (opBlocked) {
               rows.push({ key: "op_blocked", tone: "warn", node: (
@@ -1093,9 +1107,19 @@ export function StageCard({
                     >构建文档</button>
                   </div>
                   {buildView === "changes" ? (
-                    <div className="rounded-lg p-4 border border-border bg-muted/40">
-                      <BuildChangesPanel changedFiles={stage.changed_files} />
-                    </div>
+                    <>
+                      {/* 待确认事项不依赖正文页签：构建阶段默认停在「变更文件」视图，
+                          若只在「构建文档」里渲染，门禁拦住后用户看不到确认入口。
+                          与正文同源（同一份 pending_items / 同一张 PendingItemCard），
+                          且只在 changes 视图挂一次，切到「构建文档」不重复渲染。 */}
+                      <PendingItemsPanel
+                        pendingItems={stage.pending_items || []}
+                        onAdoptPending={(t, inp) => onConfirmPending?.(t, inp)}
+                      />
+                      <div className="rounded-lg p-4 border border-border bg-muted/40">
+                        <BuildChangesPanel changedFiles={stage.changed_files} />
+                      </div>
+                    </>
                   ) : (
                     <div className="bg-muted/40 rounded-lg p-4 border border-border">
                       <MarkdownView
@@ -1128,6 +1152,17 @@ export function StageCard({
                       const next = replaceMermaidBlock(content ?? "", oldBlock, nextChart);
                       if (next != null) onSave(next);
                     }}
+                  />
+                </div>
+              )}
+              {/* 构建隔离副本（P0）：把副本路径 / 未合入状态 / 合入·丢弃入口摆在卡面上。
+                  主工程目录在确认前不动是设计使然；无副本（未隔离/已合入）时不渲染。 */}
+              {writesCode && requirementId && stage.build_sandbox && (
+                <div ref={sandboxRef}>
+                  <BuildSandboxPanel
+                    requirementId={requirementId}
+                    initial={stage.build_sandbox}
+                    currentCodebaseId={stage.codebase_id || null}
                   />
                 </div>
               )}
@@ -1520,55 +1555,6 @@ export function StageCard({
             </div>
           </section>
 
-          {/* review 阶段：未绑定可用代码库 / 采集失败时引导去绑定（绑定后范围自动解析）；
-              评审范围 4 要素会在上方标准「待确认 / 已确认事项」区随确认进度自动出现。
-
-              评审范围要跑 git 采集（本机 200~500ms），已从主链路拆成并行加载：采集期间
-              reviewScope 还是 null，若直接按 null 判定就会先闪一句「评审需要先绑定代码库」
-              再被真实结果替换 —— 所以先给一条中性的"正在采集"，采集完再分对错。 */}
-          {stage.id === "review" && reviewScopeLoading && !(reviewScope && reviewScope.ok) && (
-            <div className="flex items-center gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-muted-foreground" />
-              <div className="text-[12px] leading-6 text-muted-foreground">
-                正在采集评审范围（解析代码库分支、时间窗与提交关键字）…
-              </div>
-            </div>
-          )}
-          {/* 评审范围不可用提示已并入顶部「拦截摘要区」（见上方 rows），此处不再单独成条 */}
-
-          {/* review 阶段：评审范围 4 要素待确认时给「全部采纳建议值」。
-              这几项不写在产出文档里（独立事实源），逐项确认入口在下方正文里，但多系统时
-              有 8 项、且一旦漏一项「运行」就一直不可用——建议值本来是由绑定与需求名自动
-              解析出来的，采纳即「按解析结果评审」，需要改时间窗 / 关键字的人仍可逐项确认。 */}
-          {scopePending.length > 0 && onConfirmReviewScope && (
-            <div className="flex items-start gap-2 rounded-lg border border-brand/30 bg-brand/5 px-3 py-2">
-              <Scale className="h-4 w-4 text-brand shrink-0 mt-0.5" />
-              <div className="min-w-0 flex-1 text-[12px] leading-6 text-foreground/90">
-                <span className="font-bold text-brand">评审范围待确认</span>
-                （{scopePending.length} 项：{scopePending.slice(0, 4).map((it) => it.text).join("、")}
-                {scopePending.length > 4 ? "…" : ""}）
-                ——采纳建议值即按自动解析的分支 / 本地路径 / 时间窗 / 关键词评审；
-                要改时间窗或关键字，请在下方「待确认事项」区逐项确认时填写。
-              </div>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={confirmingScope || running}
-                onClick={async () => {
-                  setConfirmingScope(true);
-                  try { await onConfirmReviewScope(); } finally { setConfirmingScope(false); }
-                }}
-                title="把 4 项评审范围按建议值一次性确认（可逐项重新确认 / 撤销）"
-                className="shrink-0"
-              >
-                {confirmingScope
-                  ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  : <Check className="h-3.5 w-3.5" />}
-                全部采纳建议值
-              </Button>
-            </div>
-          )}
-
           {/* 待确认门禁提示已并入顶部「拦截摘要区」，此处不再单独成条 */}
 
           {/* 并行运行逐系统状态：实时正文只跟随「当前系统」（多条流合并会把正文拼成乱序），
@@ -1774,7 +1760,7 @@ export function StageCard({
                 <Settings2 className="h-3.5 w-3.5" /> 定制
               </Button>
             )}
-            {stage.id === "review" && onBindCodebase && (
+            {stage.review_scope && onBindCodebase && (
               <Button size="sm" variant="ghost" onClick={onBindCodebase}
                       title="去关联代码库：绑定 git 仓库（含本地路径与分支），评审范围据此自动确定">
                 <FolderGit2 className="h-3.5 w-3.5" /> 绑定代码库

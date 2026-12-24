@@ -1,4 +1,4 @@
-"""`store/db_providers.py` 的 SQL 契约：record id 白名单 / UPSERT / 字段闭集 / 密钥拦截。
+"""`store/db_providers.py` 的 SQL 契约：record id 白名单 / UPSERT / 字段闭集 / 密钥归一。
 
 与 test_db_roles.py 同款：只看「跟 SurrealDB 说话的方式」，服务语义在
 test_provider_service.py 用内存替身覆盖。
@@ -44,7 +44,7 @@ def test_setting_rid_rejects_illegal():
 
 
 @pytest.mark.asyncio
-async def test_save_provider_upserts_whitelists_and_rejects_plaintext_key():
+async def test_save_provider_upserts_whitelists_and_accepts_plaintext_key():
     repo = _RecRepo()
     await repo.save_provider("demo", {
         "name": "hacked", "label": "Demo", "api_key": "${FORGE_LLM_KEY}",
@@ -58,10 +58,14 @@ async def test_save_provider_upserts_whitelists_and_rejects_plaintext_key():
     assert data["api_key"] == "${FORGE_LLM_KEY}"  # 引用字面量可存
     assert "base_url" not in data and "route" not in data and "hacked" not in data
 
+    # 明文密钥可直接落库（2026-12-22 放宽）；只拦换行符
     repo2 = _RecRepo()
-    with pytest.raises(ValueError, match="明文"):
-        await repo2.save_provider("demo", {"api_key": "sk-plaintext-should-never-land"})
-    assert repo2.queries == []  # 拒绝发生在拼 SQL 之前
+    await repo2.save_provider("demo", {"api_key": "sk-plaintext-now-allowed"})
+    assert repo2.queries[0][1]["data"]["api_key"] == "sk-plaintext-now-allowed"
+    repo3 = _RecRepo()
+    with pytest.raises(ValueError, match="换行"):
+        await repo3.save_provider("demo", {"api_key": "sk-a\nEVIL=1"})
+    assert repo3.queries == []  # 拒绝发生在拼 SQL 之前
 
 
 @pytest.mark.asyncio

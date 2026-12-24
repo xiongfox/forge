@@ -16,7 +16,6 @@ logger = logging.getLogger(__name__)
 # 阶段 id 常量（与 config/sdlc.yaml 的 stage_catalog[].id 对齐）
 RESEARCH_STAGE_ID = "research"
 BUILD_STAGE_ID = "build"
-TEST_STAGE_ID = "test"
 
 # 跨系统交互契约台账：**虚拟阶段**，不在 stages 列表里（不参与管道顺序 / 前端环节导航），
 # 但作为 (需求, 阶段, 系统=None) 的共享记录落进 stage_states —— 复用既有存储与确认机制。

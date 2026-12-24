@@ -134,3 +134,53 @@ def test_stage_pending_mixin_exposes_derive():
     assert callable(getattr(orch, "derive_pending_items", None))
     # 类访问在 py3.10+ 会解包 staticmethod 描述符为普通函数，能调用即视为暴露
     assert callable(StagePendingMixin.derive_pending_items)
+
+
+# ---------------------------------------------------------------------------
+# 已确认区与待确认区互斥（2026-12-23 截图实测）
+# ---------------------------------------------------------------------------
+
+def _mixed_doc() -> str:
+    return """# 技术方案
+
+## 待确认事项
+
+- [ ] 未拍板决策甲
+  - 建议：沿用现状
+
+## 已确认事项
+
+- [x] 模型自述已确认决策丙
+  - 决策意见：按现状实现
+- [x] 人工确认决策丁
+  - 决策意见：采用丁方案
+"""
+
+
+def test_derive_confirmed_items_excludes_self_confirmed_pending():
+    """模型自述已确认但无人工痕的条目只在待确认区出现，不在已确认区冒充闭环。"""
+    doc = _mixed_doc()
+    pending = PendingExtractMixin.derive_pending_items(doc, ["人工确认决策丁"])
+    assert set(_texts(pending)) == {"未拍板决策甲", "模型自述已确认决策丙"}
+
+    confirmed = PendingExtractMixin.derive_confirmed_items(doc, pending)
+    assert _texts(confirmed) == ["人工确认决策丁"]
+    assert confirmed[0]["decision"] == "采用丁方案"
+
+
+def test_derive_confirmed_items_matches_punctuation_drift():
+    """两区文案全半角 / 标点轻微漂移时仍按 match_decision_text 同口径互斥。"""
+    pending = [{"text": "预发环境页面入口为 http://a.cn:1024/#/p，接口为 POST /pageData，请求头 token 已提供"}]
+    doc = ("## 已确认事项\n\n"
+           "- [x] 预发环境页面入口为 http://a.cn:1024/#/p, 接口为 POST /pageData, 请求头 token 已提供\n"
+           "  - 决策意见：直接采用该入口与接口\n")
+    assert PendingExtractMixin.derive_confirmed_items(doc, pending) == []
+
+
+def test_derive_confirmed_items_keeps_all_when_no_pending():
+    """无待确认项时（全部已人工确认）已确认区照常展示全部条目。"""
+    doc = _mixed_doc()
+    assert _texts(PendingExtractMixin.derive_confirmed_items(doc, [])) == [
+        "模型自述已确认决策丙", "人工确认决策丁"]
+    orch = make_orchestrator()
+    assert callable(StagePendingMixin.derive_confirmed_items)

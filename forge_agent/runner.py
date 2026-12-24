@@ -256,12 +256,15 @@ async def run_stage_task(cfg: NodeConfig, client: AgentClient, task: dict,
                 failure_detail = ev.get("reason_detail") or ev.get("reason")
                 continue
             if etype in BLOCK_EVENT_TYPES:
-                await batcher.emit(etype, str(ev.get("message") or ev.get("text") or ""), ev,
-                                   terminal=True)
+                # 拦截事件的人话（如「构建副本待处理：…」）同时落 reason_detail：
+                # 卡片上的拦截留痕要靠它说清「该去做什么」，只有 blocked_type 码不够。
+                _block_msg = str(ev.get("message") or ev.get("text") or "")
+                await batcher.emit(etype, _block_msg, ev, terminal=True)
                 remote.record_run(_run_record(
                     task, "blocked", "blocked", finished_at=_now(), blocked_type=etype,
+                    reason_detail=_block_msg[:300] or None,
                     started_at=started_at, **_planned(task)))
-                return _result("blocked", reason_detail=str(ev.get("message") or "")[:300],
+                return _result("blocked", reason_detail=_block_msg[:300],
                                gate=gate_payload)
             await batcher.emit(etype, str(ev.get("text") or ev.get("content") or ""), ev)
     except asyncio.CancelledError:
@@ -513,7 +516,10 @@ async def _run_sandbox_task(cfg: NodeConfig, task: dict, snapshot: dict,
     codebase_id = str(task.get("codebase_id") or "") or None
     try:
         if apply:
-            out = build_sandbox.apply(requirement_id, codebase_id)
+            req_name = (snapshot.get("requirement") or {}).get("name")
+            out = build_sandbox.apply(
+                requirement_id, codebase_id,
+                build_sandbox.commit_message(requirement_id, req_name, trigger="沙箱合入"))
         else:
             out = build_sandbox.discard_all(requirement_id, codebase_id)
     except Exception as e:
@@ -549,14 +555,6 @@ def save_outbox(execution_id: str, task_id: str, payload: dict) -> Path:
     p.write_text(json.dumps({"task_id": task_id, "payload": payload},
                             ensure_ascii=False, indent=2), encoding="utf-8")
     return p
-
-
-def clear_outbox(execution_id: str) -> None:
-    p = outbox_dir() / f"{execution_id}.json"
-    try:
-        p.unlink()
-    except FileNotFoundError:
-        pass
 
 
 async def submit_result(client: AgentClient, task_id: str, payload: dict) -> Dict[str, Any]:

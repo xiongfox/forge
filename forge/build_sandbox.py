@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .repo_state import is_git_root, local_dir
+from .store.common import norm_mid, strip_mid
 
 logger = logging.getLogger(__name__)
 
@@ -156,11 +157,100 @@ def discard(repo: str, sandbox: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+class PendingSandboxError(RuntimeError):
+    """隔离副本里还有未合入的改动，拒绝静默丢弃（P0，2026-12-19）。
+
+    此前 `prepare()` 每次构建都先 `discard()` 旧副本再重建：上一轮未确认（或失败遗留）的
+    改动会被无声抹掉，用户只看到「这次是空的」。去掉静默丢弃后，调用方必须先显式
+    `apply`/`discard_all`，或确知该副本无未合入改动，才能重建。
+    """
+
+    def __init__(self, pending: List[Dict[str, Any]]):
+        self.pending = list(pending or [])
+        names = "、".join(
+            str(p.get("name") or p.get("codebase_id") or "未命名系统") for p in self.pending
+        ) or "未知系统"
+        super().__init__(
+            f"上次构建的隔离副本中还有未合入的改动（{names}），已阻止本次重跑以免丢失。"
+            "请先在构建阶段的「构建副本」区域点击「合入绑定分支」或「丢弃副本」，再重新运行。"
+        )
+
+
+def _sandbox_pending(repo: str, meta: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """判断一个已存在的副本是否有未合入改动（工作区脏 / 领先基线提交）。
+
+    判据偏保守：status 或 rev-list 读不到时按「有未合入改动」处理，绝不当作干净副本
+    直接删掉（宁可让用户手动丢弃，也不静默丢数据）。干净且未领先基线返回 None。
+    """
+    path = (meta or {}).get("path") or ""
+    if not path or not Path(path).is_dir():
+        return None
+    st = _git(path, "status", "--porcelain", "-uall")
+    dirty = True
+    if st.returncode == 0:
+        dirty = bool((st.stdout or "").strip())
+    ahead = 0
+    ahead_ok = False
+    base = (meta or {}).get("base_head") or ""
+    if base:
+        rv = _git(path, "rev-list", "--count", f"{base}..HEAD")
+        if rv.returncode == 0:
+            try:
+                ahead = int((rv.stdout or "0").strip() or 0)
+                ahead_ok = True
+            except ValueError:
+                ahead_ok = False
+    if not dirty and ahead_ok and ahead == 0:
+        return None
+    return {
+        "codebase_id": (meta or {}).get("codebase_id") or "",
+        "name": (meta or {}).get("name") or "",
+        "path": path,
+        "branch": (meta or {}).get("branch") or "",
+        "base_branch": (meta or {}).get("base_branch") or "",
+        "dirty": dirty,
+        "commits_ahead": ahead,
+        "unknown": bool(not ahead_ok or st.returncode != 0),
+    }
+
+
+def _reusable_sandbox(repo: str, prev: Dict[str, Any], path: Path, branch: str,
+                      base_head: str) -> Optional[Dict[str, Any]]:
+    """判断上一轮副本能否原样复用（P1：减少重复建副本、保留副本内已装好的依赖）。
+
+    复用条件（全部满足才复用，偏保守）：
+      - 清单里有同一代码库的旧条目且绑定仓库未变；
+      - 副本目录仍在、是有效 worktree，检出在临时分支且提交 == 当前基线；
+      - 工作区干净且未领先基线（`_sandbox_pending` 返回 None）。
+
+    干净但基线已前进（原仓库有新提交）的旧副本不复用——直接删掉重建不丢数据。
+    """
+    if not prev or prev.get("repo") != repo:
+        return None
+    p = Path(prev.get("path") or "")
+    if not p.is_dir() or p.resolve() != path.resolve():
+        return None
+    if (prev.get("branch") or "") != branch:
+        return None
+    if (prev.get("base_head") or "") != base_head:
+        return None
+    if _out(str(p), "rev-parse", "--abbrev-ref", "HEAD") != branch:
+        return None
+    if _out(str(p), "rev-parse", "HEAD") != base_head:
+        return None
+    if _sandbox_pending(repo, {**prev, "path": str(p), "branch": branch}):
+        return None
+    return prev
+
+
 def prepare(repo: str, requirement_id: str, codebase_id: str = "",
-            codebase_name: str = "") -> Dict[str, Any]:
+            codebase_name: str = "", replace: bool = False) -> Dict[str, Any]:
     """为一个仓库准备隔离副本。返回沙箱元数据；不可隔离时返回 `{"sandboxed": False, "reason": ...}`。
 
     降级条件（都不阻断构建，只是不隔离）：非 git 仓库 / 游离 HEAD / 目录不存在 / git 不可用。
+    已有副本仍带未合入改动（脏或领先基线）时抛 `PendingSandboxError`，不静默丢弃；
+    只有显式 `replace=True`（调用方明确知道要放弃）才覆盖。
+    已有副本干净且仍基于当前 HEAD 时直接复用（`reused: True`，保留副本内的依赖安装结果）。
     """
     if not sandbox_enabled():
         return {"sandboxed": False, "reason": "disabled", "repo": repo}
@@ -180,8 +270,30 @@ def prepare(repo: str, requirement_id: str, codebase_id: str = "",
     path = SANDBOX_ROOT / req / cb
     branch = f"forge/{req}-{cb}"
 
-    # 同一需求多次构建：先清掉上一轮的副本与分支，保证这次是从当前 HEAD 的干净副本
-    prior = {"path": str(path), "branch": branch}
+    prev = ((load_manifest(requirement_id).get("sandboxes") or {}).get(codebase_id or "") or {})
+    if not replace:
+        reusable = _reusable_sandbox(repo, prev, path, branch, base_head)
+        if reusable:
+            return {
+                **reusable,
+                "sandboxed": True,
+                "repo": repo,
+                "path": str(path),
+                "branch": branch,
+                "base_head": base_head,
+                "base_branch": base_branch,
+                "codebase_id": codebase_id or "",
+                "name": codebase_name or prev.get("name") or "",
+                "reused": True,
+            }
+    prior = {"path": prev.get("path") or str(path), "branch": prev.get("branch") or branch}
+    probe = {**prev, "path": prior["path"], "branch": prior["branch"],
+             "codebase_id": codebase_id or "", "name": codebase_name or prev.get("name") or ""}
+    pending = None if replace else _sandbox_pending(repo, probe)
+    if pending:
+        raise PendingSandboxError([pending])
+
+    # 只有确认没有未合入改动（或调用方显式 replace）才清掉上一轮副本与分支
     discard(repo, prior)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -205,22 +317,69 @@ def prepare(repo: str, requirement_id: str, codebase_id: str = "",
     }
 
 
+def _pending_among(requirement_id: str, targets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """targets（已按 codebase_id 过滤）里仍带未合入改动的副本清单（空 = 无阻塞）。"""
+    boxes = load_manifest(requirement_id).get("sandboxes") or {}
+    blocked = []
+    for cb in targets:
+        cid = cb.get("id") or ""
+        meta = boxes.get(cid)
+        if not meta:
+            continue
+        p = _sandbox_pending(meta.get("repo") or cb.get("local_path") or "",
+                             {**meta, "codebase_id": cid,
+                              "name": cb.get("name") or meta.get("name") or ""})
+        if p:
+            blocked.append(p)
+    return blocked
+
+
+def pending_for_build(requirement_id: str, codebases: List[Dict[str, Any]],
+                      codebase_id: str = None) -> List[Dict[str, Any]]:
+    """预检：本次构建会被哪些未合入副本拦住（空 = 放行）。
+
+    与 `prepare_for_build` 共用 `_pending_among` 这同一份判据：前置门禁先拦一次
+    （走「被拦截」而不是运行失败），`prepare_for_build` 在执行器拉起前再查一次兜底。
+    """
+    targets = []
+    for cb in codebases or []:
+        cid = (cb.get("id") or "")
+        # 指定系统时只检查该系统（多系统各自独立构建）
+        if codebase_id and cid != codebase_id:
+            continue
+        targets.append(cb)
+    return _pending_among(requirement_id, targets)
+
+
 def prepare_for_build(requirement_id: str, codebases: List[Dict[str, Any]],
-                      codebase_id: str = None) -> Dict[str, Any]:
+                      codebase_id: str = None, replace: bool = False) -> Dict[str, Any]:
     """为一次构建准备副本，并落盘清单。返回 `{cb_id: sandbox}`（只含已隔离的），
     以及 `skipped: [{cb_id, reason}]`，让调用方能如实告诉用户哪些库没隔离。
+
+    已有副本带未合入改动且没有 `replace=True` 时抛 `PendingSandboxError`：先整体预检
+    再动手，避免多系统里「前一个刚建好、后一个被拦」留下没有 manifest 记录的孤儿副本。
     """
-    # git worktree 操作放锁外（慢），只有 manifest 读改写进锁（见 _MANIFEST_LOCK）。
-    prepared: List[tuple] = []
-    dropped: List[str] = []
-    skipped: List[Dict[str, str]] = []
+    targets = []
     for cb in codebases or []:
         cid = (cb.get("id") or "")
         # 指定系统时只隔离该系统（多系统各自独立构建）
         if codebase_id and cid != codebase_id:
             continue
+        targets.append(cb)
+
+    if not replace:
+        blocked = _pending_among(requirement_id, targets)
+        if blocked:
+            raise PendingSandboxError(blocked)
+
+    # git worktree 操作放锁外（慢），只有 manifest 读改写进锁（见 _MANIFEST_LOCK）。
+    prepared: List[tuple] = []
+    dropped: List[str] = []
+    skipped: List[Dict[str, str]] = []
+    for cb in targets:
+        cid = (cb.get("id") or "")
         local = cb.get("local_path") or ""
-        meta = prepare(local, requirement_id, cid, cb.get("name") or "")
+        meta = prepare(local, requirement_id, cid, cb.get("name") or "", replace=replace)
         if meta.get("sandboxed"):
             prepared.append((cid, {**meta, "name": cb.get("name") or ""}))
         else:
@@ -243,6 +402,23 @@ def prepare_for_build(requirement_id: str, codebases: List[Dict[str, Any]],
     return {"sandboxes": final.get("sandboxes") or {}, "skipped": skipped}
 
 
+def record_setup(requirement_id: str, codebase_id: str, result: Dict[str, Any]) -> None:
+    """把依赖准备（setup）结果写入清单对应副本条目（P1）。
+
+    落盘意义：① 状态可见（`status()` 带 setup）；② 复用副本时判断「同命令且已成功 →
+    不必重跑」；③ 编译验证据此把「依赖没装好」标成「验不了」而不是「未通过」。
+    """
+    def _merge(manifest: Dict[str, Any]) -> Dict[str, Any]:
+        boxes = dict(manifest.get("sandboxes") or {})
+        meta = boxes.get(codebase_id or "")
+        if isinstance(meta, dict):
+            boxes[codebase_id] = {**meta, "setup": result}
+        return {"requirement_id": requirement_id, "sandboxes": boxes,
+                "updated_at": datetime.now().isoformat()}
+
+    _update_manifest(requirement_id, _merge)
+
+
 def sandbox_path(requirement_id: str, codebase_id: str) -> Optional[str]:
     """某系统当前生效的副本路径（没有则 None）。
 
@@ -253,6 +429,37 @@ def sandbox_path(requirement_id: str, codebase_id: str) -> Optional[str]:
     if meta and local_dir(meta.get("path")):
         return meta["path"]
     return None
+
+
+def commit_message(requirement_id: str, requirement_name: str = None,
+                   trigger: str = "", stage_label: str = "",
+                   name: str = "", branch: str = "") -> str:
+    """构建副本 commit 信息**唯一生成入口**。
+
+    标题固定 `forge:<需求名>.<需求id>`（2026-12-22 用户指定）：短 ID 便于 `git log --oneline`
+    一眼读懂，不再出现 `requirements:40506214` 这类冗长 record id，也不会有
+    「构建 构建产物」这类重复字样。完整 record id / 触发方式 / 阶段 / 代码库 / 分支
+    放 commit body，需要溯源时 `git show` 即可看到。
+
+    需求名可能含换行 / 控制字符 / 超长文本，统一压成单行并截断，保证 git subject 合法。
+    """
+    mid = strip_mid(requirement_id) or "unknown"
+    req_name = re.sub(r"\s+", " ", str(requirement_name or "")).strip()
+    if not req_name:
+        req_name = "未命名需求"
+    if len(req_name) > 60:
+        req_name = req_name[:60].rstrip() + "…"
+    subject = f"forge:{req_name}.{mid}"
+    body = [f"Requirement: {norm_mid(requirement_id)}"]
+    if trigger:
+        body.append(f"Trigger: {trigger}")
+    if stage_label:
+        body.append(f"Stage: {stage_label}")
+    if name:
+        body.append(f"Codebase: {name}")
+    if branch:
+        body.append(f"Branch: {branch}")
+    return subject + "\n\n" + "\n".join(body)
 
 
 def _commit_all(sandbox: Dict[str, Any], message: str) -> Optional[str]:
@@ -297,6 +504,7 @@ def apply(requirement_id: str, codebase_id: str = None,
             return {"applied": False, "reason": "no_sandbox", "details": []}
 
         applied, details = [], []
+        default_msg = commit_message(requirement_id, trigger="构建确认")
         for cid, meta in targets.items():
             repo = meta.get("repo") or ""
             name = meta.get("name") or cid
@@ -306,7 +514,8 @@ def apply(requirement_id: str, codebase_id: str = None,
                 details.append({"codebase_id": cid, "name": name, "status": "skip",
                                 "reason": "副本已不存在（可能已被清理）"})
                 continue
-            sha = _commit_all(meta, message or f"forge: 构建产物（{requirement_id}）")
+            msg = message or default_msg
+            sha = _commit_all(meta, msg)
             rev = _git(meta["path"], "rev-list", "--count", f"{meta.get('base_head')}..HEAD")
             if rev.returncode != 0:
                 # rev-list 失败 ≠ 无改动：基线失效 / 副本损坏时宁可报错保留副本，
@@ -339,8 +548,9 @@ def apply(requirement_id: str, codebase_id: str = None,
                 continue
 
             applied.append({"codebase_id": cid, "name": name, "commit": sha,
-                            "commits": int(ahead or 0), "branch": base_branch})
-            details.append({"codebase_id": cid, "name": name, "status": "applied", "commit": sha})
+                            "commits": int(ahead or 0), "branch": base_branch, "message": msg})
+            details.append({"codebase_id": cid, "name": name, "status": "applied", "commit": sha,
+                            "branch": base_branch, "message": msg})
             discard(repo, meta)
             sandboxes.pop(cid, None)
 
@@ -378,6 +588,12 @@ def status(requirement_id: str) -> Dict[str, Any]:
     for cid, meta in sandboxes.items():
         path = meta.get("path") or ""
         alive = bool(path) and Path(path).is_dir()
+        porcelain = _out(path, "status", "--porcelain", "-uall") if alive else ""
+        dirty_files = len([ln for ln in porcelain.splitlines() if ln.strip()])
+        dirty = bool(alive and dirty_files)
+        ahead = (int(_out(path, "rev-list", "--count",
+                          f"{meta.get('base_head')}..HEAD") or 0)
+                 if alive else 0)
         items.append({
             "codebase_id": cid,
             "name": meta.get("name") or "",
@@ -385,10 +601,13 @@ def status(requirement_id: str) -> Dict[str, Any]:
             "branch": meta.get("branch") or "",
             "base_branch": meta.get("base_branch") or "",
             "alive": alive,
-            "dirty": bool(alive and _out(path, "status", "--porcelain", "-uall")),
-            "commits_ahead": (int(_out(path, "rev-list", "--count",
-                                       f"{meta.get('base_head')}..HEAD") or 0)
-                              if alive else 0),
+            "dirty": dirty,
+            "dirty_files": dirty_files,
+            "commits_ahead": ahead,
+            # 未合入 = 工作区脏或领先基线；前端据此提示「副本里还有改动没处理」
+            "unapplied": bool(alive and (dirty or ahead > 0)),
             "created_at": meta.get("created_at") or "",
+            # 依赖准备（setup）结果：{command, ok, error?, exit_code?, ran_at?}；未配置为 None
+            "setup": meta.get("setup"),
         })
     return {"sandboxes": items, "count": len(items), "enabled": sandbox_enabled()}

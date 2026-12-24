@@ -54,6 +54,29 @@ export const reviewApi = {
     return body as { success: boolean; confirmed: boolean };
   },
 
+  // 编辑单个评审范围参数（时间窗 / 匹配关键字）：写入即生效，重跑评审按新值采集。
+  // value 留空 = 清除自定义值、回到自动建议值。与逐项确认同一存储，运行门禁自动消费。
+  editReviewScopeItem: async (
+    requirementId: string,
+    scopeKey: string,
+    value: string,
+    itemText?: string,
+    codebaseId?: string | null
+  ) => {
+    const r = await fetch(
+      `/api/requirements/${encodeURIComponent(requirementId)}/review-scope/item` +
+        (codebaseId ? `?codebase_id=${encodeURIComponent(codebaseId)}` : ""),
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope_key: scopeKey, value, item_text: itemText || "" }),
+      }
+    );
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.detail || `保存失败 ${r.status}`);
+    return body as { success: boolean; scope_key: string; all_confirmed?: boolean };
+  },
+
   // ---- 评审发现（静态审查问题清单抽取）+ 逐条采纳修复 ----
   // 读取某需求评审阶段的「静态审查问题清单」结构化发现（含逐条修复状态）
   getReviewFindings: (requirementId: string, codebaseId?: string | null) =>

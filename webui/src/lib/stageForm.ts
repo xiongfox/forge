@@ -109,7 +109,7 @@ export const EXECUTORS: readonly ExecutorOption[] = [
   {
     value: "self",
     label: "自研执行器",
-    hint: "由 forge 自研调用器产出一份文档（默认）",
+    hint: "由 forge 自研调用器执行（默认）；构建阶段可用工具直接改代码库",
   },
   {
     value: "claude_cli",

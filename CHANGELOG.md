@@ -5,6 +5,45 @@
 ## [Unreleased]
 
 ### Added
+- **外部依赖引用不再被判臆造（跨语言）**（`ledger/evidence.py:is_external_symbol` /
+  `repo_defined_names` + `facts/verify.py` / `facts/cites.py` / `verify_evidence`）：真实评审
+  报告里 `Collections.emptyList()` / `JSON.parseObject()` / `BeanCopyUtil.copy()` 被当成
+  「类名在绑定代码库中不存在」拦确认——JDK、第三方库、仓库 import 过的内部框架 jar 在本地
+  仓库本就没有源码文件，检索不到是常态。现在判据语言无关、不限于 Java：
+  - **内置表**分语言覆盖 Java、Python（builtins / stdlib / 常见第三方包与类）、JS/TS（node
+    内置 / 浏览器全局 / hooks / 框架）、Go、Rust、C#、PHP、Ruby、C/C++；
+  - **仓库依赖证据**（按 root 缓存，随 `invalidate_bindings` 失效）：解析 Java/Kotlin/Scala/
+    Groovy `import`（含 `as`）、Python `import a as b` / `from a.b import X as Y`（别名、
+    小写模块名；相对导入与仓库内已有模块算本地）、JS/TS `import/require/动态 import/export
+    from`（含 `{ a as b }`、`node:`、相对路径与 `@/` 别名过滤）、Go `import`（含别名、go.mod
+    本模块前缀算本地）、Rust `use`（`crate/self/super` 算本地）、C# `using`（含别名 /
+    global using）、PHP `use`、Ruby `require`、C/C++ `#include`；另读 `package.json` /
+    `requirements*.txt` / `pyproject.toml` / `go.mod` / `Cargo.toml` 声明的依赖；
+  - **仓库使用证据**：源码里实际出现过的 `Xxx.method` / `new Xxx`（通配符导入、同包类、
+    框架全局注入）即使没有显式 import 也算外部依赖，不依赖静态清单穷举；
+  - **本地定义识别**（`repo_defined_names`）：扫描各语言源码里真实定义的类型 / 函数（Python
+    类埋在 snake_case 文件、TS 一个文件多个 export、Go 同包多文件）——类名不等于文件名时
+    不再被误杀；`verify_doc_references` / `verify_cites` / `verify_evidence` 均以
+    「文件词干 ∪ 源码定义」为本地存在口径，本地已有同名定义时绝不走外部豁免；
+  - 记 `counts.external` / `res.external` 明细，不判假、也不进覆盖率分母（覆盖率 = listed /
+    (listed + fresh_true + fabricated)）；虚构项目类仍照常判假，本地类 + 假成员仍照常拦；
+  - 形态层（`cites.py`）与台账证据核验（`verify_evidence`）同口径豁免，不再逼外部依赖补
+    「仓库内相对路径 / 行号」；给外部依赖**编造**仓库内路径 / 行号仍按假路径处理；
+  - 提示词清单尾注同步说明「各语言标准库 / 第三方依赖符号正常引用即可」；前端 409 弹窗
+    文案改为「外部依赖引用 N 条（各语言标准库 / 第三方包或仓库 import/require 过的内部框架…）」。
+- **评审范围参数可编辑**（`review_service.py` / `api/review.py` / `stage_review.py` +
+  前端 `StageCard.tsx` / `App.tsx` / `api/review.ts`）：静态审查的「审查范围」时间窗与
+  匹配关键词此前只读（改值只能走待确认事项逐项填自定义值，不易发现），现在评审卡片新增
+  「审查范围参数」面板，两行均可行内编辑：
+  - 保存即写入确认状态（与逐项确认 / 运行门禁同源）：该项记为人工确认，重跑评审按新值
+    重新采集（时间窗 / 关键字 override 既有机制），静态审查报告的范围表随之反映新值；
+  - 留空保存 = 清除自定义值、回到自动建议值（此前留空重确认会残留旧自定义值，一并修正）；
+  - **签名按生效值派生**：自动值的 until=「今天」天天变，签名若按自动值算，用户钉住的
+    窗口第二天就会因签名漂移被整包重置、重跑静默回退自动值；confirm 写入后同步重算签名；
+  - 时间窗格式在服务端校验（`YYYY-MM-DD ~ YYYY-MM-DD`），非法输入 400 而非静默忽略；
+  - `GET /review-scope` 面板数据改返回生效值（多库保序，失败库排后）。
+  回归：`tests/test_review_scope_edit.py` 5 例（编辑生效 / 钉住窗口活过 until 漂移 /
+  留空清除 / 格式校验 / 未知 scope_key）。
 - **执行器未登录检测与登录引导**（`forge/executor_login.py` 新增 + `executor_models.py` /
   `stage_gates.py` / `runners/runners_shell.py` / 前端 `CliModelSelect.tsx`）：
   codebuddy 依赖本机 Bash 终端登录（`codebuddy` → `/login`，headless 无法弹登录界面），
@@ -115,6 +154,62 @@
   + 干净样本 0 finding），`scripts/export_ledger_corpus.py` 可脱敏导出真实语料。
 
 ### Changed
+- **测试阶段门禁改读客观证据 / 修探测假失败 / 计划命令优先执行 / 用例分级去掉硬上限**
+  （`stage_verdict.py` / `gate_service.py` / `runners/runners_verify.py` /
+  `stage_orchestrator.py` / `runners/runners_doc.py` / `config/sdlc.yaml` /
+  `config/stage_content/test.test_architect.prompt.md` / `config/agents.yaml`）：
+  - **门禁读证据（`evaluate_verdict(test_check=...)`）**：结论门禁仍以结论章节句首的
+    `通过率` 为唯一文本判据，但不再只看文本——真实执行记录存在且 `passed=True` 时，
+    「未执行」不再误拦（报告写了未执行但测试客观通过属于保守表述）；反过来有失败记录
+    （`failed>0`）却写 `通过率 100%` / `全部通过` 时直接以 `evidence_conflict` 拦下，
+    说明文本带「仓库、命令、退出码」明细。`skipped` / `inconclusive` 不参与证据校正
+    （「验不了」既不算通过也不算未通过）。`gate_service._verdict_gate` 两处调用点透传
+    `test_check`，阻塞条目新增 `evidence` 摘要字段供前端说明。
+  - **探测假失败修正**：`_detect_test_command` 只认「真实 test 脚本」（过滤 `no test
+    specified` / `exit N` / `true` 占位脚本），无真实脚本且无 jest 配置时返回 None
+    （不再回落 `npm test` 把「缺脚本」跑成失败）；`Missing script` / `no test specified`
+    与超时、缺工具、缺依赖统一归 `inconclusive`（验不了，非未通过）；Python 命令首词
+    统一用 `python3`；未选单一代码库时，按写码阶段 `changed_files.per_repo` 命中集合
+    收窄验证范围（空集合或全未命中才回到全库，不会漏跑也少跑无关仓库）。
+  - **《自动化测试计划》声明命令，客观 runner 优先执行**：新增
+    `parse_plan_test_commands`（只读 `## 自动化执行命令` 章节块：代码块每行 / 列表项与
+    表格行内反引号命令，支持 `cd <dir> && cmd` 前缀与「预期退出码 N」，缺省 0；块外
+    反引号一律忽略）与 `_plan_commands_for_repo` 归组（无 cwd 的命令属每个绑定仓库；
+    带 cwd 只属 cwd 指向的仓库，`_resolve_plan_cwd` 解析仓库内相对子目录并防越权）。
+    `_run_test_verification_sync(plan_commands=...)` 计划命令存在时只用计划命令（不再
+    叠加探测，`source=plan`），否则回落绑定 `test_command` / 自动探测（`source=probe`）；
+    预期退出码命中即通过。test 阶段声明 `objective_verify` 时，若「自动化执行命令」
+    所在子阶段（`test_architect`）先于引用 `{test_evidence}` 的子阶段
+    （`test_executor_webview`），预跑推迟到后者渲染前（`_verify_refresh_from_plan`
+    按计划命令重跑并刷新证据）；计划未给命令则回落探测，桩掉多文档分支时由
+    post-run 1b 步兜底。
+  - **用例分级取舍**：`test_architect` 人格去掉「不超过 10 个」硬上限，改为按
+    P0 / P1 / P2 分级组织（P0 核心链路与规则、P1 关键边界/异常/回归必须覆盖完整，
+    P2 可精简；不设固定条数上限、同场景不重复拆条）；通过率只从「执行结果」章节块
+    读取（`extract_pass_rates(block)`），不再被计划示例里的百分比污染。
+  - 前端与确认接口：409 响应透传 `evidence` 摘要；`ReflectionExemptionDialog`
+    为原因码 `evidence_conflict` 补标题「执行记录与报告结论冲突，确认受阻」与说明文案
+    （指向阻塞条目里的仓库 / 命令 / 退出码），单测 10 例补 1 例。
+  - 测试：新增 `tests/test_test_gate_evidence.py` 22 例；适配
+    `tests/test_test_evidence_injection.py`（新增延迟形态 1 例）、
+    `tests/test_section_contract_stages.py`（`TEST_OK` 补新章节）、
+    `tests/test_runners_baseline.py`（`python3` 断言）。
+- **测试阶段客观验证前移 + `{test_evidence}` 注入**（`stage_orchestrator.py` /
+  `runners/runners_verify.py:format_test_evidence` / `runners_doc.py` / `runners_shell.py` /
+  `prompts_service.py` / `config/stage_content/test.test_executor_webview.prompt.md`）：
+  原先 `objective_verify` 只在 `_apply_post_run_transforms` 里执行——此时测试架构、测试执行两个
+  子阶段都已写完，《测试执行报告》的提示词里没有任何真实执行记录，只能按纪律写「未执行」；
+  而结论门禁（`stage_verdict`）又只读报告正文的通过率 → 真跑通也会被拦。
+  - `run_stage` 在进入执行分支**之前**先跑 `_list_valid_codebases` + `_run_test_verification_sync`，
+    结果写 `ctx.run.test_check` 并用 `format_test_evidence` 渲染后经 `{test_evidence}` 注入
+    子阶段提示词（也注入 doc / shell 分支）；`_apply_post_run_transforms` 的 1b 步发现槽位
+    已有结果就不再重跑，事件结构不变；
+  - 证据文本按四态给出：`✅ 通过` / `❌ 未通过`（含退出码与报错）/ `⚠️ 验不了`（缺工具、缺依赖、
+    超时；显式标注「非未通过」）/ `⏭️ 跳过`（未识别到测试命令）；无记录时明确写「未执行，
+    不得填写通过率」——沿用红线 6 的三态口径，不把「验不了」说成未通过；
+  - 提示词要求有记录时逐条回指记录编号与命令/退出码、通过率按真实结果计算，记录为验不了 /
+    跳过 / 无记录时才写「未执行」并说明缺哪类记录，严禁编造；
+  - 失败非致命：预跑抛错只记 warning，证据落到「未执行」，不影响阶段产出与保存。
 - **执行器选择 codebuddy CLI 时默认使用免费模型 `hy4flash-free`**（`forge/cli_executors.py` +
   `config/executors.yaml`）：codebuddy 默认走 native（`gateway_default=False`）并带
   `native_default_model="hy4flash-free"`——该模型仅在 CodeBuddy 自身账号/端点下可用，不在
@@ -268,6 +363,46 @@
   回归核验与构建隔离都据此生效（判据看声明与 `kind`，不看阶段 id）。
 
 ### Fixed
+- **构建合入后符号挪行被误判「清单失效」，确认构建反而把 plan/design/build 标成需重跑**
+  （`facts/common.py` / `facts/store.py` / `facts/service.py`）：事实归并键 `fact_key`
+  含行号，构建合入后代码位置移动（哪怕只是文件头加注释）会让同一符号换个行号就被判
+  「新增+失效」一对假账——实测清单签名与可引用数都没变，却向下游标脏三个阶段。修复：
+  新增行号无关同一性 `fact_identity`（有锚点条目按 system+path+symbol 认人、无锚点不参与，
+  避免与可引用条目互相顶替），`merge_facts` 精确键未命中时按同一性就近续籍（重载同名按
+  行号就近、匹配即消耗防重复认领，续籍保 ID 不发新号），失效判定与报数分离——是否失效看
+  同一性、报数按事实条数（删文件时同符号多条锚点都算失去）。回归：
+  `test_code_facts_build_sync.py` ⑦ 节 4 例（行号漂移续籍 / 重载减员 / 无锚点不升级 /
+  服务级不传导）。
+- **构建副本未合入时重跑被误报成「运行失败：上游阶段异常」，提示给的入口又找不到**
+  （`gate_events.py` / `build_sandbox.py` / `stage_gates.py` / `agent_event_view.py` /
+  `forge_agent/runner.py` / 前端 `runStatus.ts` / `sse.ts` / `useStageRun.ts` / `StageCard.tsx`）：
+  上次构建留在隔离副本里的未合入改动，此前在 `runners_shell` 里抛 `PendingSandboxError`，
+  落进编排层异常兜底 → `failure_reason=upstream_error`，卡片标题写成「上游阶段异常」，
+  用户照着往上游查；提示让去「构建副本」区域点按钮，但该区域在卡片产出区下方，
+  不滚下去看不到。
+  现在：预检上移为 exec 门禁 `build_sandbox_pending`（与 `prepare_for_build` 共用
+  `build_sandbox.pending_for_build` 这一份判据，仅「写码阶段 + shell 模式」生效），
+  命中走 `GATE_BLOCK_EVENT_TYPES` 拦截（outcome=blocked，不计入失败率分母），
+  事件透传 `pending`（`to_browser_event` 补透传）；拦截记录同时落 `reason_detail`
+  人话；前端拦截标题改为「运行被拦截：构建副本待处理」，提示条直接带「处理构建副本」
+  按钮，点击滚动定位到卡片上的副本面板（合入主分支 / 丢弃副本）。
+  `runners_shell` 里的 `PendingSandboxError` 保留为执行前竞态兜底。
+- **「已确认事项」章被引用门禁误判，确认被永久卡死**（`facts/verify.py:mask_exempt_lines` +
+  `facts/cites.py:verify_cites`）：真伪层自写的整章豁免正则只认「待确认事项」，漏了
+  「已确认事项」；形态层则完全没做决策留痕章遮罩。用户确认过的旧待确认项原文引用了当初
+  模型臆造的路径（2026-12-20 实测：`src/main/java/com/pay/AlipayPayCallbackHandler.java:42`，
+  决策意见「与本次需求无关」），重跑后由 `reconcile_prior_confirmed` 原样回填进
+  `## 已确认事项`，于是「带反馈重跑」每轮都消不掉这条、确认永远被 409 拦住。
+  现在两层共用同一遮罩边界 `mask_decision_sections`（章节判据走
+  `stage_constants.is_checklist_heading` 唯一入口，含 待确认事项 ∪ 已确认事项 / 已确认决策）；
+  决策留痕区不是本阶段对既有代码的断言，一律不判；正文里的假引用照判不变。
+- **核不到的引用被两层判据重复上报**（`gate_service._refs_gate`）：文件不存在时，
+  真伪层（`verify.py` 的 path_miss_reason「路径在绑定的代码库中不存在」）与形态层
+  （`cites.py` ①-b 的 file_missing「引用的文件在绑定代码库里不存在…」）会对**同一个
+  token** 各判一次，`_refs_gate` 把两个列表直接拼接 → 豁免面板 / 409 反馈里同一引用
+  出现两条、措辞不同（2026-12-20 实测：面板报 4 条，实际独立问题只有 3 个）。现在按
+  token 跨层去重，保留真伪层那条（带省略号歧义等区分措辞 + `attach_suggestions` 的
+  真实替代）；`refs` / `cites` 结构化明细与模型反馈块同步去重，度量快照各层口径不变。
 - **配置漂移：`providers.yaml` 的 ollama 模型清单缺 `qwen3:30b-a3b`**：`config/sdlc.yaml`
   五个内置阶段已声明 `ollama / qwen3:30b-a3b`（`.env` `FORGE_LLM_PROVIDER=ollama`），
   种子清单原先只有 `qwen3:14b`，导致 `test_prompt_config_invariants` 等 3 例静态校验失败。

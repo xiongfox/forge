@@ -8,12 +8,14 @@
 - **首启种子**：表为空时导入（`seed_if_empty`）。不能删文件——否则首启无供应商，
   `LLMClient._load_providers()` 直接抛错，整机无法启动；
 - **导出产物**：`export_yaml()` / `write_seed_file()` 把库里现状写回文件，供新环境
-  首启 / 人工审阅。**导出产物里 api_key 只有 `${VAR}` 引用或空串，绝无明文**。
+  首启 / 人工审阅。`api_key` 原样导出（明文或 `${VAR}` 引用），含明文时注意文件权限
+  与不要提交到版本库。
 
 ## 谁读什么（最容易写错的一处）
 
-- `config_view(db)`：给 LiteLLM 投影与 YAML 导出用的**无密钥配置视图**。
-  `api_key` 是 `${VAR}` 引用字面量，不含插值后的真实值，也不含 RecordID。
+- `config_view(db)`：给 LiteLLM 投影与 YAML 导出用的配置视图。
+  `api_key` 是库里原值（明文或 `${VAR}` 引用字面量），不含 RecordID 与派生字段；
+  投影器会在写入 `.tmp/litellm_config.generated.yaml` 前插值。
 - `load_registry(db)`：给 `LLMClient.apply_providers()` 的**运行时注册表**。
   由 `llm_client.normalize_provider` 插值出真实 key 与派生的 base_url / route；
   这份只在服务端内存里，不进快照、不进日志、不进返回值。
@@ -39,6 +41,7 @@ import yaml
 
 from .llm_client import DEFAULT_PROXY_URL, normalize_provider  # noqa: F401  测试依赖的再导出
 from .store.db_providers import PROVIDER_FIELDS
+from . import secret_store
 
 logger = logging.getLogger(__name__)
 
@@ -49,16 +52,15 @@ SDLC_PATH = _ROOT / "config" / "sdlc.yaml"
 DEFAULT_SETTING = "default_provider"
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
-_KEY_REF_RE = re.compile(r"^\$\{[^{}]+\}$")
 
 # 导出 YAML 时写出的字段（顺序即人眼可读顺序）。api_key 始终写出（空串也写），
-# 保证 test_config_security 能逐条校验引用形式。
+# 便于导出产物自包含、可重新播种。
 _EXPORT_FIELDS = (
     "label", "category", "type", "litellm_provider",
     "provider_url", "proxy_url", "api_key",
     "default_model", "small_fast_model",
     "context_limit", "max_tokens", "max_output_tokens", "timeout",
-    "proxy_num_retries",
+    "proxy_num_retries", "think",
 )
 
 
@@ -92,12 +94,29 @@ def _iso(value) -> Optional[str]:
         return str(value)
 
 
-def _check_key_ref(value) -> str:
-    """api_key 的唯一入口校验：空串或 `${VAR}` 引用，其余一律拒绝（不存明文）。"""
+def _normalize_api_key(value) -> str:
+    """api_key 归一：原样保留明文或 `${VAR}` 引用，只拒绝换行符。
+
+    2026-12-22 起放宽：明文密钥直接存库（读取侧脱敏），不再要求只能是空串或
+    `${VAR}` 引用； `${VAR}` 仍由 `env_expand.py` 在运行时插值，兼容部署侧 secret。
+    """
     s = str(value or "").strip()
-    if s and not _KEY_REF_RE.match(s):
-        raise ValueError("api_key 只接受空串或 ${VAR} 引用字面量，禁止明文密钥")
+    if "\n" in s or "\r" in s:
+        raise ValueError("api_key 不能包含换行符")
     return s
+
+
+def _is_auto_key_ref(name: str, ref) -> bool:
+    """该引用是否由旧版本系统自动生成的 `.env` 变量（`FORGE_PROVIDER_KEY_<NAME>`）。
+
+    仅用于清理历史遗留记录：旧版把明文转到 `.env` 并只把引用写库；现在明文直接
+    存库，但已有 `${FORGE_PROVIDER_KEY_*}` 记录仍可正常解析，删除 / 改值时顺手清理。
+    """
+    try:
+        auto = "${" + secret_store.provider_key_env_name(name) + "}"
+    except ValueError:
+        return False
+    return str(ref or "").strip() == auto
 
 
 def _opt_int(value) -> Optional[int]:
@@ -105,6 +124,22 @@ def _opt_int(value) -> Optional[int]:
     if value is None or value == "":
         return None
     return int(value)
+
+
+def _opt_bool(value) -> Optional[bool]:
+    """布尔字段归一：None / 空串 → None（不指定）；true/false/1/0 转 bool。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    s = str(value).strip().lower()
+    if s in ("true", "1", "yes", "on"):
+        return True
+    if s in ("false", "0", "no", "off"):
+        return False
+    return None
 
 
 def _require_name(name) -> str:
@@ -138,7 +173,10 @@ def _provider_record(name: str, body: Dict[str, Any], *, actor: Optional[str] = 
         "context_limit": _opt_int(entry.get("context_limit")),
         "max_output_tokens": _opt_int(entry.get("max_output_tokens")),
         "proxy_num_retries": _opt_int(entry.get("proxy_num_retries")),
-        "api_key": _check_key_ref(entry.get("api_key")),
+        # 是否允许模型思考（None = 不指定）。ollama 的 qwen3 思考模式单轮可跑十几分钟，
+        # 自研构建工具循环必须关掉（见 providers.yaml ollama 段）。
+        "think": _opt_bool(entry.get("think")),
+        "api_key": _normalize_api_key(entry.get("api_key")),
         "created_at": created_at or stamp,
         "updated_at": stamp,
         "updated_by": actor,
@@ -193,11 +231,11 @@ async def _rows(db) -> List[Dict[str, Any]]:
 
 
 async def config_view(db) -> Dict[str, Any]:
-    """**无密钥配置视图**：给 LiteLLM 投影与 YAML 导出用。
+    """配置视图：给 LiteLLM 投影与 YAML 导出用。
 
-    `api_key` 仍是 `${VAR}` / 空串引用字面量（没有插值后的真实值），
-    因此这份结构可以安全地传给投影器、写进 `.tmp/` 或作导出产物。
-    真实密钥只在 `load_registry()` 里插值，且只活在服务端内存。
+    `api_key` 是库里的原值（明文或 `${VAR}` 引用；没有跨层改写），
+    因此这份结构交给投影器 / 导出时保持原样；真实生效值由插值在运行时得到。
+    不要把本视图返回值直接回给前端（对外用 `list_providers()` / `api_key_masked`）。
     """
     rows = await _rows(db)
     default = await db.get_provider_setting(DEFAULT_SETTING)
@@ -314,7 +352,9 @@ async def update_provider(db, name: str, *, actor: Optional[str] = None,
                           max_output_tokens: int = None) -> dict:
     """更新一个供应商。语义与旧 `LLMClient.update_provider` 对齐：
 
-    - `api_key`：None / 空串 = 保持不变；非空必须是 `${VAR}` 引用（明文拒绝）；
+    - `api_key`：None / 空串 = 保持不变；明文或 `${VAR}` 引用都原样保存（明文直接
+      存库，读取侧脱敏；`${VAR}` 运行时插值）。旧版自动托管引用
+      `${FORGE_PROVIDER_KEY_<NAME>}` 切换到其它值时，顺手清理 `.env` 里的旧行；
     - 文本字段：非空即替换；空串按「保持」处理；
     - `models`：非 None 即整体重写，空列表回落 `[default_model]`；
     - 预算三项：None = 保持；0 = 清除（写 None）；正整数 = 写入。
@@ -325,8 +365,16 @@ async def update_provider(db, name: str, *, actor: Optional[str] = None,
         raise KeyError(f"未知供应商: {rid}")
     patch = {k: v for k, v in existing.items() if k in PROVIDER_FIELDS}
 
+    old_ref = existing.get("api_key") or ""
     if api_key is not None and str(api_key).strip():
-        patch["api_key"] = _check_key_ref(api_key)
+        new_ref = _normalize_api_key(api_key)
+        patch["api_key"] = new_ref
+        # 旧版自动托管变量切换到别的值后，清理旧托管行（避免失效密钥残留 .env）
+        if _is_auto_key_ref(rid, old_ref) and new_ref != old_ref:
+            try:
+                secret_store.remove_provider_key(rid)
+            except OSError:
+                logger.warning("清理旧密钥行失败：provider=%s", rid)
     for key, val in (("default_model", default_model), ("provider_url", provider_url),
                      ("label", label), ("category", category)):
         if val is not None and str(val).strip():
@@ -353,11 +401,13 @@ async def update_provider(db, name: str, *, actor: Optional[str] = None,
 
 async def add_provider(db, name: str, spec: dict,
                        actor: Optional[str] = None) -> dict:
-    """新增供应商（`api_key` 同样只收引用）。"""
+    """新增供应商（`api_key` 可直接明文存库，也可写 `${VAR}` 引用）。"""
     rid = _require_name(name)
     if await db.get_provider(rid):
         raise ValueError(f"供应商已存在: {rid}")
     body = dict(spec or {})
+    if body.get("api_key") and str(body.get("api_key")).strip():
+        body["api_key"] = _normalize_api_key(body["api_key"])
     category = str(body.get("category") or "lan").strip()
     if category not in ("lan", "cloud", "executor"):
         raise ValueError(f"category 仅支持 lan / cloud / executor: {category}")
@@ -379,7 +429,8 @@ async def add_provider(db, name: str, spec: dict,
 async def delete_provider(db, name: str) -> Dict[str, Any]:
     """删除供应商；被阶段 / 模板 / 自定义阶段引用，或是默认供应商，一律拒绝。"""
     rid = _require_name(name)
-    if not await db.get_provider(rid):
+    existing = await db.get_provider(rid)
+    if not existing:
         raise KeyError(f"未知供应商: {rid}")
     default = await default_provider(db)
     if rid == default:
@@ -392,6 +443,11 @@ async def delete_provider(db, name: str) -> Dict[str, Any]:
             f"供应商 {rid!r} 仍被 {len(refs)} 处引用（{'、'.join(refs[:5])}"
             f"{'…' if len(refs) > 5 else ''}），请先解除引用再删除")
     await db.delete_provider(rid)
+    if _is_auto_key_ref(rid, existing.get("api_key")):
+        try:
+            secret_store.remove_provider_key(rid)
+        except OSError:
+            logger.warning("清理已删供应商的密钥行失败：provider=%s", rid)
     logger.warning("供应商已删除：name=%s", rid)
     remaining = [str(r.get("name")) for r in await _rows(db)]
     return {"deleted": rid, "remaining": remaining}
@@ -423,7 +479,7 @@ def dump_yaml(view: Dict[str, Any]) -> str:
     header = (
         "# 由 forge 供应商注册表导出（事实源是 providers 表，本文件只用于首启种子 / 人工审阅）。\n"
         "# 直接改本文件不会生效：请到「LLM 配置」页改，再重新导出。\n"
-        "# api_key 只写 ${VAR} 引用或空串；真实密钥由服务端 .env / 部署侧 secret 注入。\n"
+        "# api_key 原样导出（明文密钥或 ${VAR} 引用）；含明文时请勿提交到版本库。\n"
     )
     return header + yaml.safe_dump(body, allow_unicode=True, sort_keys=False,
                                    default_flow_style=False, width=100)

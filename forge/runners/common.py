@@ -27,6 +27,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 BUILD_VERIFY_TIMEOUT = int(os.environ.get("FORGE_BUILD_VERIFY_TIMEOUT", "300"))
 
+# 隔离副本内「依赖准备命令」（代码库绑定 setup，如 npm ci）的超时：比编译验证宽松，
+# 首次安装依赖可能数分钟。
+BUILD_SETUP_TIMEOUT = int(os.environ.get("FORGE_BUILD_SETUP_TIMEOUT", "600"))
+
 TEST_VERIFY_TIMEOUT = int(os.environ.get("FORGE_TEST_VERIFY_TIMEOUT", "300"))
 
 KILL_GRACE_SECONDS = float(os.environ.get("FORGE_EXECUTOR_KILL_GRACE", "5"))

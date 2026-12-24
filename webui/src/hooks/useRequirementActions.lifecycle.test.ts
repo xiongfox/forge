@@ -7,6 +7,7 @@ const { apiMock } = vi.hoisted(() => ({
     setRequirementStatus: vi.fn(),
     archiveRequirement: vi.fn(),
     updateRequirement: vi.fn(),
+    updateRequirementFields: vi.fn(),
     getRequirement: vi.fn(),
     resetRequirementOutputs: vi.fn(),
     uploadRequirementDoc: vi.fn(),
@@ -88,5 +89,40 @@ describe("需求生命周期动作：关闭可重开，归档才隐藏", () => {
     const { result } = renderHook(() => useRequirementActions(deps as never));
     await act(async () => { await result.current.archiveRequirement("r2"); });
     expect(deps.clearSelection).not.toHaveBeenCalled();
+  });
+});
+
+describe("内容编辑与配置保存职责分离", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    apiMock.updateRequirement.mockResolvedValue({ ...req("r1"), updated_at: "t1" });
+    apiMock.updateRequirementFields.mockResolvedValue({ ...req("r1"), updated_at: "t2" });
+  });
+
+  it("保存内容只 PUT 标题 / 正文 / 引用，不传配置字段", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useRequirementActions(deps as never));
+    await act(async () => {
+      await result.current.saveRequirementContent("r1", "新标题", "新正文", []);
+    });
+    expect(apiMock.updateRequirement).toHaveBeenCalledWith("r1", "新标题", "新正文", []);
+    // 内容保存不刷 meta（配置由弹窗负责），但要刷阶段（正文变更标 stale）
+    expect(deps.refreshStages).toHaveBeenCalledWith("r1");
+    expect(deps.refreshMeta).not.toHaveBeenCalled();
+  });
+
+  it("保存配置只 PUT 配置字段，不碰标题 / 正文 / 引用，也不刷阶段", async () => {
+    const deps = makeDeps();
+    const { result } = renderHook(() => useRequirementActions(deps as never));
+    await act(async () => {
+      await result.current.saveRequirementConfig("r1", { owner: "users:fox", priority: "high" });
+    });
+    expect(apiMock.updateRequirementFields).toHaveBeenCalledWith("r1", {
+      owner: "users:fox", priority: "high",
+    });
+    expect(apiMock.updateRequirement).not.toHaveBeenCalled();
+    // 配置变更不标 stale，不刷阶段；但要刷 meta 让侧栏摘要 / 负责人即时更新
+    expect(deps.refreshStages).not.toHaveBeenCalled();
+    expect(deps.refreshMeta).toHaveBeenCalled();
   });
 });

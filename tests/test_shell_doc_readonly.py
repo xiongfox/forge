@@ -106,12 +106,29 @@ def test_permission_mode_injected_only_with_readonly_tools():
 
 
 def test_run_shell_stream_wires_permission_mode():
-    """_run_shell_stream 仅在「有只读白名单 + 非 build」时取描述符 permission_mode。"""
+    """_run_shell_stream 按用途取权限模式：只读探索用 readonly_permission_mode，
+    build（edit_files=True）用 build_permission_mode（非交互 -p 下 default 会拒 Edit/Write）。"""
     import inspect
     src = inspect.getsource(RunnersShellMixin._run_shell_stream)
-    assert "_readonly_mode = (allowed_tools and not edit_files)" in src
+    assert "_readonly_mode = (allowed_tools and not edit_files) or None" in src
+    assert "if edit_files:" in src
+    assert "perm_mode = ex.build_permission_mode" in src
     assert "perm_mode = ex.readonly_permission_mode if _readonly_mode else None" in src
     assert "permission_mode=perm_mode" in src
+
+
+def test_build_permission_mode_declared_and_injected():
+    """claude/codebuddy 的 build 阶段必须带 --permission-mode bypassPermissions
+    （2026-12-18：不传时 codebuddy 构建全程 Edit/Write/Bash 被拒 → 0 文件落地）；
+    trae 由 build_args 的 workspace-write 限权、dsh 无此参数，均不猜。"""
+    for cid in ("claude", "codebuddy"):
+        ex = get_executor(cid)
+        assert ex.build_permission_mode == "bypassPermissions"
+        argv = ex.build_argv(ex.bins[0], "P", edit_files=True,
+                             permission_mode=ex.build_permission_mode)
+        assert argv[argv.index("--permission-mode") + 1] == "bypassPermissions"
+    for cid in ("trae", "dsh"):
+        assert get_executor(cid).build_permission_mode is None
 
 
 def test_permission_plea_detection():

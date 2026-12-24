@@ -105,6 +105,12 @@ export async function errDetail(r: Response, fallback: string): Promise<string> 
   try {
     const d = await r.json();
     if (d && typeof d.detail === "string" && d.detail) return d.detail;
+    // 结构化 detail（如构建副本无法快进 ff_failed 的 {message, blocked_by, details}）：
+    // 透出其 message，否则界面只能显示「POST … -> 409」，用户看不出该怎么处理。
+    if (d && d.detail && typeof d.detail === "object"
+        && typeof (d.detail as { message?: unknown }).message === "string") {
+      return (d.detail as { message: string }).message;
+    }
   } catch {
     /* 非 JSON 响应用兜底文案 */
   }

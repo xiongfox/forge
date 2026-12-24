@@ -5,9 +5,11 @@ import { cn } from "../lib/utils";
 export interface BuildCheckRepo {
   repo: string;
   command?: string | null;
-  // passed=null + inconclusive=true：副本缺依赖「验不了」，不是「未通过」（红线 6 不编数）
+  // passed=null + inconclusive=true：缺依赖 / 缺工具链 / setup 未成功「验不了」，不是「未通过」（红线 6 不编数）
   passed?: boolean | null;
   inconclusive?: boolean;
+  // 环境预检缺失的工具链（inconclusive 时给出）
+  missing_tools?: string[];
   exit_code?: number;
   stdout_tail?: string;
   stderr_tail?: string;
@@ -25,9 +27,10 @@ function RepoRow({ r }: { r: BuildCheckRepo }) {
   const [open, setOpen] = useState(false);
   const skipped = !!r.skipped;
   const inconclusive = !!r.inconclusive && r.passed == null;
-  const passed = !!r.passed;
-  const failed = !skipped && !inconclusive && !passed;
-  const tail = r.output_tail || r.stderr_tail || r.error || "";
+  const passed = r.passed === true;
+  const failed = !skipped && !inconclusive && r.passed === false;
+  // error 单独呈现（三态里的「验不了」原因就在里面）；输出摘要是命令真的跑过才有的 tail
+  const tail = r.output_tail || r.stderr_tail || "";
 
   const badge = skipped ? (
     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[11px] font-medium bg-muted text-muted-foreground">
@@ -82,8 +85,20 @@ function RepoRow({ r }: { r: BuildCheckRepo }) {
           {typeof r.exit_code === "number" && (
             <p className="mt-1 text-[11px] text-muted-foreground">退出码：{r.exit_code}</p>
           )}
-          {r.error && !tail && (
-            <p className="mt-1 text-[12px] text-rose-600">{r.error}</p>
+          {r.error && (
+            <p
+              className={cn(
+                "mt-1 text-[12px] leading-relaxed break-words",
+                inconclusive ? "text-warn-text" : "text-rose-600",
+              )}
+            >
+              {r.error}
+            </p>
+          )}
+          {r.missing_tools && r.missing_tools.length > 0 && (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              缺少工具：{r.missing_tools.join("、")}
+            </p>
           )}
           {tail && (
             <div className="mt-2">
@@ -112,7 +127,7 @@ export function BuildVerifyPanel({ buildCheck }: { buildCheck: BuildCheck }) {
     <ObjectiveVerifyPanel
       check={buildCheck}
       title="本地构建 / 编译验证"
-      hint="（构建结束后自动在代码库目录执行，零配置探测命令）"
+      hint="（构建结束后自动在代码库目录执行；代码库绑定里的 verify 命令优先，否则零配置探测）"
       failHint="构建/编译未通过，违反「本地构建/编译通过」验收标准——已记入运行后反思，但不阻断你确认本阶段。"
     />
   );
@@ -145,7 +160,7 @@ function ObjectiveVerifyPanel({
 }) {
   const repos = check.per_repo || [];
   const passedN = repos.filter((r) => !r.skipped && r.passed === true).length;
-  const failedN = repos.filter((r) => !r.skipped && r.passed !== true && !r.inconclusive).length;
+  const failedN = repos.filter((r) => !r.skipped && r.passed === false && !r.inconclusive).length;
   const inconclusiveN = repos.filter((r) => !r.skipped && r.inconclusive && r.passed == null).length;
   const skippedN = repos.filter((r) => r.skipped).length;
 

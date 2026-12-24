@@ -397,6 +397,12 @@ async def confirm_stage(stage: str, requirement_id: str = Query(...),
                 "conclusion": verdict_info.get("conclusion"),
                 "pass_rate": verdict_info.get("pass_rate"),
                 "min_pass_rate": verdict_info.get("min_pass_rate"),
+                # 客观证据摘要（真实执行记录的通过/失败计数，及冲突时的仓库/命令/退出码）：
+                # 前端据此说明「为什么报告说通过却被拦」，不是新的判据（判据仍在 stage_verdict）。
+                "evidence": verdict_info.get("evidence"),
+                # 非阻塞告警（如 pass_rate_low 阻塞与 unverified_claim 告警并存时的后者）：
+                # 随 409 一起回传，用户在放行前能看到「这条产出还有哪些没拦住但要知道的问题」。
+                "verdict_warnings": verdict_info.get("warnings") or [],
             })
         refs_info = e.pending.get(DOC_REFERENCE_KEY)
         if refs_info:
@@ -514,9 +520,15 @@ async def re_reflect_stage(stage: str, requirement_id: str = Query(...),
     # LLM 失败要翻译成可操作提示再返回：裸抛会让前端只看到 "Internal Server Error"，
     # 用户不知道该换模型、调 timeout 还是走豁免（2026-11-15 反思超时排查时实测）。
     try:
+        _refl_kwargs = {"verifications": None}
+        _ev_builder = getattr(orchestrator, "_change_evidence_from_changes", None)
+        _change_ev = _ev_builder(st_state.get("changed_files")) if callable(_ev_builder) else []
+        if _change_ev:
+            # 构建阶段把 git 变更实证注入反思；其它阶段无该证据时不传新参数（兼容测试替身）
+            _refl_kwargs["change_evidence"] = _change_ev
         async for _ev in orchestrator._reflect_on_acceptance(
                 stage_def, requirement_id, content, acceptance,
-                provider, model, verifications=None):
+                provider, model, **_refl_kwargs):
             # 结论随事件流返回（不读单例属性）：同一阶段多系统并发反思时属性会被互相覆盖
             if _ev.get("type") == "reflection_result":
                 reflection = _ev.get("data")
@@ -655,12 +667,14 @@ async def apply_build_sandbox(requirement_id: str,
     **不会**强行 merge，副本保留（`details[].path` 给出位置）。
     """
     await _require_requirement_access(request, requirement_id)
-    from ..build_sandbox import apply as apply_sandboxes
-    res = await asyncio.to_thread(apply_sandboxes, requirement_id, codebase_id,
-                                 f"forge: 手动合入构建产物（{requirement_id}）")
+    from ..build_sandbox import apply as apply_sandboxes, commit_message as build_commit_message
+    req = await db.get_requirement(requirement_id) or {}
+    res = await asyncio.to_thread(
+        apply_sandboxes, requirement_id, codebase_id,
+        build_commit_message(requirement_id, req.get("name"), trigger="手动合入构建副本"))
     if res.get("reason") == "ff_failed":
         raise HTTPException(status_code=409, detail={
-            "message": res.get("message") or "无法快进合入原分支",
+            "message": res.get("message") or "无法快进合入绑定分支",
             "blocked_by": "build_sandbox_ff",
             "details": res.get("details") or [],
         })

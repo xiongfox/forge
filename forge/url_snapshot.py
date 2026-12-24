@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 FETCH_TIMEOUT = 8.0            # 单次抓取超时（秒）
 MAX_DOWNLOAD_BYTES = 512 * 1024
 MAX_SNAPSHOT_CHARS = 20000     # 落库快照上限（字符）
-INJECT_CLAMP = 2000            # prompt 注入钳制（字符，stage_references 侧也引用此值）
 
 # scheme 白名单：只允许 http/https（拦截 file:/ftp:/gopher: 等）
 _ALLOWED_SCHEMES = ("http", "https")

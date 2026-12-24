@@ -86,11 +86,6 @@ INTERRUPTED_STATUS = "interrupted"
 # 与 FAILURE_REASONS 的区别：failure_reason 是「失败归因」（10 值闭集），
 # result 是「这次运行整体结论」（成功 / 部分成功 / 降级 / 失败 / 被拦截 / 被中断）。
 # 前端上色与文案只认 result，不自行组合 status/outcome（否则又是一套平行口径）。
-RUN_RESULTS = (
-    "running", "success", "partial", "degraded",
-    "failed", "blocked", "cancelled", "interrupted", "unknown",
-)
-
 
 def summarize_run(rec: Dict[str, Any], attempts: int = 1) -> Dict[str, Any]:
     """把一条 stage_runs 记录归一化成「最近一次运行」视图（前端直接可渲染）。

@@ -124,4 +124,110 @@ describe("ReflectionExemptionDialog", () => {
     );
     expect(screen.getByText(/通过率未达标/)).toBeInTheDocument();
   });
+
+  it("结论值门禁：证据冲突（报告说通过但实跑失败）标题与说明指向客观记录", () => {
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "stage_verdict", kind: "verdict",
+          verdictCodes: ["evidence_conflict"],
+          items: [{ text: "报告与客观测试记录冲突" }],
+          suggestions: [],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+      />,
+    );
+    expect(screen.getByText(/执行记录与报告结论冲突/)).toBeInTheDocument();
+    expect(screen.getByText(/系统真实跑出的执行记录里有失败用例/)).toBeInTheDocument();
+  });
+
+  it("结论值门禁：无客观执行证据时自述通过率提示补充真实记录", () => {
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "stage_verdict", kind: "verdict",
+          verdictCodes: ["unverified_claim"],
+          items: [{ text: "报告给出通过率 100%，但系统没有真实执行记录" }],
+          suggestions: [],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+      />,
+    );
+    expect(screen.getByText(/缺少客观执行证据/)).toBeInTheDocument();
+    expect(screen.getByText(/自述通过率不能作为达标依据/)).toBeInTheDocument();
+  });
+
+  it("代码引用门禁：提供「带反馈重跑」入口并回调 onRerunWithFeedback(stageId)", () => {
+    const onRerun = vi.fn();
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "code_fact_alignment", kind: "refs",
+          items: [{
+            text: "t_payment_service/src/main/java/com/jy/payment/service/manager/MerchantInfoManager.java:141",
+            comment: "该行附近没有引用里写的类 / 方法",
+          }],
+          suggestions: ["优先「带反馈重跑」：本次驳回意见已落库"],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+        onRerunWithFeedback={onRerun}
+      />,
+    );
+    const rerun = screen.getByText("带反馈重跑");
+    fireEvent.click(rerun);
+    expect(onRerun).toHaveBeenCalledWith("review");
+  });
+
+  it("长路径条目不溢出：条目与建议都允许任意位置断行", () => {
+    const longPath = "t_payment_service/src/main/java/com/jy/payment/service/manager/MerchantInfoManager.java:141";
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "code_fact_alignment", kind: "refs",
+          items: [{ text: longPath, comment: "该行附近没有引用里写的类 / 方法" }],
+          suggestions: [`形态问题照上一行补：\`order-core/src/${"deep/".repeat(20)}Foo.java:42\``],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+        onRerunWithFeedback={() => {}}
+      />,
+    );
+    const item = screen.getByText(/MerchantInfoManager\.java:141/).closest("li")!;
+    expect(item.className).toContain("break-words");
+    expect(item.className).toContain("[overflow-wrap:anywhere]");
+    const sug = screen.getByText(/形态问题照上一行补/).closest("li")!;
+    expect(sug.className).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("结论值门禁同样提供「带反馈重跑」（驳回意见已落库 gate_feedback）", () => {
+    const onRerun = vi.fn();
+    render(
+      <ReflectionExemptionDialog
+        exemption={{
+          ...base, blockedBy: "stage_verdict", kind: "verdict",
+          verdictCodes: ["verdict_reject"],
+          items: [{ text: "结论为「不合格」" }],
+          suggestions: [],
+        }}
+        onClose={() => {}}
+        onReasonChange={() => {}}
+        onConfirm={() => {}}
+        onReReflect={() => {}}
+        onRerunWithFeedback={onRerun}
+      />,
+    );
+    fireEvent.click(screen.getByText("带反馈重跑"));
+    expect(onRerun).toHaveBeenCalledWith("review");
+  });
 });

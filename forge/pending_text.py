@@ -20,7 +20,6 @@ from typing import Iterable, List, Tuple
 
 from .stage_constants import (
     _PENDING_SECTION_RE,
-    _PENDING_HEADING_RE,
     _PENDING_UNCHECKED_RE,
     _PENDING_CHECKED_RE,
     _PENDING_SUGGEST_RE,
@@ -28,7 +27,8 @@ from .stage_constants import (
     _PENDING_INPUT_RE,
     _PENDING_CONFIRM_RE,
     _PENDING_DECISION_RE,
-    _CONFIRMED_HEADING_RE,
+    is_pending_heading,
+    is_confirmed_heading,
     match_decision_text,
 )
 
@@ -45,7 +45,7 @@ def dedup_confirmed_section(lines: List[str]) -> List[str]:
     while i < n:
         ln = lines[i]
         m = _PENDING_SECTION_RE.match(ln)
-        if m and _CONFIRMED_HEADING_RE.search(m.group(2).strip()):
+        if m and is_confirmed_heading(m.group(2).strip()):
             in_confirmed = True
             confirmed_level = len(m.group(1))
             out.append(ln)
@@ -175,7 +175,7 @@ def append_confirmed_section(lines: List[str], blocks: List[List[str]]) -> List[
     heading_level = 0
     for i, ln in enumerate(lines):
         m = _PENDING_SECTION_RE.match(ln)
-        if m and _CONFIRMED_HEADING_RE.search(m.group(2).strip()):
+        if m and is_confirmed_heading(m.group(2).strip()):
             heading_idx = i
             heading_level = len(m.group(1))
             break
@@ -245,7 +245,7 @@ def separate_confirmed(text: str) -> str:
     i = 0
     while i < n:
         m = _PENDING_SECTION_RE.match(lines[i])
-        if m and _PENDING_HEADING_RE.search(m.group(2).strip()):
+        if m and is_pending_heading(m.group(2).strip()):
             level = len(m.group(1))
             end = n
             for j in range(i + 1, n):

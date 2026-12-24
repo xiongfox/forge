@@ -132,27 +132,27 @@ def test_detect_build_command_none_for_unrecognized_and_missing_dir(tmp_path):
 
 def test_detect_test_command_pytest_ini_wins(tmp_path):
     d = _repo(tmp_path, "pytest.ini")
-    assert StageRunnersMixin._detect_test_command(str(d)) == "python -m pytest -q"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "python3 -m pytest -q"
 
 
 def test_detect_test_command_pyproject_tool_pytest(tmp_path):
     d = tmp_path / "repo_pyproject"
     d.mkdir()
     (d / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
-    assert StageRunnersMixin._detect_test_command(str(d)) == "python -m pytest -q"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "python3 -m pytest -q"
 
 
 def test_detect_test_command_tests_dir_falls_back_to_unittest(tmp_path):
     d = _repo(tmp_path, "setup.py")
     (d / "tests").mkdir()
-    assert StageRunnersMixin._detect_test_command(str(d)) == "python -m unittest discover -s tests -v"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "python3 -m unittest discover -s tests -v"
 
 
 def test_detect_test_command_test_file_without_dir(tmp_path):
     d = tmp_path / "repo_testfile"
     d.mkdir()
     (d / "test_x.py").write_text("", encoding="utf-8")
-    assert StageRunnersMixin._detect_test_command(str(d)) == "python -m unittest discover -v"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "python3 -m unittest discover -v"
 
 
 def test_detect_test_command_go_rust(tmp_path):
@@ -346,6 +346,74 @@ def test_build_unified_workspace_dedupes_duplicate_dir_names(tmp_path):
             orch._cleanup_workspace(workspace)
 
 
+def test_build_shell_instruction_appends_tail_and_workspace_note():
+    """shell 指令 = 已渲染阶段提示词 + 收尾要求 + 工作区说明。
+
+    技术方案正文由 build.prompt.md 的 `{inputs.design}` 进入 stage_prompt（shell / self 同源），
+    指令层不再重复拼装，也不再要求模型「先读 CLAUDE.md」。
+    """
+    out = StageRunnersMixin._build_shell_instruction(
+        "阶段提示词正文\n# 已确认的技术方案\n改 order 服务", True)
+    assert out.startswith("阶段提示词正文")
+    assert "改 order 服务" in out
+    assert "隔离副本" in out
+    assert "请先阅读当前工作区下的 CLAUDE.md" not in out
+    # 非隔离措辞
+    out2 = StageRunnersMixin._build_shell_instruction("方案", False)
+    assert "方案" in out2 and "直接写回真实代码库" in out2
+
+
+def test_build_prompt_injects_design_via_inputs_placeholder():
+    """build 默认提示词必须用 `{inputs.design}` 注入技术方案（self / shell 共用）。
+
+    背景（2026-12-21）：build 在 self 模式下没有工作区，旧模板却只让模型
+    「阅读工作区下的 CLAUDE.md」→ 模型拿不到方案，原地打转说「需要 CLAUDE.md 内容」。
+    """
+    from pathlib import Path
+    tpl = (Path(__file__).resolve().parents[1]
+           / "config" / "stage_content" / "build.prompt.md").read_text(encoding="utf-8")
+    assert "{inputs.design}" in tpl
+    assert "请阅读工作区下的 CLAUDE.md" not in tpl
+
+
+def test_workspace_link_mapping_matches_builder(tmp_path):
+    """预览映射（渲染提示词前用）必须与建工作区时的目录名映射一致。"""
+    orch = make_orchestrator()
+    p1 = tmp_path / "one" / "svc"
+    p2 = tmp_path / "two" / "svc"
+    p1.mkdir(parents=True)
+    p2.mkdir(parents=True)
+    cbs = [{"local_path": str(p1)}, {"local_path": str(p2)}]
+    assert StageRunnersMixin._workspace_link_mapping(cbs) == {
+        "svc": str(p1), "svc_1": str(p2)}
+    req = f"requirements:ws{uuid.uuid4().hex[:8]}"
+    workspace = None
+    try:
+        workspace, mapping = orch._build_unified_workspace(req, cbs, "doc")
+        assert mapping == StageRunnersMixin._workspace_link_mapping(cbs)
+    finally:
+        if workspace:
+            orch._cleanup_workspace(workspace)
+
+
+def test_workspace_path_aliases_rewrites_sandbox_real_paths(tmp_path):
+    """隔离副本别名表 + 路径改写：原仓库绝对路径必须改成 `./slug`（与内联方案共用）。"""
+    orch = make_orchestrator()
+    real = tmp_path / "order"
+    sandbox = tmp_path / "sandbox" / "order"
+    real.mkdir()
+    sandbox.mkdir(parents=True)
+    cbs = [{"name": "订单", "local_path": str(sandbox),
+            "real_local_path": str(real), "sandboxed": True}]
+    link_mapping = {"order": str(sandbox)}
+    alias = StageRunnersMixin._workspace_path_aliases(cbs, link_mapping)
+    assert alias == {str(real): "order"}
+    doc = f"请修改 @{real}/src 与 {real}/api"
+    mapped = StageRunnersMixin._rewrite_workspace_doc(doc, link_mapping, alias)
+    assert str(real) not in mapped
+    assert "@./order/src" in mapped and "./order/api" in mapped
+
+
 def test_cleanup_workspace_is_non_fatal_for_missing_path():
     orch = make_orchestrator()
     orch._cleanup_workspace("/tmp/forge_workspace_does_not_exist_xyz")
@@ -495,7 +563,7 @@ def test_test_verification_marks_skipped_and_records_result(tmp_path, monkeypatc
         orch, "_run_verify_cmd_sync", lambda cmd, cwd, timeout: (0, "ok", "", None))
     res = orch._run_test_verification_sync([{"name": "pyrepo", "local_path": str(py)}])
     assert res["checked"] is True
-    assert res["per_repo"][0]["command"] == "python -m pytest -q"
+    assert res["per_repo"][0]["command"] == "python3 -m pytest -q"
     assert res["per_repo"][0]["passed"] is True
 
 
@@ -810,3 +878,77 @@ def test_verify_marks_inconclusive_when_node_modules_missing(tmp_path, monkeypat
     item = res["per_repo"][0]
     assert item["inconclusive"] is True and item["passed"] is None
     assert "node_modules" in (item["error"] or "")
+
+
+# ===========================================================================
+# 14. 构建验证环境缺命令（mvn 未安装）与 build 执行器权限（2026-12-18 事故）
+# ===========================================================================
+
+def test_detect_build_and_test_commands_prefer_maven_wrapper(tmp_path):
+    """仓库带 ./mvnw 时必须优先用包装器（本机未装 mvn 也能验）；无包装器保持原命令。"""
+    d = tmp_path / "mvnwrap"
+    d.mkdir()
+    (d / "pom.xml").write_text("<project/>", encoding="utf-8")
+    assert StageRunnersMixin._detect_build_command(str(d), {}) == "mvn -q -DskipTests compile"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "mvn -q test"
+    (d / "mvnw").write_text("#!/bin/sh\n", encoding="utf-8")
+    assert StageRunnersMixin._detect_build_command(str(d), {}) == "./mvnw -q -DskipTests compile"
+    assert StageRunnersMixin._detect_test_command(str(d)) == "./mvnw -q test"
+
+
+def test_verify_missing_command_is_inconclusive_not_failure(tmp_path, monkeypatch):
+    """本机缺 mvn（/bin/sh 退出码 127 command not found）是「验不了」，不是「未通过」：
+    passed=None + inconclusive=True，错误文案点明缺工具（红线 6 不编数）。"""
+    d = tmp_path / "mvnrepo"
+    d.mkdir()
+    (d / "pom.xml").write_text("<project/>", encoding="utf-8")
+    monkeypatch.setattr(
+        StageRunnersMixin, "_run_verify_cmd_sync",
+        staticmethod(lambda cmd, cwd, timeout: (
+            127, "", "/bin/sh: mvn: command not found\n", None)))
+    orch = make_orchestrator()
+    res = orch._run_build_verification_sync(
+        [{"name": "m", "local_path": str(d)}], {"per_repo": []})
+    item = res["per_repo"][0]
+    assert item["command"] == "mvn -q -DskipTests compile"
+    assert item["passed"] is None and item["inconclusive"] is True
+    assert "验不了" in item["error"] and "不代表未通过" in item["error"]
+
+    # 测试验证同口径
+    (d / "pom.xml").unlink()
+    (d / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    tres = orch._run_test_verification_sync([{"name": "m", "local_path": str(d)}])
+    titem = tres["per_repo"][0]
+    assert titem["passed"] is None and titem["inconclusive"] is True
+
+
+def test_reflection_objective_verifications_skip_inconclusive():
+    """inconclusive（验不了）不进反思客观证据——否则评审员会把它当「未通过」强制判
+    met=false（与前端 StageCard 过滤口径一致，红线 6）。"""
+    import types as _types
+    from forge.stage_context import StageContext
+    from forge.stage_orchestrator import StageOrchestrator
+
+    ctx = StageContext()
+    o = _types.SimpleNamespace(ctx=ctx)
+    ctx.run.build_check[""] = {"checked": True, "per_repo": [
+        {"repo": "m", "passed": None, "inconclusive": True,
+         "command": "mvn -q -DskipTests compile", "error": "本机环境中找不到命令"},
+        {"repo": "n", "passed": False, "command": "npm run build", "error": "boom"},
+    ]}
+    m = StageOrchestrator._objective_verifications_for_reflection.__get__(o)
+    outs = m()
+    assert len(outs) == 1
+    assert outs[0]["label"] == "本地构建/编译（n）"
+    assert outs[0]["passed"] is False
+
+
+def test_dev_engineer_role_grants_bash_for_build():
+    """dev_engineer 的种子工具集必须含裸 Bash：否则 build 阶段模型连编译/查看目录
+    都被允许清单挡回（2026-12-18 实测仅 Bash(git diff/status:*) 时 0 文件落地）。"""
+    import yaml
+    root = Path(__file__).resolve().parents[1]
+    data = yaml.safe_load((root / "config" / "agents.yaml").read_text(encoding="utf-8"))
+    tools = list((data.get("dev_engineer") or {}).get("allowed_tools") or [])
+    assert "Bash" in tools
+    assert {"Read", "Write", "Edit", "Bash"} <= set(tools)

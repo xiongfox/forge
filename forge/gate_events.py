@@ -26,6 +26,9 @@ GATE_BLOCK_EVENT_TYPES = frozenset({
     # 执行器本机未登录（native CLI 依赖终端 /login）：未执行即拦截，
     # 给登录步骤而不是记成一次运行失败（执行器房间的「失败」不是用户该改的配置）。
     "executor_login_required",
+    # 构建副本里还有未合入改动（上次构建的 worktree）：重跑会覆盖丢失，未执行即拦。
+    # 用户该做的是去构建卡片「合入绑定分支 / 丢弃副本」，不是把它当运行失败去查上游。
+    "build_sandbox_pending",
 })
 
 # 门禁 pending 里除 items/entries 之外、服务端还原时要一并带回来的字段。

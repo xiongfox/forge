@@ -126,9 +126,3 @@ class RolesRepoMixin:
         await self._q("CREATE $rid CONTENT $data",
                       {"rid": self._rid_obj(rid), "data": dict(data or {})})
         return True
-
-    async def list_config_snapshots(self, limit: int = 20) -> List[dict]:
-        """最近的配置快照（按写入时间倒序）。"""
-        res = await self._q("SELECT * FROM config_snapshots ORDER BY created_at DESC")
-        rows = parse_records(res)
-        return rows[:max(1, int(limit or 20))]

@@ -372,6 +372,9 @@ THIN_FORWARDERS = {
             "_capture_scope_diff",
             "run_finding_fix",
             "confirm_review_scope_item",
+            "review_scope_snapshot",
+            "edit_review_scope_item",
+            "confirm_all_review_scope",
         },
     ),
     "RunnersRenderMixin": (

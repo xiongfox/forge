@@ -191,6 +191,32 @@ class CodebaseBindingReq(BaseModel):
     # 系统负责人（协作人 user id 或展示名）；团队协作场景下每个代码库有各自负责人，
     # 前端胶囊系统条据此展示负责人头像、并作为 stale 通知的归属。缺省为空（未指定）。
     owner: Optional[str] = None
+    # ---- 构建环境约定（P1，选填；留空走零配置自动探测）----
+    # setup：隔离副本内、构建开始前执行的依赖准备命令（如 `npm ci --prefer-offline`）
+    setup: Optional[str] = None
+    # verify：编译/构建验证命令覆盖（如 `./mvnw -q -DskipTests compile`）
+    verify: Optional[str] = None
+    # needs：验证前预检的必需工具链（逗号/空白分隔，如 `mvn, node`；也可传数组）
+    needs: Optional[Any] = None
+
+
+def _env_contract(req: CodebaseBindingReq) -> Dict[str, str]:
+    """归一化代码库绑定的「构建环境约定」三字段（空串 = 未配置）。
+
+    这些字段会作为 shell 命令在隔离副本中执行（与零配置探测出的命令同一信任级别：
+    信任绑定它的需求管理员）。限制长度避免把整段脚本塞进绑定；去除首尾空白。
+    """
+    limit = 1000
+    out: Dict[str, str] = {}
+    needs = req.needs
+    if isinstance(needs, (list, tuple)):
+        needs = ", ".join(str(x).strip() for x in needs if str(x).strip())
+    for key, val in (("setup", req.setup), ("verify", req.verify), ("needs", needs)):
+        s = (val if isinstance(val, str) else "").strip()
+        if len(s) > limit:
+            raise HTTPException(status_code=400, detail=f"代码库环境约定 {key} 过长（>{limit} 字符）")
+        out[key] = s
+    return out
 
 
 
@@ -215,6 +241,21 @@ async def list_codebases(requirement_id: str):
     return {"codebases": cbs}
 
 
+@router.get("/api/requirements/{requirement_id}/codebases/env-preview")
+async def preview_codebase_env(
+    requirement_id: str,
+    local_path: str = "",
+    verify: str = "",
+    needs: str = "",
+    request: Request = None,
+):
+    """构建环境约定的即时预览（绑定编辑表单用）：自动识别工程类型 / 验证命令 / 缺哪些工具。
+
+    只读探测、不执行命令。让「留空会发生什么」在表单里直接可见，而不是靠一段说明文字猜。
+    """
+    await _require_requirement_access(request, requirement_id)
+    from ..runners.runners_verify import preview_build_environment
+    return preview_build_environment(local_path=local_path, verify=verify, needs=needs)
 
 
 def _drop_evidence_index() -> None:
@@ -238,6 +279,7 @@ async def add_codebase(requirement_id: str, req: CodebaseBindingReq, request: Re
     rid = f"requirement_codebases:{uuid.uuid4().hex[:12]}"
     # requirement_id 归一化后入库（与 list_codebase_bindings 的 _norm_mid 同口径），
     # 响应体也返回归一化值，避免调用方拿裸 id 再查询又对不上。
+    env = _env_contract(req)
     data = {
         "requirement_id": state.forge_db._norm_mid(requirement_id),
         "name": (req.name or "").strip() or req.git_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"),
@@ -245,6 +287,7 @@ async def add_codebase(requirement_id: str, req: CodebaseBindingReq, request: Re
         "branch": (req.branch or "").strip(),
         "local_path": (req.local_path or "").strip(),
         "owner": (req.owner or "").strip(),
+        **env,
         "created_at": datetime.now().isoformat(),
     }
     try:
@@ -285,24 +328,50 @@ async def delete_codebase(requirement_id: str, cb_id: str, request: Request = No
 
 
 
+def _same_codebase_id(a: Any, b: Any) -> bool:
+    """比较绑定 id（容忍裸 id 与带 requirement_codebases: 前缀两种写法）。"""
+    sa, sb = str(a or "").strip(), str(b or "").strip()
+    if not sa or not sb:
+        return False
+    return sa == sb or sa.split(":")[-1] == sb.split(":")[-1]
+
+
 @router.put("/api/requirements/{requirement_id}/codebases/{cb_id}")
 async def update_codebase(requirement_id: str, cb_id: str, req: CodebaseBindingReq, request: Request = None):
-    """编辑已绑定的代码库（名称 / git 地址 / 分支 / 本地路径 / 负责人）。
+    """编辑已绑定的代码库（名称 / git 地址 / 分支 / 本地路径 / 负责人 / 构建环境约定）。
 
     git_url 必填（与新增同口径）：把地址改空会让运行期代码库上下文失效，直接拒绝。
-    绑定内容变化同样会触发 stale —— 已执行阶段是基于旧代码库生成的，需重新运行再确认。
+    stale 只由「绑定内容变化」（名称 / git 地址 / 分支 / 本地路径 / 负责人）触发——
+    只改构建环境约定（setup / verify / needs）不影响已生成的研究/方案/设计产出，
+    不该让它们全部作废（2026-12-19 修复：此前无条件标 stale，改一条验证命令就
+    把全部已确认阶段打回待重跑）。
     """
     await _require_requirement_access(request, requirement_id)
     git_url = (req.git_url or "").strip()
     if not git_url:
         raise HTTPException(status_code=400, detail="git_url 不能为空")
+    env = _env_contract(req)
     data = {
         "name": (req.name or "").strip() or git_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git"),
         "git_url": git_url,
         "branch": (req.branch or "").strip(),
         "local_path": (req.local_path or "").strip(),
         "owner": (req.owner or "").strip(),
+        **env,
     }
+    # 先读旧绑定判断「内容字段」是否变化（读不到时保守按变化处理，维持旧行为）
+    existing = None
+    try:
+        for b in await state.forge_db.list_codebase_bindings(requirement_id):
+            if isinstance(b, dict) and _same_codebase_id(b.get("id"), cb_id):
+                existing = b
+                break
+    except Exception as e:
+        logger.warning(f"读取旧代码库绑定失败（{cb_id}），按有变更处理：{e}")
+    content_changed = existing is None or any(
+        str(existing.get(k) or "").strip() != str(data.get(k) or "").strip()
+        for k in ("name", "git_url", "branch", "local_path", "owner")
+    )
     try:
         await state.forge_db.update_codebase_binding(cb_id, data)
     except ValueError as e:
@@ -310,13 +379,16 @@ async def update_codebase(requirement_id: str, cb_id: str, req: CodebaseBindingR
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新代码库绑定失败: {e}")
-    # 代码库绑定变化 → 所有已执行阶段基于旧代码库生成，需重新运行并再次确认
-    _drop_evidence_index()
-    try:
-        marked = await orchestrator.mark_all_stages_stale(requirement_id, "codebase", cb_id)
-        logger.info(f"代码库绑定更新（{cb_id}）：已标记 {marked} 个阶段 stale")
-    except Exception as e:
-        logger.warning(f"标记阶段 stale 失败（代码库绑定更新）：{e}")
+    if content_changed:
+        # 代码库绑定内容变化 → 所有已执行阶段基于旧代码库生成，需重新运行并再次确认
+        _drop_evidence_index()
+        try:
+            marked = await orchestrator.mark_all_stages_stale(requirement_id, "codebase", cb_id)
+            logger.info(f"代码库绑定更新（{cb_id}）：已标记 {marked} 个阶段 stale")
+        except Exception as e:
+            logger.warning(f"标记阶段 stale 失败（代码库绑定更新）：{e}")
+    else:
+        logger.info(f"代码库绑定更新（{cb_id}）：仅构建环境约定变更，不标记阶段 stale")
     # requirement_id 归一化返回，避免调用方拿裸 id 再查询对不上（与 add 一致）
     return {
         "success": True,

@@ -10,12 +10,12 @@ from typing import (
     List,
 )
 from ..stage_constants import (
-    _CONFIRMED_HEADING_RE,
-    _PENDING_HEADING_RE,
     _PENDING_SECTION_RE,
     _PENDING_SUGGEST_RE,
     _PENDING_CONFIRM_RE,
     _PENDING_DECISION_RE,
+    is_confirmed_heading,
+    is_pending_heading,
     normalize_decision_text,
 )
 
@@ -84,10 +84,10 @@ def parse_ledger_status(content: str) -> Dict[str, str]:
         m = _PENDING_SECTION_RE.match(line)
         if m:
             lv, title = len(m.group(1)), m.group(2).strip()
-            if _CONFIRMED_HEADING_RE.search(title):
+            if is_confirmed_heading(title):
                 in_confirmed, level = True, lv
                 continue
-            if _PENDING_HEADING_RE.search(title) or (in_confirmed and lv <= level):
+            if is_pending_heading(title) or (in_confirmed and lv <= level):
                 in_confirmed = False
             continue
         if not in_confirmed:
@@ -160,10 +160,10 @@ def resync_ledger_table(content: str) -> str:
         m = _PENDING_SECTION_RE.match(line)
         if m:
             lv, title = len(m.group(1)), m.group(2).strip()
-            if _CONFIRMED_HEADING_RE.search(title):
+            if is_confirmed_heading(title):
                 in_confirmed, level = True, lv
                 continue
-            if _PENDING_HEADING_RE.search(title) or (in_confirmed and lv <= level):
+            if is_pending_heading(title) or (in_confirmed and lv <= level):
                 in_confirmed = False
             cur_id = ""
             continue

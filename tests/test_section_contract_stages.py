@@ -82,6 +82,11 @@ TEST_OK = """# 自动化测试计划
 ## 执行方式与自动化步骤
 playwright 脚本 /tmp/pay/tests/pay.spec.ts。
 
+## 自动化执行命令
+```
+cd /tmp/pay && npx playwright test   # 预期退出码 0
+```
+
 # 测试执行报告
 
 ## 执行结果

@@ -21,6 +21,7 @@ class FakeAgentDB(AgentRepoMixin):
 
     def __init__(self):
         self.tasks = {}     # rid -> record
+        self.locks = {}     # rid -> record
         self.queries = []
 
     @staticmethod
@@ -56,11 +57,17 @@ class FakeAgentDB(AgentRepoMixin):
                     and r.get("status") in ("claimed", "running")]
         if query.startswith("UPDATE $rid MERGE $patch"):
             rid = self._id_str(params["rid"])
-            rec = self.tasks.get(rid)
+            rec = self.tasks.get(rid) or self.locks.get(rid)
             if rec is None:
                 return []
             rec.update(params.get("patch") or {})
             return [dict(rec)]
+        if query.startswith("UPDATE $target MERGE $patch WHERE id = $target"):
+            for rec in self.locks.values():
+                if rec.get("status") == "active" and rec.get("holder_task_id") == params.get("tid"):
+                    rec.update(params.get("patch") or {})
+                    return [dict(rec)]
+            return []
         return [{"result": []}]
 
 
@@ -133,3 +140,38 @@ async def test_claimed_without_lease_is_not_expired():
     db = FakeAgentDB()
     _add(db, "no-lease", status="running", lease_owner="node_a", lease_expires_at=None)
     assert await db.expire_agent_tasks() == 0
+
+
+async def test_renew_with_active_ids_interrupts_orphans_and_releases_lock():
+    """节点上报活跃清单：只续活任务，遗留任务收敛为 interrupted 并放锁。"""
+    db = FakeAgentDB()
+    old = "2026-01-01T00:00:00"
+    _add(db, "alive", status="running", lease_owner="node_a", lease_expires_at=old)
+    _add(db, "orphan", status="running", lease_owner="node_a", lease_expires_at=old,
+         lock_scope_key="test|cb1")
+    _add(db, "other", status="running", lease_owner="node_b", lease_expires_at=old)
+    db.locks["requirement_locks:l1"] = {
+        "id": "requirement_locks:l1", "requirement_id": "requirements:r1",
+        "status": "active", "holder_task_id": "orphan", "scope_key": "test|cb1"}
+
+    n = await db.renew_agent_lease("node_a", 600, active_task_ids=["alive"])
+    assert n == 1
+    assert db.tasks["agent_tasks:alive"]["lease_expires_at"] > old
+    orphan = db.tasks["agent_tasks:orphan"]
+    assert orphan["status"] == "interrupted" and orphan["outcome"] == "interrupted"
+    assert "failure_reason" not in orphan
+    assert "节点重启" in orphan["reason_detail"]
+    assert db.locks["requirement_locks:l1"]["status"] == "released"
+    assert db.tasks["agent_tasks:other"]["lease_expires_at"] == old
+
+
+async def test_renew_with_empty_active_ids_converges_all_own_tasks():
+    """节点重启启动心跳（活跃清单为空）：本节点所有遗留任务当场收敛。"""
+    db = FakeAgentDB()
+    _add(db, "t1", status="claimed", lease_owner="node_a")
+    _add(db, "t2", status="running", lease_owner="node_a")
+    _add(db, "other", status="running", lease_owner="node_b")
+    assert await db.renew_agent_lease("node_a", 600, active_task_ids=[]) == 0
+    assert db.tasks["agent_tasks:t1"]["status"] == "interrupted"
+    assert db.tasks["agent_tasks:t2"]["status"] == "interrupted"
+    assert db.tasks["agent_tasks:other"]["status"] == "running"

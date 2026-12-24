@@ -10,6 +10,9 @@ P0 已经把「可抄的真引用」放进提示词，本模块负责事后核�
   - `fresh_true`   清单里没有，但**当场在仓库核到**——判真。它暴露的是清单漏收
                    （`fact_miss`），不是产出造假，所以不拦确认，只喂 P2 的扩源指标；
   - `fabricated`   清单没有 + 仓库核不到 + 也没声明「新增」——判假，拦确认；
+  - `external`     清单与仓库都没有定义，但属于外部依赖类（JDK / 第三方库 / 仓库 import
+                   过的内部框架 jar，判据唯一入口 `ledger.evidence.is_external_symbol`）——
+                   本地本就核不到，不判假、不进覆盖率分母；
   - `unverifiable` 任一绑定库没有本地目录 / 索引建不起来 / 清单为空——**不判**。
 
 为什么「核不到但没声明新增」才算假：模型写 `新增 PayNotifyClient.java` 时，那个文件本就不
@@ -21,9 +24,9 @@ P0 已经把「可抄的真引用」放进提示词，本模块负责事后核�
 （`.../OrderService.java` 真、`OrderService.freezeStock()` 假）。所以**类名一律判**：
 `OrderService.freezeStock():88` 这种带行号的成员引用由 `verify_code_lines` 核验「该行附近
 有没有这个符号」，判得动；只写类名不写行号的（`RiskGateService.freeze()`）只能判到**类**
-这一层——仓库里没有这个类就是造假，与 `verify_evidence` 同一口径。类在、成员没核到，
-记 `suspect` 不记 `fabricated`：**没有行号就没有可证伪的锚点**，硬判等于把「我没查到」
-说成「你在编」，模型为了过门禁会给真类配一个假行号——那比现在更糟。`concept` 粒度
+这一层——仓库里没有这个类就是造假，与 `verify_evidence` 同一口径。类在、成员没核到且
+没行号时（P1-④）：非通用成员名回仓库 grep，搜不到判 `fabricated`，搜得到放行；通用方法名
+（get/set/handle 等）搜不到仍记 `suspect`，避免把框架/代理生成的方法误杀。`concept` 粒度
 （plan 常写概念）连类名都不判假，只校路径存在，避免把业务口径的比喻当造假。
 """
 
@@ -36,12 +39,18 @@ from ..ledger.evidence import (
     _normalize,
     _resolve_with_root,
     _roots,
+    is_external_symbol,
+    is_generic_member,
     locate_ref_lines,
+    member_declared_in_repo,
+    member_owner_open,
+    repo_defined_names,
     suggest_paths,
     verify_code_lines,
 )
-from .common import SOURCE_EXTS, extract_new_decls, extract_refs
+from .common import SOURCE_EXTS, extract_refs, new_decl_sets
 from .store import live_facts
+from ..stage_constants import heading_core, is_checklist_heading
 
 # 三态 + 不判（`unverifiable` 只用于 skipped 语义，不会进 fabricated 列表）
 VERDICT_LISTED = "listed"
@@ -52,21 +61,133 @@ VERDICT_UNVERIFIABLE = "unverifiable"
 # 免责遮罩：命中这些词的行**不判**。它们都是模型主动承认「这不是既有代码」的写法——
 # 判它们假等于惩罚诚实，模型下次会删掉标注而不是改掉引用。
 _SELF_DECLARED_RE = re.compile(
-    r"新增|新建|待创建|待新增|新写|待实现|待补充|计划|拟|建议(?:新增|新建|改造)"
+    r"新增|新建|待创建|待新增|新写|待实现|待补充|计划|拟|建议(?:新增|新建)"
     r"|待代码核对|需代码核对|代码待核对|待核对|待确认|待验证|尚未|还没有|不存在")
-# 「待确认事项 / 已确认事项」整章不判：那里的条目本就是悬而未决的说法
-_PENDING_HEADING_RE = re.compile(r"^#{1,6}\s*(?:[^\n]*?)?(?:待确认事项|未决事项|风险与待办|Open Questions)")
-_HEADING_RE = re.compile(r"^(#{1,6})\s+")
+# 注：「建议改造」不再算免责词——改造意味着目标本就存在，写一个仓库里没有的类名
+# 不能靠「建议改造」洗白（P0-① 的用例即「建议改造 XxxGhost …」须判假）。
+# 真正声明为新增 / 诚实标待核对的，仍只遮紧跟其后的那一个标识符 token。
+# 免责词后**紧跟**的具体标识符（路径 / 类名 / 类.成员）：只遮这一个 token。
+# 旧实现命中免责词就整行遮空格——同行里没声明的真/假引用连坐免检，
+# 模型只要在臆造类旁边写「建议改造」就能把整行洗白（P0-① 逃逸通道）。
+_DECL_GAP_RE = re.compile(r"[\s:：`'\"「『（(\[]*")
+_DECL_TOKEN_RE = re.compile(
+    r"(?P<path>[A-Za-z0-9_./\\-]+\.(?:" + "|".join(SOURCE_EXTS) + r")"
+    r"(?:\s*[:：]\s*\d{1,6}(?:\s*[-–~至]\s*\d{1,6})?)?"
+    r"(?:\s*[（(][A-Za-z_][\w.]{0,60}(?:\(\s*\))?[）)])?)"
+    r"|(?P<sym>[A-Z][A-Za-z0-9_]+(?:\.[a-z_][A-Za-z0-9_]*)?(?:\(\s*\))?)",
+    re.I)
+# 同一句声明里逗号 / 顿号 / 「和与及」并列的后续标识符也算已声明
+_DECL_NEXT_RE = re.compile(r"[\s、,，/和与及]*")
+# 「风险与待办 / Open Questions」整章不判：那里的条目本就是悬而未决的说法。
+# 「待确认事项 / 已确认事项」的判定**必须**走 stage_constants 的唯一判据
+# （is_checklist_heading，同 pending / ledger / 待确认章判定同一口径）——2026-12-20 实测：
+# 此处曾自写正则且漏了「已确认事项」，用户确认过的旧待确认项（原文引用了当初模型臆造的
+# `src/main/java/com/pay/AlipayPayCallbackHandler.java:42`）被归并进「## 已确认事项」后
+# 仍被引用门禁判假，**每次带反馈重跑都无法消除**（已确认项由 reconcile 原样回填），
+# 确认被永久卡死。决策留痕章不是本阶段对既有代码的断言，一律不判。
+_OTHER_EXEMPT_TITLE_RE = re.compile(r"风险与待办|Open Questions", re.IGNORECASE)
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 
 
-def mask_exempt_lines(text: str) -> Tuple[str, int]:
-    """把「自我声明为新增/待核对」的行与待确认整章遮成等长空格。
+def _mask_declared_tokens(line: str) -> Tuple[str, int, List[str]]:
+    """把一行里「免责词后紧跟的标识符 token」遮成等长空格，其余原样保留。
 
-    等长遮罩（而不是删除）是为了让 `extract_refs` 抽到的偏移量仍与原文一致——
-    反馈块要按原行号回指「你正文第几行」。返回 `(遮罩后正文, 被遮行数)`。
+    返回 `(处理后行, 遮掉的 token 数, token 列表)`。等长遮罩保证 `extract_refs`
+    抽到的偏移仍指向原文行号；只遮 token 而不是整行，才能让同行**未声明**的引用
+    继续进入判定（P0-①）。
     """
+    if not line or not _SELF_DECLARED_RE.search(line):
+        return line, 0, []
+    chars = list(line)
+    tokens: List[str] = []
+    n = len(line)
+    for m in _SELF_DECLARED_RE.finditer(line):
+        pos = m.end()
+        while pos < n:
+            gap = _DECL_GAP_RE.match(line, pos)
+            pos = gap.end() if gap else pos
+            tok = _DECL_TOKEN_RE.match(line, pos)
+            if not tok:
+                break
+            start, end = tok.span()
+            if not line[start:end].strip():
+                break
+            for i in range(start, end):
+                chars[i] = " "
+            tokens.append(line[start:end].strip())
+            pos = end
+            sep = _DECL_NEXT_RE.match(line, pos)
+            if not sep or sep.end() == pos:
+                break
+            pos = sep.end()
+    if not tokens:
+        return line, 0, []
+    return "".join(chars), len(tokens), tokens
+
+
+def _mask_sections_detailed(text: str,
+                            line_re: Optional[re.Pattern] = None
+                            ) -> Tuple[str, int, List[str]]:
     lines = (text or "").split("\n")
     masked = 0
+    in_pending = False
+    pending_level = 0
+    out: List[str] = []
+    tokens: List[str] = []
+    for ln in lines:
+        m = _HEADING_RE.match(ln)
+        if m:
+            level = len(m.group(1))
+            title = m.group(2).strip()
+            if in_pending and level <= pending_level:
+                in_pending = False
+            if is_checklist_heading(title) or _OTHER_EXEMPT_TITLE_RE.search(heading_core(title)):
+                in_pending = True
+                pending_level = level
+        if in_pending:
+            out.append(" " * len(ln))
+            masked += 1
+        elif line_re is not None and line_re.search(ln):
+            new_ln, cnt, toks = _mask_declared_tokens(ln)
+            if cnt:
+                out.append(new_ln)
+                masked += 1
+                tokens.extend(toks)
+            else:
+                out.append(ln)
+        else:
+            out.append(ln)
+    return "\n".join(out), masked, tokens
+
+
+def _mask_sections(text: str, line_re: Optional[re.Pattern] = None) -> Tuple[str, int]:
+    """把整章豁免区（待确认 / 已确认 / 风险与待办）遮成等长空格；`line_re` 命中行
+    只遮免责词后紧跟的标识符 token（不是整行）。
+
+    等长遮罩（而不是删除）是为了让 `extract_refs` 抽到的偏移量仍与原文一致——
+    反馈块要按原行号回指「你正文第几行」。返回 `(遮罩后正文, 被处理行数)`。
+    """
+    masked, n, _ = _mask_sections_detailed(text, line_re)
+    return masked, n
+
+
+def mask_decision_sections(text: str) -> str:
+    """只遮决策留痕章（待确认 / 已确认 / 风险与待办），供形态层（cites.py）共用。
+
+    形态层与真伪层必须同一豁免边界：否则同一段「已确认事项」在真伪层被放过、在形态层
+    仍被当正文引用报 `file_missing` / `no_line`，确认照样被卡死。
+    """
+    return _mask_sections(text)[0]
+
+
+def _decision_section_text(text: str) -> str:
+    """只保留决策留痕章（待确认 / 已确认 / 风险与待办）的行，其余置空。
+
+    主判定仍对整章做遮罩（红线 1：已确认项由 reconcile 原样回填，不能让旧引用阻塞确认）；
+    但遮罩不等于静默忽略——本函数把章内原文抽出来，专门做「历史引用」的存在性提示
+    （只记 suspect / fact_miss，不进 fabricated，见 `_collect_decision_notes`）。
+    """
+    lines = (text or "").split("\n")
     in_pending = False
     pending_level = 0
     out: List[str] = []
@@ -74,17 +195,19 @@ def mask_exempt_lines(text: str) -> Tuple[str, int]:
         m = _HEADING_RE.match(ln)
         if m:
             level = len(m.group(1))
+            title = m.group(2).strip()
             if in_pending and level <= pending_level:
                 in_pending = False
-            if _PENDING_HEADING_RE.match(ln):
+            if is_checklist_heading(title) or _OTHER_EXEMPT_TITLE_RE.search(heading_core(title)):
                 in_pending = True
                 pending_level = level
-        if _SELF_DECLARED_RE.search(ln) or in_pending:
-            out.append(" " * len(ln))
-            masked += 1
-        else:
-            out.append(ln)
-    return "\n".join(out), masked
+        out.append(ln if in_pending else "")
+    return "\n".join(out)
+
+
+def mask_exempt_lines(text: str) -> Tuple[str, int]:
+    """遮掉「自我声明为新增/待核对」的行与整章决策留痕区，返回 `(遮罩后正文, 被遮行数)`。"""
+    return _mask_sections(text, _SELF_DECLARED_RE)
 
 
 def _norm_rel(p: str) -> str:
@@ -125,7 +248,9 @@ def _split_symbol(sym: str) -> Tuple[str, str]:
         parts = parts[:-1]
     if not parts or not parts[0][:1].isupper():
         return "", ""
-    return parts[0].lower(), (parts[-1].lower() if len(parts) > 1 else "")
+    # 类名转小写（与 fact_classes / fact_symbols 的归一口径一致）；成员保留原大小写，
+    # 供仓库 grep / 通用名判定用（`saveAfterSaleLack` 与 `saveaftersalelack` 不同）。
+    return parts[0].lower(), (parts[-1] if len(parts) > 1 else "")
 
 
 def _merge_symbol_refs(cands: List[Dict[str, Any]],
@@ -166,6 +291,28 @@ def _merge_symbol_refs(cands: List[Dict[str, Any]],
         return bool(e.get("line")) or bool(_split_symbol(str(e.get("symbol") or ""))[1])
 
     return [e for e in out if _keep(e)]
+
+
+def _member_verdict(member: str, cls: str, roots: List[Any],
+                    fact_symbols: Set[str], granularity: str) -> Tuple[str, str]:
+    """类已核到、成员没核到时的细分（P1-④）。返回 `(status, detail)`。
+
+    - `ok`：成员已在清单核到 / 回仓库 grep 到了 —— 正常放行；
+    - `generic`：通用方法名（get/set/handle 等）未搜到 —— 只记 suspect，防误杀；
+    - `open`：非通用名没搜到，但 owner 用 Lombok 等注解处理器或声明了继承 ——
+      成员可能由编译期生成 / 藏在依赖 jar 里，源码查不到不等于臆造，降级 suspect；
+    - `missing`：非通用名、owner 封闭且绑定仓库源码里搜不到 —— 判 fabricated。
+    """
+    if granularity != "symbol" or not member or member.lower() in fact_symbols:
+        return "ok", ""
+    if is_generic_member(member):
+        return "generic", ""
+    if member_declared_in_repo(member, roots, owner=cls):
+        return "ok", ""
+    opened = member_owner_open(cls, roots)
+    if opened:
+        return "open", opened
+    return "missing", ""
 
 
 def _stems(roots: List[Any]) -> Set[str]:
@@ -214,6 +361,79 @@ def path_miss_reason(as_written: str, bases: Dict[str, int]) -> str:
     return "路径在绑定的代码库中不存在"
 
 
+def _collect_decision_notes(res: Dict[str, Any], counts: Dict[str, int],
+                            body: str, roots: List[Any], local_names: Set[str],
+                            by_path: Dict[str, Dict[str, Any]],
+                            fact_classes: Set[str], fact_symbols: Set[str],
+                            declared_new: Set[str], declared_new_cls: Set[str]) -> None:
+    """P0-②：决策留痕章里的代码引用不做**阻断**判定，但不能静默忽略。
+
+    已确认项会由 reconcile 原样回填，判定若照常拦（fabricated / cites）会让确认永久
+    卡死（红线 1）；可若整章彻底不看，模型把臆造类塞进 `- [ ]` 待确认项就能绕过门禁。
+    折中口径：章内引用走「历史引用」提示通道——仓库核不到的只记 `suspect`
+    （带 `historical: True`），可行但不在事实清单里的记 `fact_miss`，**绝不进 fabricated**。
+    """
+    text = _decision_section_text(body)
+    if not text.strip():
+        return
+    seen: Set[Any] = set()
+    for c in extract_refs(text):
+        path = _norm_rel(c.get("path") or "")
+        sym = str(c.get("symbol") or "").strip()
+        line = c.get("line")
+        if path:
+            if path in declared_new or (
+                    path.rsplit("/", 1)[-1].rsplit(".", 1)[0] in declared_new_cls):
+                continue
+            base = path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            if by_path.get(path) is not None:
+                if base:
+                    seen.add(("cls", base.lower()))
+                continue
+            fp, _root = _resolve_with_root(path, roots)
+            if fp is not None:
+                if base:
+                    seen.add(("cls", base.lower()))
+                continue
+            key = ("path", path.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            if base:
+                seen.add(("cls", base.lower()))
+            counts["suspect"] += 1
+            res["suspect"].append({
+                "token": c.get("token") or path, "path": path, "line": line,
+                "symbol": sym, "historical": True,
+                "reason": "历史引用（决策留痕章）：路径在绑定的代码库中不存在，"
+                          "仅提示不拦确认"})
+            continue
+        cls, member = _split_symbol(sym)
+        if not cls or cls in declared_new_cls:
+            continue
+        if is_external_symbol(sym, roots):
+            continue        # 外部依赖（任意语言 stdlib / 第三方包）：本地无定义，不报「不存在」
+        if ("cls", cls) in seen:
+            continue
+        if cls in fact_classes or cls in local_names:
+            seen.add(("cls", cls))
+            if member and member.lower() not in fact_symbols:
+                counts["suspect"] += 1
+                res["suspect"].append({
+                    "token": c.get("token") or sym, "path": "", "line": line,
+                    "symbol": sym, "historical": True,
+                    "reason": "历史引用（决策留痕章）：类在仓库中存在，但成员未核到，"
+                              "仅提示不拦确认"})
+            continue
+        seen.add(("cls", cls))
+        counts["suspect"] += 1
+        res["suspect"].append({
+            "token": c.get("token") or sym, "path": "", "line": line,
+            "symbol": sym, "historical": True,
+            "reason": f"历史引用（决策留痕章）：类名 {sym.split('.')[0]} "
+                      "在绑定的代码库中不存在，仅提示不拦确认"})
+
+
 def verify_doc_references(text: str,
                           bindings: List[Dict[str, Any]],
                           facts: List[Dict[str, Any]],
@@ -223,18 +443,20 @@ def verify_doc_references(text: str,
                           max_flag: int = 12) -> Dict[str, Any]:
     """判定产出正文里的代码引用。返回结构化结论，**从不抛异常**（读不到仓库只是不判）。
 
-    `{checked, verdict, skipped, counts, fabricated, fact_miss, suspect, coverage, total}`：
+    `{checked, verdict, skipped, counts, fabricated, fact_miss, suspect, external, coverage, total}`：
     - `checked=False` 时 `skipped` 说明原因（`no_text` / `no_repo` / `empty_facts`），
       调用方据此**不拦确认**——宁可不判，不可误杀；
     - `fabricated` 是判假明细（`{token, path, line, symbol, reason, suggest}`）；
     - `fact_miss` 是「仓库核到但清单没有」→ 清单漏收，喂扩源，不算造假；
+    - `external` 是「清单与仓库都没有定义，但属于外部依赖类（JDK / 第三方 / 内部框架 jar）」
+      → 本地本就核不到，不判假、不进覆盖率分母；
     - `coverage = listed / (listed + fresh_true + fabricated)`：清单到底有没有在起作用。
     """
     counts = {VERDICT_LISTED: 0, VERDICT_TRUE: 0, VERDICT_FABRICATED: 0,
-              "suspect": 0, "exempt": 0}
+              "suspect": 0, "exempt": 0, "external": 0}
     res: Dict[str, Any] = {"checked": False, "verdict": VERDICT_UNVERIFIABLE,
                            "skipped": "", "counts": counts, "fabricated": [],
-                           "fact_miss": [], "suspect": [], "coverage": None,
+                           "fact_miss": [], "suspect": [], "external": [], "coverage": None,
                            "total": 0, "masked_lines": 0}
 
     binds = [b for b in (bindings or []) if b]
@@ -262,28 +484,52 @@ def verify_doc_references(text: str,
         res["skipped"] = "no_text"
         return res
 
-    masked, masked_lines = mask_exempt_lines(body)
+    masked, masked_lines, exempt_tokens = _mask_sections_detailed(body, _SELF_DECLARED_RE)
     res["masked_lines"] = masked_lines
     by_path = _fact_index(live, codebase_id)
     stems = _stems(roots)
-    bases = basename_counts(roots)      # 只为「省略号歧义」这句措辞，不参与判据
+    # 本地符号存在性的完整口径：文件名词干 + 源码里真实定义的类型/函数名。后者补的是
+    # 「类名不等于文件名」的语言（Python `pay_service.py` 里的 `PayService`、TS 一个
+    # 文件多个 export、Go 同包多文件）——只按词干判会把真类误杀成臆造。
+    local_names = stems | repo_defined_names(roots)
+    bases = basename_counts(roots)      # 「省略号歧义」措辞 + 同名类歧义判据
+    # 按文件名词干统计同名源码文件数（小写）：>1 说明光写类名无法唯一定位（P1-③）
+    stem_counts: Dict[str, int] = {}
+    for _name, _cnt in bases.items():
+        _stem, _dot, _ext = _name.rpartition(".")
+        if _dot and _ext.lower() in SOURCE_EXTS:
+            stem_counts[_stem] = stem_counts.get(_stem, 0) + _cnt
     # 清单里出现过的类名 = 清单文件的文件名干。纯类名引用靠它区分「抄自清单」与
     # 「自己 grep 到的真类」——前者不计任何异常，后者是清单漏收（`fact_miss`）。
-    fact_classes = {p.rsplit("/", 1)[-1].rsplit(".", 1)[0] for p in by_path} - {""}
+    # 清单里出现过的类名 = 清单文件的文件名干。纯类名引用靠它区分「抄自清单」与
+    # 「自己 grep 到的真类」——前者不计任何异常，后者是清单漏收（`fact_miss`）。
+    # 同时记录同名类在清单里出现几次：仓库跨包同名（>1）时，若清单里恰好只有一条
+    # 同名条目，清单本身已把类唯一定位，沿用旧口径放行（防多模块仓库纯类名全降 suspect）。
+    fact_stem_counts: Dict[str, int] = {}
+    for _p in by_path:
+        _stem = _p.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if _stem:
+            fact_stem_counts[_stem] = fact_stem_counts.get(_stem, 0) + 1
+    fact_classes = set(fact_stem_counts)
     fact_symbols: Set[str] = set()
     for row in by_path.values():
         fact_symbols |= row["symbols"]
 
-    # ④ 层「上游声明为新增」的目标：本产出没有的声明也算（new_decls 由来源产出折来）
+    # ④ 层「上游声明为新增」的目标：本产出声明的新增文件 / 类也算（new_decls 由来源产出折来）。
     # 从**未遮罩**的正文里抽：遮罩正好把「新增 X.java」这些行抹平，若拿遮罩后文本抽，
     # `exempt` 永远是 0——门禁虽然不判它，反馈里却报不出「这几条是你声明过新增的」。
-    # `_NEW_DECL_RE` 要求声明与路径同现，所以抽到的每条本身就是正文里的引用，直接计数；
-    # 正文别处再**不带声明地**引用同一个路径时走循环里的免责分支，不重复计。
-    declared_new = {_norm_rel(p) for p in (extract_new_decls(body) or [])} - {""}
-    counts["exempt"] = len(declared_new)
+    # 抽取口径与形态层（cites.py）共用 `common.new_decl_sets`：设计稿把新增文件写成
+    # `**新增响应 VO**：path（新增）` / `path —— 新增…（新增）` / `改动：[新建独立文件]`，
+    # 旧 `extract_new_decls` 只认「新增+紧邻路径」，这些规范写法全漏（2026-12-20 实测：
+    # 设计稿 `TripleMchParamPageVO.java` 被真伪层判路径不存在、形态层判缺行号）。
+    declared_new, declared_new_cls = new_decl_sets(body)
+    counts["exempt"] = max(len(declared_new), len(exempt_tokens))
 
     cands = extract_refs(masked)
     res["total"] = len(cands)
+    _collect_decision_notes(res, counts, body, roots, local_names, by_path,
+                            fact_classes, fact_symbols, declared_new,
+                            declared_new_cls)
     if not cands:
         res["checked"] = True
         res["verdict"] = "none"
@@ -298,13 +544,17 @@ def verify_doc_references(text: str,
     bad_lines = {x["token"]: x["reason"] for x in
                  (verify_code_lines(line_tokens, binds, require_lines=True).get("bad") or [])}
 
+    # 同一类名可能在正文里先以路径形态、再以 `Class.member()` 形态出现：路径那条已判假时
+    # 不要再为成员重复记一次（`_merge_symbol_refs` 只合并无路径候选，不跨路径）
+    fake_classes: Set[str] = set()
     for c in judged_cands:
         path = _norm_rel(c.get("path") or "")
         as_written = str(c.get("path") or "").strip() or path
         sym = str(c.get("symbol") or "").strip()
         line = c.get("line")
-        if path and path in declared_new:
-            continue        # 作者自己声明过新增，免责计数已在上面记过
+        if path and (path in declared_new or
+                     path.rsplit("/", 1)[-1].rsplit(".", 1)[0] in declared_new_cls):
+            continue        # 作者自己声明过新增（按路径或按类名），免责计数已在上面记过
         if path:
             row = by_path.get(path)
             if row is None:
@@ -312,12 +562,14 @@ def verify_doc_references(text: str,
                 if fp is None:
                     _flag_fabricated(res, counts, c, as_written, sym, line,
                                      path_miss_reason(as_written, bases))
+                    fake_classes.add(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
                     continue
                 # 仓库有、清单没有：路径为真。行号再单独核一次
                 real = _real_rel(fp, root)
                 if line and bad_lines.get(c["token"]):
                     _flag_fabricated(res, counts, c, real, sym, line,
                                      bad_lines[c["token"]])
+                    fake_classes.add(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
                     continue
                 counts[VERDICT_TRUE] += 1
                 res["fact_miss"].append({"token": c["token"], "path": real,
@@ -330,6 +582,7 @@ def verify_doc_references(text: str,
                     _flag_fabricated(res, counts, c, as_written, sym, line,
                                      bad_lines[c["token"]],
                                      {"fact_lines": sorted(row["lines"])[:6]})
+                    fake_classes.add(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
                     continue
                 counts[VERDICT_TRUE] += 1
                 res["fact_miss"].append({"token": c["token"], "path": path, "line": line,
@@ -342,6 +595,17 @@ def verify_doc_references(text: str,
         cls, member = _split_symbol(sym)
         if not cls:
             continue
+        if cls in declared_new_cls:
+            continue        # 本文已声明为新增的类，按纯类名提及不判假
+        if cls not in fact_classes and cls not in local_names and is_external_symbol(sym, roots):
+            # 外部依赖（任意语言的 stdlib / 第三方包 / 内部框架 jar）：本地仓库本就没有定义
+            # （清单和仓库都核不到），也没有可核的源码行号/成员；不计 fabricated，也不进
+            # 覆盖率分母。必须先确认「本地确实没有」：仓库里真有同名类/定义时照常按既有判定走。
+            counts["external"] += 1
+            res["external"].append({
+                "token": c.get("token") or sym, "path": "", "line": line, "symbol": sym,
+                "reason": "外部依赖（stdlib / 第三方包 / 内部框架）：本地仓库无定义，不判臆造"})
+            continue
         if line and bad_lines.get(c["token"]):
             # 光类名带行号（`AfterSaleNotifyReqDto:42`）：行号本身就是可证伪锚点，先按行号定罪
             _flag_fabricated(res, counts, c, "", sym, line, bad_lines[c["token"]])
@@ -349,23 +613,57 @@ def verify_doc_references(text: str,
         if c.get("covered"):
             # 该类名正文里已按**路径**判过一次，不再计一次类级结论；这里只补路径
             # 引用没声明的成员（`OrderService.java:5` 证明文件真，`freeze()` 仍须另核）
-            if member and member not in fact_symbols and granularity == "symbol":
+            if cls in fake_classes:
+                continue
+            _mv, _mv_detail = _member_verdict(member, cls, roots, fact_symbols, granularity)
+            if _mv == "missing":
+                _flag_fabricated(res, counts, c, "", sym, line,
+                                 f"类 {cls} 已核到，但成员 {member} 在绑定代码库中不存在")
+                fake_classes.add(cls)
+            elif _mv in ("generic", "open"):
                 counts["suspect"] += 1
-                res["suspect"].append({"token": c["token"], "path": "", "line": line,
-                                       "symbol": sym,
-                                       "reason": "类已按路径核到，但该成员未在清单/行号上核验——"
-                                                 "引用它时须自行给出真实行号"})
+                res["suspect"].append({
+                    "token": c["token"], "path": "", "line": line, "symbol": sym,
+                    "reason": ("类已按路径核到，但该成员未在清单/行号上核验——"
+                               "引用它时须自行给出真实行号")
+                    if _mv == "generic" else
+                    (f"类已按路径核到，但成员 {member} 源码未核到（{_mv_detail}），"
+                     "无法证伪——仅提示，引用它时请补真实行号")})
             continue
         in_facts = cls in fact_classes
-        if not in_facts and cls not in stems:
+        if not in_facts and cls not in local_names:
             if granularity != "symbol":
                 # concept 粒度只校路径存在性：规划阶段写概念名不该被按符号定罪
                 counts["suspect"] += 1
                 res["suspect"].append({"token": c["token"], "path": "", "symbol": sym,
                                        "reason": "无路径且清单/仓库都核不到（concept 粒度不判假）"})
                 continue
+            _flag_fabricated(
+                res, counts, c, "", sym, line,
+                f"类名 {sym.split('.')[0]} 在绑定的代码库中不存在"
+                "（若为拟新建类，请写明「新增 Xxx类」；若为改造既有类，请改用仓库中真实存在的类名）")
+            fake_classes.add(cls)
+            continue
+        # P1-③：仓库里存在同名文件，但同名文件 >1（跨包重名）——光写类名定位不到唯一实现，
+        # 不能按 listed / fresh_true 放行；降级为 suspect 并提示补完整相对路径（路径+行号）。
+        # 唯一同名维持原口径，避免误杀合法纯类名提及。
+        _hits = stem_counts.get(cls, 0)
+        # 清单里恰好只有一条同名条目时，引用的就是这个被清单核过的类——多模块仓库
+        # 另有一个同名文件不构成歧义，不降级（否则多模块常见纯类名提及全变 suspect）。
+        if _hits > 1 and fact_stem_counts.get(cls, 0) != 1:
+            counts["suspect"] += 1
+            res["suspect"].append({
+                "token": c["token"], "path": "", "line": line, "symbol": sym,
+                "reason": f"仓库有 {_hits} 个同名类 {sym.split('.')[0]}，无法唯一定位"
+                          "——请改写为「完整相对路径:行号」"})
+            continue
+        _mv, _mv_detail = _member_verdict(member, cls, roots, fact_symbols, granularity)
+        if _mv == "missing":
+            # P1-④：真类 + 假方法且无行号 —— 旧实现只记 suspect 放行；回仓库 grep 不到
+            # 非通用成员名即判假（行号存在时上面的 bad_lines 早已覆盖这一形态）。
             _flag_fabricated(res, counts, c, "", sym, line,
-                             f"类名 {sym.split('.')[0]} 在绑定的代码库中不存在")
+                             f"类 {cls} 在仓库中核到，但成员 {member} 在绑定代码库中不存在")
+            fake_classes.add(cls)
             continue
         if not in_facts:
             counts[VERDICT_TRUE] += 1
@@ -374,12 +672,16 @@ def verify_doc_references(text: str,
                                      "reason": "仓库里能按文件名核到，但清单没收录该类"})
         else:
             counts[VERDICT_LISTED] += 1
-        if member and member not in fact_symbols and granularity == "symbol":
-            # 类真、成员没核到：无行号即无可证伪锚点，只提示不拦（见模块 docstring）
+        if _mv in ("generic", "open"):
+            # 通用方法名未搜到 / owner 归属开放（Lombok 生成、继承父类）：无行号即无
+            # 可证伪锚点，只提示不拦（误杀保护，见模块 docstring）
             counts["suspect"] += 1
-            res["suspect"].append({"token": c["token"], "path": "", "line": line,
-                                   "symbol": sym,
-                                   "reason": "类核到了，但成员未在清单/行号上核验——引用它时须自行给出真实行号"})
+            res["suspect"].append({
+                "token": c["token"], "path": "", "line": line, "symbol": sym,
+                "reason": ("类核到了，但成员未在清单/行号上核验——引用它时须自行给出真实行号")
+                if _mv == "generic" else
+                (f"类 {cls} 核到了，但成员 {member} 源码未核到（{_mv_detail}），"
+                 "无法证伪——仅提示，引用它时请补真实行号")})
 
     res["checked"] = True
     judged = counts[VERDICT_LISTED] + counts[VERDICT_TRUE] + counts[VERDICT_FABRICATED]
@@ -397,6 +699,8 @@ def verify_doc_references(text: str,
         res["fact_miss"] = res["fact_miss"][:max_flag]
     if max_flag and len(res["suspect"]) > max_flag:
         res["suspect"] = res["suspect"][:max_flag]
+    if max_flag and len(res["external"]) > max_flag:
+        res["external"] = res["external"][:max_flag]
     return res
 
 
@@ -453,5 +757,5 @@ def attach_suggestions(res: Dict[str, Any], bindings: List[Dict[str, Any]],
 
 
 __all__ = ["verify_doc_references", "attach_suggestions", "mask_exempt_lines",
-           "basename_counts", "path_miss_reason",
+           "mask_decision_sections", "basename_counts", "path_miss_reason",
            "VERDICT_LISTED", "VERDICT_TRUE", "VERDICT_FABRICATED", "VERDICT_UNVERIFIABLE"]

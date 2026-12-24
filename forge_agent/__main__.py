@@ -13,6 +13,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from typing import Optional
 
 from .client import AgentClient, AgentHttpError
 from .config import NodeConfig, NodeConfigError
@@ -35,10 +36,13 @@ class _FatalNodeError(RuntimeError):
 
 
 async def _run_heartbeat_watch(cfg: NodeConfig, client: AgentClient,
-                               running: "asyncio.Task", task_id: str) -> None:
+                               running: "asyncio.Task", task_id: str,
+                               active_tasks: set) -> None:
     """执行期心跳 + 反向取消看守。
 
     ① 续租：运行期间没有心跳，租约到期会被服务端判失联（interrupted）；
+       心跳上报 `active_task_ids`（本进程真正在跑的任务），避免节点重启后
+       服务端继续替死掉的协程续租；
     ② 取消：心跳响应带 cancelled_tasks（服务端已作废且未回执的任务）——命中当前
        任务就回执并 cancel 本地执行（LLM 子进程随 asyncio 取消链终止），
        结果不再落库（服务端已用占位 execution_id 走幂等丢弃）。
@@ -46,7 +50,8 @@ async def _run_heartbeat_watch(cfg: NodeConfig, client: AgentClient,
     while True:
         await asyncio.sleep(_RUN_HEARTBEAT_INTERVAL)
         try:
-            resp = await client.heartbeat(client.capabilities(cfg.repos))
+            resp = await client.heartbeat(client.capabilities(cfg.repos),
+                                          sorted(active_tasks))
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - 心跳失败不中断执行
@@ -102,15 +107,18 @@ async def _resend_loop(cfg: NodeConfig) -> None:
         await asyncio.sleep(_RESEND_INTERVAL)
 
 
-async def _run_one(cfg: NodeConfig, wait: int, *, resend: bool = True) -> bool:
+async def _run_one(cfg: NodeConfig, wait: int, *, resend: bool = True,
+                   active_tasks: Optional[set] = None) -> bool:
     """心跳 → 认领 → 执行 → 提交。返回是否真的干了一件活。
 
     `resend=False` 供并发 worker 使用：补发由 `_resend_loop` 独占，
     否则 N 路 worker 会同时对同一批 outbox 文件发起上传。
+    `active_tasks` 是本进程共享的「真正在跑」任务集合，所有心跳据此上报。
     """
+    active = active_tasks if active_tasks is not None else set()
     async with AgentClient(cfg.server, cfg.token, cfg.node_id) as client:
         try:
-            await client.heartbeat(client.capabilities(cfg.repos))
+            await client.heartbeat(client.capabilities(cfg.repos), sorted(active))
         except Exception as e:
             # 心跳失败不阻断执行：可能只是服务端短暂抖动，任务仍然可以领
             logger.warning("心跳失败（继续尝试拉任务）: %s", e)
@@ -123,37 +131,42 @@ async def _run_one(cfg: NodeConfig, wait: int, *, resend: bool = True) -> bool:
             return False
 
         task_id = task.get("task_id") or ""
-        logger.info("认领任务 %s type=%s stage=%s requirement=%s",
-                    task_id, task.get("type"), task.get("stage"), task.get("requirement_id"))
-        # 执行 + 运行期心跳看守：run_task 放进独立 Task，看守循环负责续租与
-        # 反向取消（收到取消信号 → cancel 本地执行）。
-        run_t = asyncio.create_task(run_task(cfg, client, task))
-        hb_t = asyncio.create_task(
-            _run_heartbeat_watch(cfg, client, run_t, task_id))
+        active.add(task_id)
         try:
-            payload = await run_t
-        except asyncio.CancelledError:
-            # 取消路径：服务端在 cancel 时已把任务置终态（占位 execution_id），
-            # 本地结果不再提交；worker 继续下一轮，不做整机退出。
-            logger.warning("任务 %s 已被取消，本地执行终止（结果不落库）", task_id)
+            logger.info("认领任务 %s type=%s stage=%s requirement=%s",
+                        task_id, task.get("type"), task.get("stage"), task.get("requirement_id"))
+            # 执行 + 运行期心跳看守：run_task 放进独立 Task，看守循环负责续租与
+            # 反向取消（收到取消信号 → cancel 本地执行）。
+            run_t = asyncio.create_task(run_task(cfg, client, task))
+            hb_t = asyncio.create_task(
+                _run_heartbeat_watch(cfg, client, run_t, task_id, active))
+            try:
+                payload = await run_t
+            except asyncio.CancelledError:
+                # 取消路径：服务端在 cancel 时已把任务置终态（占位 execution_id），
+                # 本地结果不再提交；worker 继续下一轮，不做整机退出。
+                logger.warning("任务 %s 已被取消，本地执行终止（结果不落库）", task_id)
+                return True
+            finally:
+                hb_t.cancel()
+                try:
+                    await hb_t
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            logger.info("任务 %s 执行结束：outcome=%s（写回 %s）",
+                        task_id, payload.get("outcome"),
+                        {k: v for k, v in (payload.get("writes") or {}).items() if v})
+
+            try:
+                out = await submit_result(client, task_id, payload)
+                logger.info("结果已提交：%s", out)
+            except Exception as e:
+                # 结果已在 outbox 落盘：这里不是「执行失败」，是「还没送到」
+                logger.error("结果上传失败，已落盘待重传（不代表执行失败）：%s", e)
             return True
         finally:
-            hb_t.cancel()
-            try:
-                await hb_t
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-        logger.info("任务 %s 执行结束：outcome=%s（写回 %s）",
-                    task_id, payload.get("outcome"),
-                    {k: v for k, v in (payload.get("writes") or {}).items() if v})
-
-        try:
-            out = await submit_result(client, task_id, payload)
-            logger.info("结果已提交：%s", out)
-        except Exception as e:
-            # 结果已在 outbox 落盘：这里不是「执行失败」，是「还没送到」
-            logger.error("结果上传失败，已落盘待重传（不代表执行失败）：%s", e)
-        return True
+            # 结果提交完成（或本地取消/异常）后才从活跃清单移除：提交期间仍须续租
+            active.discard(task_id)
 
 
 async def _run_task_by_id(cfg: NodeConfig, task_id: str) -> int:
@@ -178,7 +191,7 @@ async def _run_task_by_id(cfg: NodeConfig, task_id: str) -> int:
         return 0
 
 
-async def _worker(cfg: NodeConfig, wait: int, idx: int) -> None:
+async def _worker(cfg: NodeConfig, wait: int, idx: int, active_tasks: set) -> None:
     """一路「认领 → 执行 → 提交」循环。多路并发 = 阶段级并行在本机真正落地。
 
     单循环时 `await run_task` 会把整段执行占住，第二个任务只能等第一个跑完——
@@ -186,7 +199,7 @@ async def _worker(cfg: NodeConfig, wait: int, idx: int) -> None:
     """
     while True:
         try:
-            did = await _run_one(cfg, wait, resend=False)
+            did = await _run_one(cfg, wait, resend=False, active_tasks=active_tasks)
         except AgentHttpError as e:
             if e.status in (401, 403):
                 logger.error("节点鉴权失败（令牌被吊销？）：%s", e)
@@ -207,10 +220,19 @@ async def _worker(cfg: NodeConfig, wait: int, idx: int) -> None:
 async def _serve(cfg: NodeConfig, wait: int) -> int:
     n = max(1, int(getattr(cfg, "max_parallel", 1) or 1))
     logger.info("forge-agent 启动（%s，并发 %d）", cfg.describe(), n)
+    active_tasks: set = set()
+    # 启动即报空清单：上一轮进程留下的 running 任务与需求锁当场收敛，
+    # 不必等心跳/租约超时（进程退出即 interrupted，不假装能续跑）。
+    try:
+        async with AgentClient(cfg.server, cfg.token, cfg.node_id) as client:
+            await client.heartbeat(client.capabilities(cfg.repos), [])
+            logger.info("启动心跳已收敛本节点遗留任务（活跃任务 0 条）")
+    except Exception as e:  # noqa: BLE001 - 服务端短暂抖动不阻断节点启动
+        logger.warning("启动心跳失败（后续心跳继续尝试收敛）: %s", e)
     try:
         await asyncio.gather(
             _resend_loop(cfg),
-            *(_worker(cfg, wait, i) for i in range(n)),
+            *(_worker(cfg, wait, i, active_tasks) for i in range(n)),
         )
     except _FatalNodeError:
         return 1

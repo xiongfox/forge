@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, FileText, ImageOff, Link2, Loader2 } from "lucide-react";
+import { Check, ChevronRight, FileText, ImageOff, Link2, Loader2 } from "lucide-react";
 import { cn } from "../lib/utils";
 import { segmentPending, type PendingSectionSegment } from "../lib/pendingDisplay";
 import { buildMermaidBlockMap } from "../lib/mermaidDoc";
@@ -321,8 +321,10 @@ export const MarkdownView = memo(function MarkdownView({
       <PendingSectionView
         key={idx}
         seg={seg}
-        pendingItems={mode === "pending" ? pendingItems : undefined}
-        confirmedItems={mode === "confirmed" ? confirmedItems : undefined}
+        // 两端列表都传入：互斥兜底需要「另一端」的权威文案做反向排除，
+        // 否则后端过滤后空数组回落文档解析时，模型自述条目会再次冒出来。
+        pendingItems={pendingItems}
+        confirmedItems={confirmedItems}
         onAdoptPending={onAdoptPending}
       />,
     );
@@ -346,6 +348,20 @@ export const MarkdownView = memo(function MarkdownView({
   );
 });
 
+// 与后端 stage_constants.normalize_decision_text 同口径（NFKC → CJK 标点统一 → 去空白 → 小写）。
+// 仅用于两区条目互斥比对，不另造一套确认判据——确认状态仍以后端 pending_items 为唯一权威。
+const DECISION_PUNCT_TRANS: Record<string, string> = {
+  "，": ",", "。": ".", "：": ":", "；": ";", "、": ",",
+  "！": "!", "？": "?", "“": '"', "”": '"', "‘": "'", "’": "'",
+  "「": '"', "」": '"', "『": '"', "』": '"',
+  "—": "-", "－": "-", "～": "~", "｜": "|", "　": " ",
+};
+function normalizeDecisionText(s: string): string {
+  return (s || "").normalize("NFKC")
+    .split("").map((ch) => DECISION_PUNCT_TRANS[ch] ?? ch).join("")
+    .replace(/\s+/g, "").toLowerCase();
+}
+
 // 「待确认事项 / 已确认事项」章节：标题 + 分组 + 每条渲染为完整交互卡片
 // （直接复用 PendingItemCard：同时支持「采纳建议」与「自主决策填写意见」两种确认方式，
 //  合并原「正文内联采纳」与「看板下方独立卡片区」两处展示，避免同一批事项重复出现）。
@@ -367,32 +383,60 @@ function PendingSectionView({
   // 批量采纳：把「N 项待确认」从 N 次逐条阅读+点击压缩成一次点击。
   // 只采纳「有建议且不需要用户输入」的项——needs_input 需要用户填真实资料，绝不代劳。
   const [adoptingAll, setAdoptingAll] = useState(false);
+  // 已确认事项常驻几十条决策卡片，占屏远大于待确认区；默认折叠，点标题行展开
+  // （「重新确认」入口仍在展开后的卡片里，不丢功能）。
+  const [confirmedOpen, setConfirmedOpen] = useState(false);
   const resolvedMode: "pending" | "confirmed" = mode || seg?.mode || "pending";
-  const title = resolvedMode === "pending" ? "待确认事项" : "已确认事项";
+  const isConfirmed = resolvedMode === "confirmed";
+  const title = isConfirmed ? "已确认事项" : "待确认事项";
   // 组装分组：优先用后端权威列表；后端列表为空（如阶段内容暂未就绪 / 解析遗漏）时，
   // 回落到章节内 checkbox 文档解析——否则会显示「0 项」并让所有「采纳」入口凭空消失。
   // 仅当后端列表非空时才以它为准（它仍按 suggestion / needs_input 决定每条是否带「采纳」按钮）。
+  // 两区互斥兜底：后端已用 derive_confirmed_items 把「仍待人工确认」的条目从
+  // confirmed_items 中剔除；但后端返回空数组时，下方仍会回落到文档解析。若不加这道
+  // 过滤，被剔除的模型自述条目会从「已确认事项」章节重新解析出来，与上方待确认区
+  // 重复显示（2026-12-23 截图实测）。待确认优先：已确认区排除 pending 命中的条目。
+  const pendingTexts = new Set(
+    (pendingItems || []).map((p) => normalizeDecisionText(p.text || "")).filter(Boolean),
+  );
+  const confirmedTexts = new Set(
+    (confirmedItems || []).map((p) => normalizeDecisionText(p.text || "")).filter(Boolean),
+  );
   type RenderedItem = { item: PendingItem; checked: boolean };
   let groups: { label: string; entries: RenderedItem[] }[] = [];
   if (resolvedMode === "pending" && pendingItems && pendingItems.length > 0) {
-    groups = [{ label: `仍待确认（${pendingItems.length} 项）`, entries: pendingItems.map((p) => ({ item: p, checked: false })) }];
+    const entries = pendingItems.map((p) => ({ item: p, checked: false }));
+    groups = [{ label: `仍待确认（${entries.length} 项）`, entries }];
   } else if (resolvedMode === "confirmed" && confirmedItems && confirmedItems.length > 0) {
-    groups = [{ label: `已确认（${confirmedItems.length} 项，可重新确认）`, entries: confirmedItems.map((p) => ({ item: p, checked: true })) }];
+    const entries = confirmedItems
+      .filter((p) => !pendingTexts.has(normalizeDecisionText(p.text || "")))
+      .map((p) => ({ item: p, checked: true }));
+    if (entries.length) {
+      groups = [{ label: `已确认（${entries.length} 项，可重新确认）`, entries }];
+    }
   } else if (seg) {
     groups = seg.groups.map((g) => ({
       label: g.label,
-      entries: g.entries.map((e) => ({
-        item: {
-          text: e.text,
-          // 已确认项不再展示「建议」（正文已改写为决策意见），避免把旧建议误当结论
-          suggestion: e.checked ? undefined : e.suggestion,
-          impact: e.impact,
-          needs_input: e.needsInput,
-          custom_hint: e.customHint,
-        } as PendingItem,
-        checked: e.checked,
-      })),
-    }));
+      entries: g.entries
+        // 待确认区回落时排除已在 confirmed 权威列表中的条目；已确认区回落时排除 pending 权威列表
+        .filter((e) => {
+          const key = normalizeDecisionText(e.text || "");
+          return resolvedMode === "confirmed"
+            ? !pendingTexts.has(key)
+            : !confirmedTexts.has(key);
+        })
+        .map((e) => ({
+          item: {
+            text: e.text,
+            // 已确认项不再展示「建议」（正文已改写为决策意见），避免把旧建议误当结论
+            suggestion: e.checked ? undefined : e.suggestion,
+            impact: e.impact,
+            needs_input: e.needsInput,
+            custom_hint: e.customHint,
+          } as PendingItem,
+          checked: e.checked,
+        })),
+    })).filter((g) => g.entries.length > 0);
   }
   // 批量采纳范围：待确认组里所有「非 needs_input」项。needs_input 需用户提供真实资料，
   // 不在此代劳——这是「自述不算证据」纪律在交互层的体现。
@@ -413,13 +457,10 @@ function PendingSectionView({
     }
   };
 
-  return (
-    // data-pending-section：门禁拦截时「去逐项确认」的滚动锚点。只有待确认模式打标，
-    // 已确认章节不打——否则同一份正文里两个锚点，querySelector 可能命中错的那个。
-    <div className="my-3" data-pending-section={resolvedMode === "pending" ? "" : undefined}>
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
-        {seg?.heading || `## ${title}`}
-      </ReactMarkdown>
+  const headingText = (seg?.heading || `## ${title}`).replace(/^#+\s*/, "").trim() || title;
+  const totalEntries = groups.reduce((sum, g) => sum + g.entries.length, 0);
+  const body = (
+    <>
       {seg && seg.preamble.length > 0 && (
         <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
           {seg.preamble.join("\n")}
@@ -460,8 +501,53 @@ function PendingSectionView({
           </div>
         </div>
       ))}
+    </>
+  );
+
+  return (
+    // data-pending-section：门禁拦截时「去逐项确认」的滚动锚点。只有待确认模式打标，
+    // 已确认章节不打——否则同一份正文里两个锚点，querySelector 可能命中错的那个。
+    <div className="my-3" data-pending-section={!isConfirmed ? "" : undefined}>
+      {isConfirmed ? (
+        <button
+          type="button"
+          onClick={() => setConfirmedOpen((v) => !v)}
+          aria-expanded={confirmedOpen}
+          className="flex w-full items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-left text-[13px] font-semibold text-foreground transition-colors hover:bg-muted/70"
+        >
+          <ChevronRight
+            className={cn("h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform",
+              confirmedOpen && "rotate-90")}
+            aria-hidden="true"
+          />
+          <span>{headingText}</span>
+          <span className="ml-auto text-[12px] font-normal text-muted-foreground">
+            {totalEntries > 0 ? `已确认（${totalEntries} 项）` : "无已确认项"}
+            {confirmedOpen ? " · 收起 ⌃" : " · 展开查看/重新确认 ⌄"}
+          </span>
+        </button>
+      ) : (
+        <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={mdComponentsPlain}>
+          {seg?.heading || `## ${title}`}
+        </ReactMarkdown>
+      )}
+      {!isConfirmed || confirmedOpen ? body : null}
     </div>
   );
+}
+
+// 独立挂载的「待确认事项」区：供默认不展示正文的视图（如构建阶段的「变更文件」清单）使用。
+// 否则待确认项只存在于正文 MarkdownView（藏在「构建文档」页签里）→ 门禁拦住后
+// 「去逐项确认」找不到 [data-pending-section] 锚点，用户看不到任何确认入口。
+export function PendingItemsPanel({
+  pendingItems,
+  onAdoptPending,
+}: {
+  pendingItems: PendingItem[];
+  onAdoptPending?: (text: string, input?: string) => void | Promise<void>;
+}) {
+  if (!pendingItems || pendingItems.length === 0) return null;
+  return <PendingSectionView mode="pending" pendingItems={pendingItems} onAdoptPending={onAdoptPending} />;
 }
 
 // 仅渲染文本/标题的精简组件（无引用芯片交互），用于小标题与章节标题行。

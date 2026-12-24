@@ -26,12 +26,22 @@
 """
 
 import difflib
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .common import SOURCE_EXTS, extract_refs
-from ..ledger.evidence import _resolve_with_root, verify_code_lines
+from .common import SOURCE_EXTS, extract_refs, new_decl_sets
+from .verify import _split_symbol, _stems, mask_decision_sections
+from ..ledger.evidence import (
+    _file_map,
+    _find_decl_line,
+    _resolve_with_root,
+    is_external_symbol,
+    repo_defined_names,
+    symbol_on_line,
+    verify_code_lines,
+)
 
 # 代码围栏的语言标记（归一后用于判断「这是不是代码块」）。
 # 与 `SOURCE_EXTS` 分开维护但同源：围栏里写的是语言名（java / python / ts），
@@ -106,8 +116,19 @@ def _explicit_symbol(text: str, token: str) -> str:
     return m.group(1) if m else ""
 
 
+_LINE_TAIL_RE = re.compile(r"\s*[:：]\s*\d{1,6}")
+_FULL_PATH_LINE_RE = re.compile(
+    r"(?P<path>[\w./\\-]+\.(?:%s))\s*[:：]\s*\d{1,6}" % "|".join(SOURCE_EXTS), re.I)
+
+
 def _only_on_list_lines(text: str, token: str) -> bool:
-    """该 token 是否**只**出现在清单 / 表格行里（→ 是「涉及文件清单」，不是引用某段代码）。"""
+    """该 token 是否**只**出现在清单 / 表格行里（→ 是「涉及文件清单」，不是引用某段代码）。
+
+    判定要看「这个候选自身的出现」：同一文件在正文里写成 `path:32(sym)` 时，
+    路径子串后面紧跟 `:行号`——那是**另一条**带行号的候选，不能拿来否定清单行里的
+    裸路径。旧实现只要 token 在正文任一处出现过就直接返回 False，于是「涉及文件」
+    表格行里的路径会被反过来判成缺行号（实测设计稿每份表都被打回）。
+    """
     if not token:
         return False
     hit = False
@@ -117,14 +138,133 @@ def _only_on_list_lines(text: str, token: str) -> bool:
         idx = body.find(token, start)
         if idx < 0:
             break
+        end = idx + len(token)
+        # 被更长的 `path:行号` 引用覆盖的出现，不属于这个「裸路径」候选
+        if _LINE_TAIL_RE.match(body[end:end + 12]):
+            start = end
+            continue
         hit = True
         line_start = body.rfind("\n", 0, idx) + 1
         line_end = body.find("\n", idx)
         line = body[line_start: line_end if line_end >= 0 else len(body)]
         if not _LIST_LINE_RE.match(line):
             return False
-        start = idx + len(token)
+        start = end
     return hit
+
+
+def _covered_bare_mention(text: str, token: str) -> bool:
+    """裸文件名出现是否只是「提及」：同行已有同名的完整 `相对路径:行号` 证据（或它在清单行）。
+
+    典型形态：`配合 MerchantParamConfigDao.xml（证据：.../mapper/MerchantParamConfigDao.xml:3(...)）`。
+    前半句是 prose 里的简称，紧跟的括号已经给出可定位的完整证据；再按「缺路径」拦一次
+    只会让模型删掉正常叙述或反复补文件名（重跑永远差一处）。真正只有文件名、同行没有
+    完整路径证据的写法（如 `PayClient.java:5`）仍会按 no_path 打回。
+    """
+    tok = str(token or "").strip()
+    if not tok:
+        return False
+    base = tok.split(":")[0].strip("`'\" ")
+    if not re.search(r"\.(?:%s)$" % "|".join(SOURCE_EXTS), base, re.I):
+        return False
+    base_name = base.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    body = text or ""
+    start = 0
+    hit = False
+    while True:
+        idx = body.find(tok, start)
+        if idx < 0:
+            break
+        hit = True
+        end = idx + len(tok)
+        if _LINE_TAIL_RE.match(body[end:end + 12]):
+            start = end
+            continue
+        ls = body.rfind("\n", 0, idx) + 1
+        le = body.find("\n", idx)
+        line = body[ls: le if le >= 0 else len(body)]
+        if _LIST_LINE_RE.match(line):
+            start = end
+            continue
+        covered = False
+        for m in _FULL_PATH_LINE_RE.finditer(line):
+            p = m.group("path").replace("\\", "/")
+            if "/" in p and p.rsplit("/", 1)[-1].lower() == base_name:
+                covered = True
+                break
+        if not covered:
+            return False
+        start = end
+    return hit
+
+
+def _read_lines(fp: Path) -> List[str]:
+    try:
+        return fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except Exception:
+        return []
+
+
+def _real_rel(fp: Path, root: Path) -> str:
+    return os.path.relpath(str(fp), str(root)).replace("\\", "/")
+
+
+def _unique_by_basename(roots: List[Path], base: str) -> Tuple[Optional[Path], Optional[Path]]:
+    hits: List[Tuple[Path, Path]] = []
+    for root in roots:
+        for low, fp in _file_map(root).items():
+            if low.rsplit("/", 1)[-1] == str(base or "").lower():
+                hits.append((fp, root))
+    return hits[0] if len(hits) == 1 else (None, None)
+
+
+def _suggest_no_line(path: str, explicit_sym: str, fallback_sym: str,
+                     roots: List[Path]) -> str:
+    """给「给了路径没给行号」找该文件真实声明行 → `证据：path:line(sym)`。"""
+    fp, root = _resolve_with_root(path, roots)
+    if fp is None or root is None:
+        return ""
+    lines = _read_lines(fp)
+    if not lines:
+        return ""
+    sym = (explicit_sym or fallback_sym or "").strip().strip("`")
+    ext = Path(path).suffix.lstrip(".").lower()
+    if sym.lower().endswith("." + ext):
+        sym = Path(sym).stem
+    if not sym:
+        sym = Path(path).stem
+    decl = _find_decl_line(lines, sym) or _find_decl_line(lines, Path(path).stem)
+    if decl and not sym:
+        sym = Path(path).stem
+    if not decl:
+        return ""
+    real = _real_rel(fp, root)
+    return f"证据：{real}:{decl}({sym})"
+
+
+def _suggest_symbol_fix(path: str, line: int, explicit_sym: str,
+                        roots: List[Path]) -> str:
+    """给「行号在但该行附近无此符号」找可照抄的真实证据。
+
+    优先保留原行号、改写为该行**真正声明的符号**（`TripleMchParamConfig.java:30`
+    那行是 `private String tripleMchId;` → `:30(tripleMchId)`）；该行识别不出声明就
+    回落到所写符号在文件里的声明行（`MerchantInfoManager` → 类声明行 45）。
+    """
+    fp, root = _resolve_with_root(path, roots)
+    if fp is None or root is None:
+        return ""
+    lines = _read_lines(fp)
+    if not lines or line < 1 or line > len(lines):
+        return ""
+    real = _real_rel(fp, root)
+    own = symbol_on_line(lines[line - 1])
+    if own and own != explicit_sym:
+        return f"证据：{real}:{line}({own})"
+    sym = explicit_sym or Path(path).stem
+    decl = _find_decl_line(lines, sym)
+    if decl:
+        return f"证据：{real}:{decl}({sym})"
+    return ""
 
 
 
@@ -222,6 +362,28 @@ def _find_line_near(lines: Sequence[str], want: str, around: int,
     if best[0] >= 0.8:
         return best[1], _norm_line(lines[best[1] - 1])
     return 0, ""
+
+
+def _suggest_bare_path(token: str, cand: Dict[str, Any], masked: str,
+                       roots: List[Path]) -> str:
+    """裸文件名 / 裸类名引用：若绑定库里同名文件唯一，直接给出完整可抄证据。"""
+    if not roots:
+        return ""
+    base = str(token or "").split(":")[0].strip().strip("`'\" ")
+    if not base:
+        return ""
+    # 裸类名（不带扩展名）也按文件名词干找唯一同名文件（Foo → Foo.java）
+    fp, root = _unique_by_basename(roots, base)
+    if fp is None and "." not in base:
+        fp, root = _unique_by_basename(roots, base + ".java")
+    if fp is None or root is None:
+        return ""
+    real = _real_rel(fp, root)
+    line = cand.get("line")
+    explicit = _explicit_symbol(masked, token)
+    if line:
+        return _suggest_symbol_fix(real, int(line), explicit or str(cand.get("symbol") or ""), roots)
+    return _suggest_no_line(real, explicit, str(cand.get("symbol") or ""), roots)
 
 
 def _check_fence(f: Dict[str, Any], roots: List[Path], slack: int,
@@ -336,9 +498,28 @@ def verify_cites(text: str,
     if not (require_path or require_line or fences):
         res["skipped"] = "policy_off"
         return res
+    # 新文件路径归一：判断「是否为正文/上游声明为新增的目标」用（与 verify.py 同一口径）
+    raw_body = body
+    new_paths, new_names = new_decl_sets(raw_body)
+
+    def _is_declared_new(c: Dict[str, Any]) -> bool:
+        """该候选是否指向声明为新增的文件 / 类——新建目标还没有行号，形态豁免。"""
+        p = str(c.get("path") or "").strip().replace("\\", "/").lstrip("./").lower()
+        if p:
+            stem = p.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            return p in new_paths or stem in new_names
+        sym = str(c.get("symbol") or c.get("token") or "").strip()
+        cls = re.split(r"[./]", sym, 1)[0].lower()
+        return bool(cls and cls in new_names)
+
+    # 决策留痕区（待确认 / 已确认 / 风险与待办整章）不是本阶段对既有代码的断言，与真伪层
+    # 同一豁免边界（`mask_decision_sections`，行数不变）：其中引用的旧条目原文照判会把
+    # 已确认项永久卡死——每次重跑都由 reconcile 原样回填，改正文也消不掉。
+    body = mask_decision_sections(body)
 
     roots = [Path(str(b.get("local_path"))) for b in (bindings or [])
              if (b or {}).get("local_path") and Path(str(b["local_path"])).is_dir()]
+    local_names = (_stems(roots) | repo_defined_names(roots)) if roots else set()
     issues: List[Dict[str, Any]] = []
     fences_found = scan_fences(body) if fences else []
 
@@ -347,21 +528,42 @@ def verify_cites(text: str,
     # 不是正文引用，抽出来会变成一堆莫名其妙的「缺行号」。
     masked = _mask_fence_regions(body, fences_found) if fences_found else body
     for c in _ref_candidates(masked):
+        if _is_declared_new(c):
+            continue        # 规划新增的文件 / 类：仓库里本就不该有，不判缺行号 / 不存在
         path = str(c.get("path") or "").strip()
         line = c.get("line")
         token = str(c.get("token") or "").strip()
         if not path:
             if require_path:
-                issues.append({"kind": "no_path", "token": token, "path": "",
-                               "line": line, "symbol": c.get("symbol") or ""})
+                # 外部依赖（任意语言 stdlib / 第三方包 / 内部框架）本就没有仓库内路径：正常引用
+                # `Collections.emptyList()` / `JSON.parseObject()` / `requests.post()` 不该被
+                # 逼着补「相对路径」。本地已有同名定义时照常要求写路径。
+                sym_text = str(c.get("symbol") or c.get("token") or "")
+                cls, _m = _split_symbol(sym_text)
+                if (not cls or cls not in local_names) and is_external_symbol(sym_text, roots):
+                    continue
+                if _covered_bare_mention(masked, token):
+                    continue
+                issue = {"kind": "no_path", "token": token, "path": "",
+                         "line": line, "symbol": c.get("symbol") or ""}
+                sug = _suggest_bare_path(token, c, masked, roots)
+                if sug:
+                    issue["suggest"] = sug
+                issues.append(issue)
             continue
         if _ABS_PATH_RE.match(path):
             issues.append({"kind": "abs_path", "token": token, "path": path, "line": line})
             continue
         if require_path and "/" not in path.replace("\\", "/"):
-            issues.append({"kind": "no_path", "token": token, "path": path,
-                           "line": line, "symbol": c.get("symbol") or "",
-                           "detail": "只写了文件名，缺目录"})
+            if _covered_bare_mention(masked, token):
+                continue
+            issue = {"kind": "no_path", "token": token, "path": path,
+                     "line": line, "symbol": c.get("symbol") or "",
+                     "detail": "只写了文件名，缺目录"}
+            sug = _suggest_bare_path(token, c, masked, roots)
+            if sug:
+                issue["suggest"] = sug
+            issues.append(issue)
             continue
         if line is None and require_line:
             # 「涉及文件 / 上下文文件」这类清单（`- path`、表格行）列的是范围，不是「这里有一段
@@ -369,8 +571,13 @@ def verify_cites(text: str,
             # 「引用」要求行号。句子里写到路径却没行号，才是真缺定位。
             if _only_on_list_lines(masked, token):
                 continue
-            issues.append({"kind": "no_line", "token": token, "path": path,
-                           "line": None, "symbol": c.get("symbol") or ""})
+            issue = {"kind": "no_line", "token": token, "path": path,
+                     "line": None, "symbol": c.get("symbol") or ""}
+            sug = _suggest_no_line(path, _explicit_symbol(masked, token),
+                                   str(c.get("symbol") or ""), roots)
+            if sug:
+                issue["suggest"] = sug
+            issues.append(issue)
 
     # ①-b 文件是否存在 / 行号是否成立：**不依赖清单是否物化**。
     # 上面那条「真伪」管线在清单为空时整体不判（怕把「清单没料」当造假），于是刚建需求
@@ -379,19 +586,24 @@ def verify_cites(text: str,
     if roots:
         located = [c for c in _ref_candidates(masked)
                    if c.get("path") and c.get("line")
-                   and not _ABS_PATH_RE.match(str(c.get("path") or ""))]
+                   and not _ABS_PATH_RE.match(str(c.get("path") or ""))
+                   and not _is_declared_new(c)]
+        usable = []
         for c in located:
             path = str(c.get("path") or "").strip()
             token = str(c.get("token") or "").strip()
-            if _only_on_list_lines(masked, token):
-                continue
+            # 带行号的引用必须实核符号/越界——不能因为写在 `- ` 列表行里就跳过
+            # （旧代码只在这条存在性检查里跳过清单行，符号核验仍照常做；合并循环时
+            #  不能把符号核验也一起跳掉，否则正文列表里的错行号会全被放行）。
             fp, _root = _resolve_with_root(path, roots)
             if fp is None:
                 issues.append({"kind": "file_missing", "token": token, "path": path,
                                "line": c.get("line")})
                 continue
+            usable.append(c)
         tokens = []
-        for c in located:
+        meta: Dict[str, Tuple[str, int, str]] = {}
+        for c in usable:
             tok = str(c.get("token") or "")
             if not tok:
                 continue
@@ -400,6 +612,7 @@ def verify_cites(text: str,
             # 没有 `Foo` 声明）被判「该行无符号」——这是最典型的误杀。
             sym = _explicit_symbol(masked, tok)
             tokens.append(f"{tok}({sym})" if sym else tok)
+            meta[tok] = (str(c.get("path") or "").strip(), int(c.get("line") or 0), sym)
         bad = (verify_code_lines(tokens, bindings, require_lines=True).get("bad") or [])
         for row in bad:
             reason = str(row.get("reason") or "")
@@ -407,13 +620,24 @@ def verify_cites(text: str,
                     else "symbol_not_found" if "无引用符号" in reason
                     else "line_empty" if "空行" in reason
                     else "no_line")
-            issues.append({"kind": kind, "token": str(row.get("token") or ""),
-                           "path": "", "line": None, "detail": reason})
+            tok = str(row.get("token") or "")
+            issue = {"kind": kind, "token": tok, "path": "", "line": None,
+                     "detail": reason}
+            if kind == "symbol_not_found" and tok in meta:
+                mpath, mline, msym = meta[tok]
+                sug = _suggest_symbol_fix(mpath, mline, msym, roots)
+                if sug:
+                    issue["suggest"] = sug
+            issues.append(issue)
 
     # ② 代码围栏出处
     for f in fences_found:
         if not f.get("lang"):
             continue        # 未标语言的围栏按「示意 / 伪代码」处理：不算代码块（提示词已约定）
+        fpath = str(f.get("decl_path") or "").strip().strip("`").replace("\\", "/").lstrip("./").lower()
+        if fpath and (fpath in new_paths or
+                      fpath.rsplit("/", 1)[-1].rsplit(".", 1)[0] in new_names):
+            continue        # 规划新增文件的代码块：文件尚未创建，不判出处存在性
         issue = _check_fence(f, roots, fence_slack, require_line)
         if issue:
             issues.append(issue)

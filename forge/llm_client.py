@@ -4,7 +4,7 @@ forge · 多供应商 LLM 调用器（OpenAI 兼容，httpx，免装 openai 库�
 单网关 + 别名路由模型（所有访问统一经 LiteLLM 代理）：
   forge 不逐供应商配置「代理地址」——代理地址是全局固定网关，默认即本地 LiteLLM 代理
   http://127.0.0.1:4000/v1（代理开放模式运行，不做自身授权，无 master_key）。
-  路由事实只有一份：config/providers.yaml（供应商 + 模型 + 真实后端 + 密钥引用），
+  路由事实只有一份：config/providers.yaml（供应商 + 模型 + 真实后端 + 密钥），
   由 litellm_config_builder 在代理启动时自动投影成 model_list（单一事实来源，F1）。
   发起请求时，forge 按「供应商 + 模型名」拼出代理别名 "<provider>/<model>"
   （如 ollama/chat），请求体中不再携带 api_base / api_key（F5）；代理按 model_list
@@ -61,6 +61,9 @@ PROVIDER_METADATA_FIELDS = (
     "provider_url", "default_model", "small_fast_model",
     "model_aliases", "models",
     "max_tokens", "timeout", "context_limit", "max_output_tokens",
+    # 是否关闭模型思考（ollama qwen3 思考模式单轮可拖到十几分钟，工具循环需关闭）。
+    # 属于「跑哪个模型 / 怎么跑」的元数据，随快照下发到执行节点。
+    "think",
 )
 
 
@@ -106,8 +109,8 @@ def normalize_provider(name, p: dict, default_proxy_url: str = None) -> dict:
     记录，两条装载路径必须得到**完全一样**的结构，否则「首启种子」与「落库之后」
     的路由行为会在重启时静默漂移。故把归一化收口到这里，两边都调它。
 
-    `p` 里的 `api_key` / `provider_url` 可以是 `${VAR}` 引用，由 `expand_env` 在
-    服务端内存里插值。返回结构含插值后的真实 key 与派生的 base_url / proxy_url /
+    `p` 里的 `api_key` 可以是明文或 `${VAR}` 引用（`provider_url` 同理），由
+    `expand_env` 在服务端内存里插值（明文原样保留）。返回结构含插值后的真实 key 与派生的 base_url / proxy_url /
     route——**只活在服务端内存**，不进快照、不进日志（白名单见 `PROVIDER_METADATA_FIELDS`）。
     """
     proxy_base = default_proxy_url or DEFAULT_PROXY_URL
@@ -141,6 +144,7 @@ def normalize_provider(name, p: dict, default_proxy_url: str = None) -> dict:
         "timeout": p.get("timeout"),
         "context_limit": p.get("context_limit"),
         "max_output_tokens": p.get("max_output_tokens"),
+        "think": p.get("think"),
     }
 
 
@@ -173,6 +177,25 @@ def _normalize_openai_usage(u: dict) -> dict:
         out["cache_read_tokens"] = cache_read
         out["cache_creation_tokens"] = cache_creation
     return out
+
+
+def estimate_messages_tokens(messages: List[dict]) -> int:
+    """粗估一段对话消息的 token 体量（与流式路径预检同口径：CJK≈1、ASCII≈0.25）。
+
+    自研构建的工具循环每轮都会把工具输出追加回历史，调用前用它做上下文预算裁剪判断。
+    """
+    est = 0.0
+    for msg in messages or []:
+        content = (msg or {}).get("content")
+        if isinstance(content, str):
+            for ch in content:
+                est += 1 if ord(ch) > 0x2E80 else 0.25
+        for tc in (msg or {}).get("tool_calls") or []:
+            args = ((tc or {}).get("function") or {}).get("arguments")
+            if isinstance(args, str):
+                for ch in args:
+                    est += 1 if ord(ch) > 0x2E80 else 0.25
+    return int(est) + 4 * len(messages or [])
 
 
 class LLMClient:
@@ -835,6 +858,198 @@ class LLMClient:
             logger.error(f"OpenAI 流式调用失败 (provider={provider}): {e}", exc_info=True)
             yield {"type": "error", "fatal": True, "reason": err_reason, "text": hint}
 
+    # ============ 非流式对话（支持工具调用 / function calling）============
+    async def chat_with_tools(self, messages: List[dict], provider: str = None,
+                              model: str = None, tools: List[dict] = None,
+                              tool_choice: str = "auto", temperature: float = 0.3,
+                              max_tokens: int = None) -> Dict[str, Any]:
+        """单轮非流式对话（OpenAI 兼容 /chat/completions，支持 function calling）。
 
-# 向后兼容旧导入名
-OpenAILLMClient = LLMClient
+        自研构建（self 模式）的工具循环用它在「读文件 / 改文件 / 跑命令」之间多轮往返：
+        `messages` 由调用方维护（system + user + assistant(tool_calls) + tool 结果），
+        本方法只负责发一次请求并归一化响应。**不抛异常**：失败统一用
+        `{"ok": False, "error": ..., "fatal_reason": ...}` 表达，由调用方转成阶段错误事件。
+
+        路由规则与 `run_agent_stream` 保持一致（代理别名路由 / 直连动态路由、鉴权头、
+        max_tokens 超限减半重试、上下文上限预检），保证同一供应商 + 模型在两种调用方式下
+        行为一致。
+        """
+        import httpx
+
+        try:
+            p = self.get_provider(provider)
+        except KeyError as e:
+            return {"ok": False, "error": f"\n❌ {e}\n", "fatal_reason": "upstream_error"}
+        m = model or p.get("default_model")
+        if not m:
+            return {"ok": False, "fatal_reason": "upstream_error",
+                    "error": "\n❌ 供应商未配置默认模型。\n"}
+        if temperature is None:
+            temperature = 0.3
+        aliases = p.get("model_aliases") or {}
+        provider_url = (p.get("provider_url") or "").rstrip("/")
+        is_proxy_routed = bool(provider_url)
+        provider_prefix = p.get("litellm_provider") or "openai"
+        base_url = (p.get("base_url") or "").rstrip("/")
+        if not base_url:
+            return {"ok": False, "fatal_reason": "upstream_error",
+                    "error": "\n❌ 供应商未配置地址（代理地址 / 供应商地址均缺失），无法发起请求。\n"}
+        proxy_auth = os.environ.get("FORGE_PROXY_API_KEY", "").strip()
+        upstream_api_key = p.get("api_key") or ""
+        if is_proxy_routed:
+            req_model = f"{provider}/{m}"
+        else:
+            req_model = f"{provider_prefix}/{aliases.get(m, m)}"
+        url = base_url + "/chat/completions"
+        headers = {"Content-Type": "application/json"}
+        if is_proxy_routed:
+            if proxy_auth:
+                headers["Authorization"] = f"Bearer {proxy_auth}"
+        elif upstream_api_key:
+            headers["Authorization"] = f"Bearer {upstream_api_key}"
+        base_max = int(max_tokens or p.get("max_tokens") or 16384)
+        read_timeout = float(p.get("timeout") or 180.0)
+        label = p.get("label", provider)
+
+        # 上下文上限预检：工具循环的消息体量随轮次增长，超限时上游会截断或长时间挂起。
+        ctx_limit = p.get("context_limit")
+        if ctx_limit:
+            est = estimate_messages_tokens(messages)
+            if tools:
+                est += len(json.dumps(tools, ensure_ascii=False)) // 4 + 200
+            if est > int(ctx_limit):
+                return {"ok": False, "fatal_reason": "ctx_exceeded",
+                        "error": (f"\n❌ 自研构建对话体量超限：估算 ≈ {est:,} tokens，"
+                                  f"超过 {label}（{m}）的上下文上限 {int(ctx_limit):,}。\n"
+                                  "   请换用更大窗口的模型，或精简技术方案 / 代码库素材后重跑。\n")}
+
+        token_candidates = []
+        mt = base_max
+        while mt >= 1024:
+            token_candidates.append(mt)
+            mt //= 2
+        if not token_candidates or token_candidates[-1] != 1024:
+            token_candidates.append(1024)
+
+        try:
+            # trust_env=False 与流式路径一致：忽略 HTTP(S)_PROXY，直连目标网关。
+            async with httpx.AsyncClient(timeout=read_timeout, trust_env=False) as client:
+                for attempt_i, mt in enumerate(token_candidates):
+                    payload = {
+                        "model": req_model,
+                        "messages": messages,
+                        "max_tokens": mt,
+                        "temperature": temperature,
+                        "stream": False,
+                    }
+                    if tools:
+                        payload["tools"] = tools
+                        payload["tool_choice"] = tool_choice or "auto"
+                    # 供应商级「是否思考」开关（providers.yaml → providers 表的 think 字段）。
+                    # qwen3 等思考型模型开思考时，工具循环单轮可拖 10+ 分钟且流上无任何事件，
+                    # 前端表现为「卡死」（2026-12-21 实测 13.5 分钟无响应）；关闭思考后
+                    # 实测单轮 10-15s 且 tool_calls 正常。仅在显式配置（非 None）时下发，
+                    # 未配置的供应商请求体保持原样。流式文档阶段不读该字段（思考利于质量）。
+                    if p.get("think") is not None:
+                        payload["think"] = bool(p["think"])
+                    # 动态路由字段：仅直连 / 外部场景下发（与流式路径同口径）
+                    if not is_proxy_routed and base_url and base_url != DEFAULT_PROXY_URL:
+                        payload["api_base"] = base_url
+                        payload["api_key"] = upstream_api_key or "sk-none"
+                    resp = await client.post(url, headers=headers, json=payload)
+                    if resp.status_code != 200:
+                        text = resp.text or ""
+                        tl = text.lower()
+                        if resp.status_code == 400 and (
+                                "max_token" in tl or "too large" in tl
+                                or "exceed" in tl or "maximum" in tl):
+                            if attempt_i < len(token_candidates) - 1:
+                                continue
+                            return {"ok": False, "fatal_reason": "upstream_error",
+                                    "error": (f"\n❌ LLM 网关 {label} 返回 400"
+                                              f"（已达最小 max_tokens 仍被拒）: {text[:300]}\n")}
+                        if resp.status_code in (400, 404, 422) and (
+                                "tool" in tl or "function" in tl or "unsupported" in tl):
+                            return {"ok": False, "fatal_reason": "upstream_error",
+                                    "error": (f"\n❌ 当前模型 / 网关不支持工具调用（function calling），"
+                                              f"自研构建无法修改代码库。\n"
+                                              f"   模型：{req_model}（{label}）；原始响应：{text[:260]}\n"
+                                              "   处理：换成支持工具调用的模型，或把本阶段执行模式切到「执行器」。\n")}
+                        if resp.status_code >= 500 and (
+                                "connection error" in tl or "gaierror" in tl
+                                or "nodename nor servname" in tl
+                                or "name or service not known" in tl):
+                            return {"ok": False, "fatal_reason": "upstream_error",
+                                    "error": (f"\n❌ LLM 代理 {label} 已连通但上游模型服务不可达"
+                                              f"（{resp.status_code} / Connection error）：{text[:200]}\n")}
+                        return {"ok": False, "fatal_reason": "upstream_error",
+                                "error": f"\n❌ LLM 网关 {label} 返回 {resp.status_code}: {text[:300]}\n"}
+                    try:
+                        obj = resp.json()
+                    except Exception:
+                        return {"ok": False, "fatal_reason": "upstream_error",
+                                "error": (f"\n❌ LLM 网关 {label} 返回非 JSON 响应："
+                                          f"{(resp.text or '')[:200]}\n")}
+                    choices = obj.get("choices") or []
+                    choice = choices[0] if choices else {}
+                    msg = choice.get("message") or {}
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        content = "".join(
+                            (part.get("text") or "") if isinstance(part, dict) else str(part)
+                            for part in content)
+                    content = content or ""
+                    # 原生思考字段（OpenAI / DeepSeek-R1 / Ollama 兼容层的 reasoning）
+                    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                    tcs = []
+                    for i, tc in enumerate(msg.get("tool_calls") or []):
+                        fn = (tc or {}).get("function") or {}
+                        args = fn.get("arguments")
+                        if isinstance(args, (dict, list)):
+                            args = json.dumps(args, ensure_ascii=False)
+                        elif args is None:
+                            args = "{}"
+                        tcs.append({
+                            "id": (tc or {}).get("id") or f"call_{i}",
+                            "name": fn.get("name") or "",
+                            "arguments": str(args),
+                        })
+                    usage = None
+                    if isinstance(obj.get("usage"), dict):
+                        usage = _normalize_openai_usage(obj["usage"])
+                        if not usage["total_tokens"]:
+                            usage["total_tokens"] = (usage["prompt_tokens"]
+                                                     + usage["completion_tokens"])
+                    # 截断地基校验：预检的估算可能漏网（估算口径与上游分词器有偏差），
+                    # 但 ollama / LiteLLM 返回的 prompt_tokens 是真实值——达到窗口上限
+                    # 即说明输入已被上游截断（ollama 是静默截断：不报错、直接丢前文），
+                    # 此时输出不可信，必须显式失败而不是把截断产物当正常结果。
+                    if ctx_limit and usage and (usage.get("prompt_tokens") or 0) >= int(ctx_limit):
+                        return {"ok": False, "fatal_reason": "ctx_exceeded",
+                                "error": (f"\n❌ 实际请求体量（{usage.get('prompt_tokens'):,} tokens）"
+                                          f"已达 {label}（{m}）的上下文上限 {int(ctx_limit):,}，"
+                                          "上游已截断输入，本次输出不可信，已拦截。\n"
+                                          "   请换用更大窗口的模型，或精简技术方案 / 代码库素材后重跑。\n")}
+                    return {
+                        "ok": True,
+                        "content": str(content),
+                        "reasoning": str(reasoning or ""),
+                        "tool_calls": tcs,
+                        "finish_reason": choice.get("finish_reason"),
+                        "usage": usage,
+                        "model": req_model,
+                    }
+        except Exception as e:  # noqa: BLE001 —— 与流式路径同口径：失败转事件不抛出
+            tl = str(e).lower()
+            if isinstance(e, httpx.ReadTimeout) or "readtimeout" in tl or "timed out" in tl:
+                err_reason = "timeout"
+                hint = (f"\n❌ LLM 服务（{label}）在 {read_timeout:.0f}s 内未响应"
+                        "（自研构建工具调用超时）。\n"
+                        "   可在 providers.yaml 调大该供应商 timeout，或换用更快 / 更大的模型。\n")
+            else:
+                err_reason = "upstream_error"
+                hint = f"\n❌ LLM 调用异常（自研构建工具调用）：{e}\n"
+            logger.error("自研构建 LLM 调用失败 (provider=%s): %s", provider, e, exc_info=True)
+            return {"ok": False, "fatal_reason": err_reason, "error": hint}
+        return {"ok": False, "fatal_reason": "upstream_error",
+                "error": "自研构建 LLM 调用未返回结果（内部异常路径）"}

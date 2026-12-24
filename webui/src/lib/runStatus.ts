@@ -62,11 +62,12 @@ export interface RunNotice {
   /** tooltip 全文（窄栏截断时的完整信息） */
   tooltip: string;
   /**
-   * 附加入口类型。当前只有 `conflict`：卡片据此在详情条右侧补一个
-   * 「查看待决版本」按钮——提示必须和能解决问题的入口在一起，
-   * 只写「产出未生效」而不给点开的地方，等于把问题留在原地。
+   * 附加入口类型。卡片据此在详情条右侧补一个动作按钮——提示必须和能解决问题的
+   * 入口在一起，只写现象不给点开的地方，等于把问题留在原地。
+   *  - conflict：产出未生效 → 「查看待决版本」
+   *  - build_sandbox：构建副本待处理 → 「处理构建副本」（滚动到副本面板）
    */
-  kind?: "conflict";
+  kind?: "conflict" | "build_sandbox";
 }
 
 /** 耗时格式化：毫秒 → 「820ms / 12.4s / 2m14s」。缺值给空串，不编造 */
@@ -146,10 +147,15 @@ export function runNotice(run?: RunSummary | null): RunNotice | null {
   // 正文可能很长（错误栈 / CLI 输出）：卡片上截断展示，全文进 tooltip
   const shownRaw = raw.length > 120 ? `${raw.slice(0, 120)}…` : raw;
 
+  // 构建副本待处理：本质是「未执行即拦截」，不是一次运行失败——
+  // 标题要说清该去处理什么，别让用户照着「被拦截」去上游找原因。
+  const sandboxPending = run.result === "blocked" && run.blocked_type === "build_sandbox_pending";
+
   let title = meta.label;
   if (run.result === "failed") title = reason ? `运行失败：${reason}` : "运行失败";
-  else if (run.result === "blocked") title = "运行被拦截";
-  else if (run.result === "cancelled") title = "运行已取消";
+  else if (run.result === "blocked") {
+    title = sandboxPending ? "运行被拦截：构建副本待处理" : "运行被拦截";
+  } else if (run.result === "cancelled") title = "运行已取消";
   else if (run.result === "interrupted") title = "运行已中断";
   else if (run.result === "degraded") title = "运行降级完成";
   else if (run.result === "partial") title = "运行部分完成";
@@ -163,5 +169,6 @@ export function runNotice(run?: RunSummary | null): RunNotice | null {
     title,
     detail,
     tooltip: [title, detail, raw && raw !== shownRaw ? raw : ""].filter(Boolean).join("\n"),
+    ...(sandboxPending ? { kind: "build_sandbox" as const } : {}),
   };
 }

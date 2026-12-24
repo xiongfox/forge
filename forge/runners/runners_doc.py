@@ -1,7 +1,14 @@
-"""LLM 文档阶段运行器（单 agent / 多子阶段 / 自研构建方案）。"""
+"""LLM 文档阶段运行器（单 agent / 多子阶段 / 自研构建）。
 
+自研构建（build · self 模式）已从「只产出构建方案文字」升级为「工具循环直接改码」：
+与执行器（shell）构建同构地准备隔离副本 + 统一工作区，改码的「手」由
+`self_build_tools.WorkspaceTools` + `self_build_agent.run_tool_loop` 提供。
+"""
+
+import asyncio
 import logging
 
+from pathlib import Path
 from typing import (
     Dict,
     AsyncIterator,
@@ -30,8 +37,19 @@ logger = logging.getLogger(__name__)
 class RunnersDocMixin:
     """LLM 文档阶段运行器（单 agent / 多子阶段 / 自研构建方案）。"""
 
-    async def _run_doc(self, stage: dict, requirement_id: str, provider: str = None, model: str = None,
-                       code_changes: str = "", codebase_id: str = None, fix_feedback: str = ""):
+    async def _compose_doc_prompt(self, stage: dict, requirement_id: str, provider: str = None,
+                                  model: str = None, code_changes: str = "",
+                                  codebase_id: str = None, fix_feedback: str = "",
+                                  design_override: str = None,
+                                  tool_less: bool = True,
+                                  test_evidence: str = "") -> Dict[str, object]:
+        """组装文档阶段完整提示词 + 人格（`_run_doc` 与自研构建共用同一套渲染链）。
+
+        design_override: 非 None 时覆盖 `{inputs.design}`（自研构建先按统一工作区改写
+            设计里的仓库绝对路径，避免模型照原路径绕过隔离副本）。
+        tool_less: 透传 `stage_skills_context`（文档阶段无本机工具=True；自研构建有
+            文件/命令工具=False，不注入「你没有任何本机执行能力」的误导性声明）。
+        """
         requirement_content = await self._requirement_content(requirement_id)
         # 注入预算随模型窗口缩放（否则大仓库素材会独吞窗口、挤掉任务描述 → 见 stage_repo 注释）
         repo_budget = self._repo_budget(provider)
@@ -51,13 +69,10 @@ class RunnersDocMixin:
         prompt_tpl, prompt_src = await self._prompt_tpl(stage, "main", requirement_id)
         # 自定义覆盖若缺系统注入占位符，自动补回（否则多代码库指引 / 已实现注入会静默丢失）
         prompt_tpl = self._patch_missing_placeholders(stage, "main", prompt_tpl)
-        # notice 类型：仅控制台展示，不计入草稿正文（run_stage 不累积 notice）。
-        # 避免 LLM 调用失败 / 被体量预检拦截时，banner 成为草稿唯一内容、
-        # 把已确认阶段降级成草稿并误标下游 stale。
-        yield {"type": "notice", "text":
-               f"\n📝 提示词生效来源：{self._prompt_source_label(prompt_src)}"
-               "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
-               + self._prompt_health_notice(stage, "main")}
+        # 自研构建：设计正文已按统一工作区改写路径后传入，覆盖原始设计（见上方 docstring）
+        if design_override is not None:
+            inputs = dict(inputs or {})
+            inputs["design"] = design_override
         prompt = self._render(prompt_tpl,
                               requirement_content=requirement_content,
                               codebase=codebase, inputs=inputs,
@@ -78,7 +93,8 @@ class RunnersDocMixin:
                               code_facts=code_facts,
                               multi_codebase_guidance=await self._multi_codebase_guidance(
                                   requirement_id, filter_ids=[codebase_id] if codebase_id else None),
-                              pending_format_guide=_PENDING_FORMAT_GUIDE)
+                              pending_format_guide=_PENDING_FORMAT_GUIDE,
+                              test_evidence=test_evidence)
         acceptance = await self._effective_acceptance(stage, requirement_id)
         prompt += "\n\n# 验收标准（产出须满足，供人工确认）\n" + "\n".join(f"- {c}" for c in acceptance)
         # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按已渲染提示词实测反算：
@@ -87,9 +103,9 @@ class RunnersDocMixin:
         skills_ctx = await self._stage_skills_context(
             stage, requirement_id,
             budget_chars=self._skills_budget(prompt, provider, cli=False),
-            # 走到 _run_doc 就是本次的生效模式为 self（shell 走 _run_shell_stage）：
-            # 没有命令行 / 浏览器 / 桌面控制能力，注入「怎么用 CLI」的手册只会诱导编造执行证据。
-            tool_less=True)
+            # 文档阶段生效模式为 self 且无工具（tool_less=True）：注入「怎么用 CLI」的手册
+            # 只会诱导编造执行证据；自研构建有文件/命令工具，由调用方传 False。
+            tool_less=tool_less)
         if skills_ctx:
             prompt += "\n\n" + skills_ctx
         # 注入「本阶段历史已确认事项」：重跑时把此前多轮确认过的决策带进上下文，
@@ -134,20 +150,45 @@ class RunnersDocMixin:
         # agents_config 由 llm 持有（构造时读、管理员改后 reload_agents 热更新）。
         # getattr 兼容未暴露 config 的 LLM 桩/旧实现：取不到注册表就回落默认角色人格。
         agent_type, persona_override = resolve_persona(stage, getattr(self.llm, "config", None))
+        return {
+            "prompt": prompt,
+            "prompt_tpl": prompt_tpl,
+            "prompt_src": prompt_src,
+            "agent_type": agent_type,
+            "persona_override": persona_override,
+        }
+
+    async def _run_doc(self, stage: dict, requirement_id: str, provider: str = None, model: str = None,
+                       code_changes: str = "", codebase_id: str = None, fix_feedback: str = "",
+                       test_evidence: str = ""):
+        bundle = await self._compose_doc_prompt(
+            stage, requirement_id, provider, model, code_changes=code_changes,
+            codebase_id=codebase_id, fix_feedback=fix_feedback,
+            test_evidence=test_evidence)
+        # notice 类型：仅控制台展示，不计入草稿正文（run_stage 不累积 notice）。
+        # 避免 LLM 调用失败 / 被体量预检拦截时，banner 成为草稿唯一内容、
+        # 把已确认阶段降级成草稿并误标下游 stale。
+        yield {"type": "notice", "text":
+               f"\n📝 提示词生效来源：{self._prompt_source_label(bundle['prompt_src'])}"
+               "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
+               + self._prompt_health_notice(stage, "main")}
         async for ev in self.llm.run_agent_stream(
-                agent_type, prompt, provider=provider, model=model,
-                system_prompt_override=persona_override,
+                bundle["agent_type"], bundle["prompt"], provider=provider, model=model,
+                system_prompt_override=bundle["persona_override"],
                 temperature=stage.get("temperature")):
             yield ev
 
     async def _run_multi_doc(self, stage: dict, requirement_id: str, provider: str = None, model: str = None,
-                             code_changes: str = "", codebase_id: str = None, fix_feedback: str = ""):
+                             code_changes: str = "", codebase_id: str = None, fix_feedback: str = "",
+                             test_evidence: str = ""):
         """多子阶段文档阶段（design / test / review）。
 
         code_changes: 评审（review）阶段按「本地代码地址 + 分支 + 时间范围」采集的 git 变更，
             由 run_stage 采集后透传，各子阶段提示词通过 {code_changes} 占位符注入
             （review 的两个子阶段——静态审查 / 业务逻辑审查——共享同一份被评审对象）。
         codebase_id: 前端选中单一「系统」运行时传入，使本阶段聚焦该代码库。
+        test_evidence: 测试阶段客观验证（objective_verify）的结构化结果渲染文本，由 run_stage
+            在调用本方法前先跑完验证后传入，供 {test_evidence} 占位符注入。其它阶段无此占位符时为空串、无副作用。
         """
         phases = list(stage.get("phases") or [])
         if not phases:
@@ -207,6 +248,17 @@ class RunnersDocMixin:
             emit({"type": "notice", "text":
                   f"\n📝 子阶段「{label}」提示词生效来源：{self._prompt_source_label(prompt_src)}\n"
                   + self._prompt_health_notice(stage, role)})
+            # 建议 4（计划 / 执行对齐）：消费 `{test_evidence}` 的子阶段在渲染前，按上游子阶段
+            # 产出的《自动化测试计划》里的「自动化执行命令」重跑客观验证——预跑阶段还不知道
+            # 计划要跑什么命令（可能是 UI 自动化 / 自定义脚本），只有这里才能拿到。
+            ev_text = test_evidence
+            if "{test_evidence}" in (prompt_tpl or "") and ctx:
+                refresh = getattr(self, "_verify_refresh_from_plan", None)
+                if callable(refresh):
+                    try:
+                        ev_text = await refresh(requirement_id, stage, codebase_id, ctx)
+                    except Exception as e:  # noqa: BLE001 非致命：回落到既有证据
+                        logger.warning(f"按计划命令重跑测试验证失败（回落既有证据）: {e}")
             prompt = self._render(
                 prompt_tpl,
                 requirement_content=requirement_content,
@@ -223,6 +275,7 @@ class RunnersDocMixin:
                 **(await self._research_views(
                     requirement_id, codebase_id=codebase_id)),
                 pending_format_guide=_PENDING_FORMAT_GUIDE,
+                test_evidence=ev_text,
             )
             # 注入本阶段引用的技能方法论（SKILL.md 正文）。预算按本子阶段已渲染提示词
             # （含紧随其后的验收块）实测反算，小窗口下自动收敛，绝不静默超窗。
@@ -268,19 +321,203 @@ class RunnersDocMixin:
                               provider: str = None, model: str = None,
                               code_changes: str = "", codebase_id: str = None,
                               fix_feedback: str = "") -> AsyncIterator[dict]:
-        """自研构建：forge 自带 LLM 产出「构建方案」文档（不实际改码）。
+        """自研构建：forge 自带 LLM 通过工具循环**直接修改代码库**。
 
-        与自研 doc 阶段同构（走 LLMClient，统一经 LiteLLM 代理），仅额外标注
-        「自研模式：产出方案、未改动代码库」。若要 CLI 直接改码，请在定制入口把执行模式切到「执行器」。
-        codebase_id：委托给 _run_doc（见其说明）。
+        与执行器（shell）构建同构：
+          - 同样准备 git worktree 隔离副本（`_prepare_build_sandbox`）与统一工作区；
+          - 改动落在副本里，确认构建时由确认链路快进合入原分支；包未隔离时直接写真实目录（可见提示）；
+          - 结束后同样做 git 变更检测与本地构建验证，结果写进本次 run 的 `build_changes` /
+            `build_check`（供确认门禁与反思消费）。
+        区别只是改码的「手」：不走外部 CLI，而是由 forge 自带模型在
+        `self_build_agent.run_tool_loop` 里调用 `self_build_tools.WorkspaceTools`
+        （读/写/替换文件、搜索、跑命令）完成任务，最后输出构建说明文档。
         """
+        from ..self_build_agent import MAX_ROUNDS, run_tool_loop, self_build_tool_guide
+        from ..self_build_tools import TOOL_SPECS, WorkspaceTools
+
+        if not hasattr(self.llm, "chat_with_tools"):
+            # 兼容测试替身 / 旧 LLM 驱动：退回纯文档模式并明确告知，不假装能改码
+            yield {"type": "notice", "text":
+                   "\n🧩 自研构建模式：当前 LLM 驱动不支持工具调用，仅产出《构建方案》文档"
+                   "（不改动代码库）。\n"}
+            async for ev in self._run_doc(stage, requirement_id, provider, model,
+                                         code_changes=code_changes, codebase_id=codebase_id,
+                                         fix_feedback=fix_feedback):
+                yield ev
+            return
+
         yield {"type": "notice", "text":
-               "\n🧩 自研构建模式：forge 自带 LLM 产出《构建方案》文档（不实际修改代码库）。"
-               "如需 Claude Code 直接改码，请在「定制」中将执行模式切到「执行器」。\n"}
-        async for ev in self._run_doc(stage, requirement_id, provider, model,
-                                     code_changes=code_changes, codebase_id=codebase_id,
-                                     fix_feedback=fix_feedback):
-            yield ev
+               "\n🧩 自研构建模式：forge 自带 LLM 将通过文件 / 命令工具直接修改代码库"
+               "（隔离副本时改动落在副本，确认构建后才合入原分支）。\n"}
+        design = await self._build_upstream_design(requirement_id, stage, codebase_id)
+        if not design:
+            raise RuntimeError(
+                "Build 阶段需要已确认的上游设计产出，但未取到。请确认前置阶段已定稿"
+                "（或检查流程编排中是否停用了上游阶段）。")
+        binds = await self.state.forge_db.list_codebase_bindings(requirement_id)
+        valid = [cb for cb in binds
+                 if cb.get("local_path") and Path(cb["local_path"]).exists()]
+        if not valid:
+            raise RuntimeError(
+                "未找到带可用本地路径的绑定代码库。请先在「代码库绑定」中为当前需求"
+                "添加代码库并填写本地路径（local_path）。")
+        try:
+            valid_for_build, sandbox_skipped = await self._prepare_build_sandbox(
+                requirement_id, valid, codebase_id)
+        except Exception as _sb_err:
+            from ..build_sandbox import PendingSandboxError
+            if isinstance(_sb_err, PendingSandboxError):
+                msg = ("⛔ 构建副本保护：上次构建的隔离副本中还有未合入的改动，本次运行已中止以免"
+                       "覆盖丢失。\n" + str(_sb_err) + "\n"
+                       "处理方式：在构建阶段卡片的「构建副本」区域点击「合入绑定分支」或「丢弃副本」后重跑；"
+                       "原有改动仍在隔离副本中，原工程目录未被改动。")
+                yield {"type": "notice", "text": "\n" + msg + "\n"}
+                raise RuntimeError(msg) from _sb_err
+            raise
+
+        # 设计正文里的仓库绝对路径改写到统一工作区相对路径（与 shell 构建同一份判据），
+        # 否则模型照原文绝对路径改文件会绕过隔离副本直接写原件。
+        _link_preview = self._workspace_link_mapping(valid_for_build)
+        mapped_design = self._rewrite_workspace_doc(
+            design, _link_preview,
+            self._workspace_path_aliases(valid_for_build, _link_preview))
+        # 设计全文**不内联**进提示词：实测该需求 design 约 6 万字 ≈ 3 万 tokens，
+        # 加上模板 / 事实清单 / 工具定义后总提示词 41k tokens，超过 ollama 32k 窗口被截断
+        # （日志 `truncating input prompt limit=32768 prompt=41101`），首轮 prefill 数分钟。
+        # 提示词只放「章节目录 + 首句摘要」，全文写入工作区 ./DESIGN.md 由模型用工具分段读取。
+        digest = self.design_digest(mapped_design)
+        bundle = await self._compose_doc_prompt(
+            stage, requirement_id, provider, model, code_changes=code_changes,
+            codebase_id=codebase_id, fix_feedback=fix_feedback,
+            design_override=digest, tool_less=False)
+        prompt = bundle["prompt"]
+        yield {"type": "notice", "text":
+               f"\n📝 提示词生效来源：{self._prompt_source_label(bundle['prompt_src'])}"
+               "（修改提示词后重跑即生效；若此处非你期望的来源，请检查「阶段定制」是否覆盖）\n"
+               + self._prompt_health_notice(stage, "main")}
+
+        workspace_path, link_mapping = self._build_unified_workspace(
+            requirement_id, valid_for_build, design, stage_prompt=prompt,
+            codebase_id=codebase_id)
+        # 技术方案全文落盘（路径已改写为 ./slug）：模型在工具循环里用 read_file 分段读取
+        try:
+            (Path(workspace_path) / "DESIGN.md").write_text(mapped_design, encoding="utf-8")
+        except Exception as e:  # noqa: BLE001 —— 落盘失败不阻断，模型仍可读 CLAUDE.md
+            logger.warning(f"写入工作区 DESIGN.md 失败（模型可回退读 CLAUDE.md）: {e}")
+        self._inject_build_skills(workspace_path, await self._effective_skills(stage, requirement_id))
+        sandboxed = [cb for cb in valid_for_build if cb.get("sandboxed")]
+        if sandboxed:
+            yield {"type": "notice", "text": (
+                "\n🔒 构建隔离：本次在 git worktree 副本中进行（" +
+                "、".join(cb.get("name") or "" for cb in sandboxed) +
+                "），原检出不改动；确认构建时才快进合入原分支。\n")}
+        for sk in sandbox_skipped:
+            yield {"type": "notice", "text": (
+                f"  · {sk.get('name') or sk.get('codebase_id')}: 未隔离"
+                f"（{sk.get('reason')}），本次会**直接修改真实目录**\n")}
+        for cb in valid_for_build:
+            sr = cb.get("setup_result")
+            if not isinstance(sr, dict):
+                continue
+            _sname = cb.get("name") or cb.get("id") or ""
+            if sr.get("ok"):
+                yield {"type": "notice", "text": (
+                    f"  · {_sname}: 依赖准备已就绪（{'复用副本内上次结果' if sr.get('reused') else '完成'}，"
+                    f"命令：{sr.get('command')}）\n")}
+            else:
+                yield {"type": "notice", "text": (
+                    f"  ⚠️ {_sname}: 依赖准备（setup）未成功——{sr.get('error') or '未知原因'}；"
+                    "构建继续，但后续编译验证会标为「验不了」（不代表未通过）\n")}
+        if len(valid_for_build) == 1:
+            cb = valid_for_build[0]
+            yield {"type": "notice",
+                   "text": f"\n# 🛠️ Build（自研模式）正在处理代码库: {cb.get('name', cb.get('path'))}\n\n"}
+        else:
+            yield {"type": "notice",
+                   "text": f"\n# 🛠️ Build（自研模式）— 统一 Workspace 模式（聚合 {len(link_mapping)} 个代码库）\n\n"}
+
+        # 人格 system prompt（与 _run_doc 同一份解析结果）
+        sys_prompt = bundle.get("persona_override") or ""
+        if not sys_prompt and hasattr(self.llm, "_system_prompt"):
+            try:
+                sys_prompt = self.llm._system_prompt(bundle.get("agent_type"), None)
+            except Exception:  # noqa: BLE001 —— 取不到人格时按无 system 继续
+                sys_prompt = ""
+        guide = self_build_tool_guide(list(link_mapping.keys()), bool(sandboxed))
+        messages = []
+        if sys_prompt:
+            messages.append({"role": "system", "content": sys_prompt})
+        messages.append({"role": "user", "content": prompt + "\n\n" + guide})
+
+        # 工具作用域：工作区 + 绑定代码库（隔离时映射原仓库真实路径 → 副本）
+        aliases = {cb["real_local_path"]: cb["local_path"] for cb in valid_for_build
+                   if cb.get("real_local_path") and cb.get("sandboxed")}
+        tools_runner = WorkspaceTools(
+            workspace_path, link_mapping, aliases=aliases,
+            default_cwd=(valid_for_build[0].get("local_path")
+                         if len(valid_for_build) == 1 else None))
+        prov_cfg = {}
+        try:
+            prov_cfg = self.llm.get_provider(provider) or {}
+        except Exception:  # noqa: BLE001 —— 取不到配置就按默认上限走
+            prov_cfg = {}
+        ctx_limit = prov_cfg.get("context_limit")
+        # 每轮输出上限：工具轮 2048 足够（tool_call / 一两句说明），收尾轮才给足文档额度。
+        # 不限制时工具轮可能飙满 provider 上限（ollama 为 9000），慢模型单轮可拖十几分钟。
+        _prov_max = int(prov_cfg.get("max_tokens") or 4096)
+        round_max = min(2048, _prov_max)
+        final_max = min(8192, _prov_max)
+
+        async def _chat(msgs, tools, max_tokens=None):
+            return await self.llm.chat_with_tools(
+                messages=msgs, provider=provider, model=model, tools=tools,
+                temperature=stage.get("temperature"), max_tokens=max_tokens)
+
+        try:
+            async for ev in run_tool_loop(
+                    chat=_chat, messages=messages, tools=TOOL_SPECS,
+                    tool_runner=tools_runner, max_rounds=MAX_ROUNDS,
+                    context_limit=ctx_limit,
+                    round_max_tokens=round_max, final_max_tokens=final_max):
+                yield ev
+        finally:
+            self._cleanup_workspace(workspace_path)
+            yield {"type": "notice", "text": "\n> 🧹 临时工作区已清理\n"}
+
+        # ---- 与 shell 构建同构：git 变更检测 + 本地构建验证 ----
+        cb_key = codebase_id or ""
+        run = self.ctx.run
+        try:
+            run.build_changes[cb_key] = await self._detect_build_changes(valid_for_build)
+        except Exception as e:
+            logger.warning(f"构建变更文件检测失败（非致命，前端回落展示文档）: {e}")
+            run.build_changes[cb_key] = {"checked": False, "added": [], "modified": [],
+                                         "deleted": [], "per_repo": []}
+        _ch = run.build_changes.get(cb_key) or {}
+        if _ch.get("checked") and not (_ch.get("added") or _ch.get("modified") or _ch.get("deleted")):
+            yield {"type": "notice", "text":
+                   "\n⚠️ 本次自研构建未检测到任何代码变更（模型没有实际写文件）；"
+                   "确认门禁将按「零变更」拦截，请重跑或检查模型是否支持工具调用。\n"}
+        yield {"type": "notice",
+               "text": "\n🔧 正在对各绑定代码库执行本地构建/编译验证（配置的 verify 命令优先，否则自动探测）…\n"}
+        try:
+            bc = await asyncio.to_thread(
+                self._run_build_verification_sync, valid_for_build,
+                run.build_changes.get(cb_key))
+            run.build_check[cb_key] = bc
+            for r in bc.get("per_repo", []):
+                if r.get("skipped"):
+                    yield {"type": "notice",
+                           "text": f"  · {r['repo']}: 跳过构建验证（{r['skipped']}）\n"}
+                else:
+                    if r.get("inconclusive"):
+                        status = "⚠️ 验不了（缺依赖/工具，非未通过）"
+                    else:
+                        status = "✅ 通过" if r.get("passed") else "❌ 未通过"
+                    yield {"type": "notice", "text": f"  · {r['repo']}: {status}（命令：{r.get('command')}）\n"}
+        except Exception as e:
+            logger.warning(f"构建验证执行失败（非致命）: {e}")
+            run.build_check[cb_key] = {"checked": False, "per_repo": []}
 
     async def _run_assertion_self_check(self, stage: dict, requirement_id: str,
                                         draft: str, provider: str = None,

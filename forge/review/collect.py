@@ -184,7 +184,8 @@ def collect_review_changes(local_path: str, branch: Optional[str],
                            with_diff: bool = True,
                            keywords_override: Optional[List[str]] = None,
                            since_override: Optional[str] = None,
-                           until_override: Optional[str] = None) -> Dict[str, Any]:
+                           until_override: Optional[str] = None,
+                           allow_empty: bool = False) -> Dict[str, Any]:
     """按「整条分支 + 需求名称关键词」采集评审范围（review 阶段入口）。
 
     时间范围 = 分支最早提交时间 → 当前（采集整条分支）；
@@ -197,6 +198,10 @@ def collect_review_changes(local_path: str, branch: Optional[str],
     keywords_override / since_override / until_override：仅在「评审范围确认」阶段
     用户填入了自定义值（提交记录匹配关键字 / 代码时间范围）时传入，覆盖按需求名称
     自动解析的建议值，确保实际评审使用的是用户确认事项中的值，而非自动建议值。
+
+    allow_empty：用户显式指定了时间窗 / 关键字时置 True。此时「窗内 0 提交」或
+    「0 条匹配」是合法的空范围，如实返回 matched_commits=0，而不是判采集失败——
+    否则上层会静默回退自动范围，让用户自定义的范围完全不生效（2026-12-22 实测）。
     """
     # 校验路径（分支留空时稍后探测默认分支）
     if not (local_path or "").strip():
@@ -237,8 +242,12 @@ def collect_review_changes(local_path: str, branch: Optional[str],
     # 先列出时间窗内全部提交（不构建 diff，省一次大 diff 拼接）
     base = collect_code_changes(local_path, branch, since=since, until=until, build_diff=False)
     if not base.get("ok"):
-        return base
-    all_commits = base["commits"]
+        if allow_empty and base.get("error") == "no_commits":
+            all_commits = []       # 用户自定义窗内确无提交：合法空范围
+        else:
+            return base
+    else:
+        all_commits = base["commits"]
 
     # 关键词：默认按需求名称自动抽取；若用户在确认时填了自定义关键字则覆盖。
     # keywords_override 为 [] 表示「不按关键字过滤、纳入全部提交」（与无关键字同义）。
@@ -252,7 +261,7 @@ def collect_review_changes(local_path: str, branch: Optional[str],
         matched = all_commits
     excluded = len(all_commits) - len(matched)
 
-    if not matched:
+    if not matched and not allow_empty:
         return _fail(
             "no_related_commits",
             f"分支 {branch} 在 {since or '最早提交'} ~ {until} 共有 {len(all_commits)} 个提交，"
